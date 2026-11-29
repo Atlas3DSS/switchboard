@@ -15,7 +15,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import accounts, autoclear, barrier, boardwatch, claims, config, discovery, fleet, ghost, handoff, helpers, hosts, inbox, insights, jobs, kill, leasedecay, memory, nodes, rewind, team, terminals, trace, phone, retention, sessions, shared, sources, transcript, ws
+from . import accounts, autoclear, autopilot, barrier, boardwatch, chains, claims, config, discovery, fleet, ghost, handoff, helpers, hosts, inbox, ingine, insights, jobs, kill, leasedecay, memory, nodes, omni, queues, rewind, team, terminals, trace, vast, phone, retention, sessions, shared, sources, transcript, ws
 from .runner import Runner
 from .terminals import PROVIDERS, NeedsConfirm, Terminals, is_fable
 from .store import STATE, Store, epoch, iso_from_epoch, new_id, now, save_upload, upload_path
@@ -240,6 +240,7 @@ class Hub:
         self.r = Runner(self.s)
         self.t = Terminals(self.s)
         self.t.hub = self
+        self.omni = omni.OmniBus(self)
         from . import antigravity
         antigravity.NO_XHIGH.update(self.s.setting("agy_no_xhigh", []) or [])  # models the API refused XHigh for
         self.source_cache = {}
@@ -262,6 +263,14 @@ class Hub:
         self._ix = None  # past-session search index (sessions.db), opened on first use
         self.migrate_terminals()
         memory.recover(self.s)
+        chains.init(self.s)
+        autopilot.init(self.s)
+        queues.init(self.s)
+        self.vast = vast.VastManager(self)
+        try:
+            queues.tick(self)
+        except Exception:
+            pass
         self.t.reattach_all()
         self.ensure_router()
         self.r.summary_fn = self.router_summary
@@ -859,10 +868,13 @@ class Hub:
         self.t.tick()
 
     def fleet_tick(self):
-        """Probe every host (docs/FLEET.md); a host that missed a HALT gets the flag when it answers again."""
+        """Probe every host (docs/FLEET.md); track jobs, chains, autopilot, queues; retry pending HALT."""
         hosts.tick(self)
         jobs.tick(self)
         boardwatch.tick(self)
+        chains.tick(self)
+        autopilot.tick(self)
+        queues.tick(self)
         hosts.retry_pending_halt(self)
 
     def refresh_replies(self):
@@ -942,18 +954,14 @@ class Hub:
             self.sync_observed = lambda: None
         for fn, every in ((self.refresh_usage, 30), (self.delivery, 1.5), (self.sync_observed, 8), (self.probe_sources, 60),
                           (self.terminal_tick, 1.0), (self.refresh_replies, 5), (accounts.poll, 120),
-                          (self.handoff.tick, 3), (self.gather_tick, 3), (self.quota_tick, 60), (lambda: helpers.tick(self), 5),
+                          (self.handoff.tick, 3), (self.gather_tick, 3), (self.quota_tick, 60),
+                          (lambda: inbox.expire(self), 60), (self.omni.poll_watches, 1.5), (lambda: helpers.tick(self), 5),
                           (self.index_sessions, 120), (self.fleet_tick, hosts.PROBE_S),
                           (lambda: memory.tick(self), 5), (lambda: memory.idle_sweep(self), memory.IDLE_EVERY_S),
                           (lambda: retention.sweep(self), retention.EVERY_S), (lambda: fleet.work_nudge(self), 600),
                           (self.insights.tick, 30), (lambda: leasedecay.tick(self), leasedecay.EVERY_S)):
             threading.Thread(target=self.loop, args=(fn, every), daemon=True).start()
-
-    def fleet_tick(self):
-        """Probe every host (docs/FLEET.md); track jobs; a host that missed a HALT gets the flag when it answers."""
-        hosts.tick(self)
-        jobs.tick(self)
-        hosts.retry_pending_halt(self)
+        self.vast.start_loop()
 
     # ---------- views ----------
     def lead_of(self, pid, proj=None, agents=None, seat_info=None, stored_all=None):
@@ -989,7 +997,11 @@ class Hub:
         st = self.t.status(a)
         if a["mode"] == "managed":  # a headless turn from before v2 is still finishing
             st["state"] = a["state"]
-        block = None if st["running"] else self.t.launch_block(a)
+        if a["mode"] == "omni" or a["provider"] == ingine.PROVIDER:
+            ost = self.omni.status_of(a["id"])
+            st = {"running": True, "pid": None, "started_at": a.get("created_at"),
+                  "state": "busy" if ost["state"] == "working" else "idle"}
+        block = None if (st["running"] or a["mode"] == "omni") else self.t.launch_block(a)
         term = self.t.term(a["id"]) if st["running"] else None
         asking = term.dialog() if term and a["provider"] != "shell" else None
         leads = leads if leads is not None else {a["project"]: self.lead_of(a["project"])}
@@ -1021,7 +1033,7 @@ class Hub:
         order = {aid: i for i, aid in enumerate(self.tab_order(pid))}
         return sorted(agents, key=lambda a: (order.get(a["id"], len(order)), 0))
 
-    def project_view(self, p, agents, lead=..., seat_info=None, open_dec=None):
+    def project_view(self, p, agents, lead=..., seat_info=None, open_dec=None, queue_info=None):
         agents = self.ordered(p["id"], agents)
         srcs = self.source_cache.get(p["id"], [])
         times = [epoch(x["mtime"]) for x in srcs if x.get("mtime") and x.get("kind") != "cmd"]
@@ -1030,6 +1042,7 @@ class Hub:
         if open_dec is None:
             open_dec = len(self.s.decisions(p["id"], open_only=True))
         st = seat_info if seat_info is not None else nodes.seats(self, p["id"])
+        q_counts = queue_info if queue_info is not None else queues.summary_by_project(self.s).get(p["id"], {})
         return {"id": p["id"], "name": p["name"], "goal": p["goal"], "next_step": p["next_step"],
                 "paused": bool(p.get("paused")), "pinned": bool(p.get("pinned")), "reads": p.get("reads") or [],
                 "outside_read": bool(p.get("outside_read")), "outside_write": bool(p.get("outside_write")),
@@ -1037,6 +1050,7 @@ class Hub:
                 "last_activity": iso_from_epoch(last) if last else None,
                 "stale": bool(last) and time.time() - last > STALE_S and not p["archived"],
                 "agent_ids": [a["id"] for a in agents], "open_decisions": open_dec,
+                "queue": q_counts,
                 "lead": self.lead_of(p["id"]) if lead is ... else lead,
                 "nodes": st["seats"], "node_extras": [x["agent"] for x in st["extras"] if not x["illustrator"]],
                 "cwd": self.project_dir(p),
@@ -1065,8 +1079,10 @@ class Hub:
         ag_by_proj = {}
         for a in agents:
             ag_by_proj.setdefault(a["project"], []).append(a)
+        q_by_proj = queues.summary_by_project(self.s)
         projects = [self.project_view(p, ag_by_proj.get(p["id"], ()), lead=leads[p["id"]],
-                                      seat_info=seats_map[p["id"]], open_dec=dec_counts.get(p["id"], 0)) for p in projs]
+                                      seat_info=seats_map[p["id"]], open_dec=dec_counts.get(p["id"], 0),
+                                      queue_info=q_by_proj.get(p["id"], {})) for p in projs]
         if any(a["project"] == "unsorted" for a in agents) and not self.s.project("unsorted"):
             projects.append({"id": "unsorted", "name": "Unsorted sessions", "goal": "Sessions not matched to a project",
                              "next_step": "", "status_note": "", "archived": False, "paused": False, "pinned": False,
@@ -1082,7 +1098,7 @@ class Hub:
                 "started_at": iso_from_epoch(STARTED_AT)}
         work = fleet.work_list(self, status="all")["items"]
         return {"ts": now(), "code": code, "router": None, "setup_needed": not config.configured(), "focus": self.focus, "projects": projects, "agents": agents, "accounts": accts,
-                "fleet": hosts.summary(self), "inbox": inbox.badge(self), "decisions": open_decs,
+                "fleet": hosts.summary(self), "vast": self.vast.status(), "inbox": inbox.badge(self), "decisions": open_decs,
                 "work": [w for w in work if w["open"]] + [w for w in work if not w["open"]][:30]}
 
     def pending_messages(self, aid):
@@ -1295,12 +1311,14 @@ class Hub:
         provider = b.get("provider")
         if not provider and b.get("account"):
             provider = next((a["kind"] for a in discovery.accounts() if a["name"] == b["account"]), None)
-        if provider not in PROVIDERS:
-            raise ValueError("provider must be one of " + ", ".join(PROVIDERS))
+        if provider not in (*PROVIDERS, ingine.PROVIDER):
+            raise ValueError("provider must be one of " + ", ".join((*PROVIDERS, ingine.PROVIDER)))
         if b.get("ghost") and provider not in ghost.PROVIDERS:
             raise ValueError("a ghost agent is a Claude, Codex or Antigravity agent")
-        acct = None if provider == "shell" else (b.get("account") or self.default_accounts().get(provider))
-        if provider != "shell" and acct not in {a["name"] for a in discovery.accounts() if a["kind"] == provider}:
+        acct = None if provider == "shell" else (
+            b.get("account") or (ingine.PROVIDER if provider == ingine.PROVIDER else self.default_accounts().get(provider))
+        )
+        if provider not in ("shell", ingine.PROVIDER) and acct not in {a["name"] for a in discovery.accounts() if a["kind"] == provider}:
             raise ValueError(f"no {provider} account named {acct}; add one on the Setup page" if acct else
                              f"no {provider} account yet; add one on the Setup page")
         pid = b.get("project")
@@ -1325,9 +1343,12 @@ class Hub:
         if sid and self.s.one("SELECT id FROM agents WHERE session_id=? AND gone=0", (sid,)):
             raise ValueError(f"session {sid} already belongs to agent "
                              f"{self.s.one('SELECT id FROM agents WHERE session_id=? AND gone=0', (sid,))['id']}")
+        is_omni = provider == ingine.PROVIDER
         a = self.s.add_agent({"id": aid, "project": pid or self.project_for(cwd), "title": title,
                               "provider": provider, "account": acct, "model": b.get("model") or None,
-                              "mode": "terminal", "session_id": None if provider == "shell" else (sid or (str(uuid.uuid4()) if provider in ("claude", "api") else None)),
+                              "mode": "omni" if is_omni else "terminal",
+                              "session_id": None if provider == "shell" else (
+                                  sid or (new_id("ing") if is_omni else (str(uuid.uuid4()) if provider in ("claude", "api") else None))),
                               "cwd": cwd, "permission_mode": b.get("permission_mode") or None,
                               "effort": b.get("effort") or None, "state": "idle", "project_pinned": 1,
                               "ghost": 1 if b.get("ghost") else 0,
@@ -1750,6 +1771,77 @@ def make_handler(hub):
             self.wfile.write(data)
             return None
 
+        def _media_file(self, path, media):
+            """Serve a local media file with HTTP Range support (video/audio seeking)."""
+            size = os.path.getsize(path)
+            rng = self.headers.get("Range") or ""
+            start, end = 0, size - 1
+            status = 200
+            m = re.match(r"bytes=(\d*)-(\d*)", rng.strip())
+            if m and size > 0:
+                s_raw, e_raw = m.group(1), m.group(2)
+                if s_raw:
+                    start = min(int(s_raw), size - 1)
+                    end = min(int(e_raw), size - 1) if e_raw else size - 1
+                elif e_raw:
+                    start = max(0, size - int(e_raw))
+                    end = size - 1
+                if start > end:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.end_headers()
+                    return None
+                status = 206
+            length = max(0, end - start + 1) if size else 0
+            self.send_response(status)
+            self.send_header("Content-Type", media or "application/octet-stream")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(length))
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.send_header("Cache-Control", "private, max-age=86400")
+            self.end_headers()
+            with open(path, "rb") as f:
+                f.seek(start)
+                rem = length
+                while rem > 0:
+                    chunk = f.read(min(65536, rem))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    rem -= len(chunk)
+            return None
+
+        def _omni_sse(self, scope):
+            """Stream live Omni SSE events (delta, emerging, item, status, error, done) to the browser."""
+            import queue as _q
+            q = hub.omni.subscribe(scope)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            try:
+                init = json.dumps(hub.omni.status_of(scope), separators=(",", ":"))
+                self.wfile.write(f"event: status\ndata: {init}\n\n".encode("utf-8"))
+                self.wfile.flush()
+                while True:
+                    try:
+                        msg = q.get(timeout=15)
+                        body = json.dumps(msg["data"], ensure_ascii=False, separators=(",", ":"))
+                        frame = f"event: {msg['event']}\ndata: {body}\n\n".encode("utf-8")
+                        self.wfile.write(frame)
+                        self.wfile.flush()
+                    except _q.Empty:
+                        self.wfile.write(b": keep-alive\n\n")
+                        self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                hub.omni.unsubscribe(scope, q)
+            return None
+
         def _refuse(self, write=False):
             """Why this request must not be served (another site's page, a rebound DNS name), or None."""
             host = (self.headers.get("Host") or "").lower()
@@ -1910,6 +2002,17 @@ def make_handler(hub):
                 m = re.fullmatch(r"/api/jobs/([\w-]+)", path)
                 if m:
                     return 200, jobs.show(hub, m.group(1), int(qs.get("log", 40)))
+                if path == "/api/chains":  # sb chain
+                    return 200, chains.status(hub, qs.get("pool"), qs.get("all") == "1")
+                m = re.fullmatch(r"/api/chains/(\d+)", path)
+                if m:
+                    return 200, chains.show(hub, int(m.group(1)))
+                if path == "/api/autopilot":  # sb autopilot
+                    return 200, autopilot.status(hub)
+                if path == "/api/vast":  # sb vast (read-only status; controls are owner-only POST)
+                    return 200, hub.vast.status()
+                if path == "/api/autopilot/results":  # sb autopilot results
+                    return 200, autopilot.results(hub, int(qs.get("n", 30)), qs.get("project"))
                 if path == "/api/helpers":
                     hub.s.x(helpers.SCHEMA)
                     q, args = "SELECT * FROM helpers", ()
@@ -1966,6 +2069,21 @@ def make_handler(hub):
                     return 200, {"project": m.group(1), "role": qs.get("role"),
                                  "brief": nodes.brief(hub, m.group(1), qs.get("role") or "lead", qs.get("from"),
                                                       qs.get("provider") or None)}
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/queue", path)
+                if m:
+                    return 200, queues.list_queue(
+                        hub.s, m.group(1), pool=qs.get("pool"), state=qs.get("state"),
+                        include_all=qs.get("all") in ("1", "true"),
+                        limit=int(qs.get("limit", 200)), include_events=int(qs.get("events", 30)),
+                    )
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/queue/next", path)
+                if m:
+                    mp = int(qs["max_priority"]) if qs.get("max_priority") else None
+                    return 200, {"project": m.group(1), "item": queues.peek_next(
+                        hub.s, m.group(1), pool=qs.get("pool"), kind=qs.get("kind"), max_priority=mp)}
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/queue/(\d+)", path)
+                if m:
+                    return 200, queues.show(hub.s, m.group(1), int(m.group(2)))
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/memory", path)  # project memory (switchboard/memory.py)
                 if m or path == "/api/memory":
                     return 200, memory.view(hub, m.group(1) if m else None, qs.get("from"), qs.get("n", 8))
@@ -2040,6 +2158,19 @@ def make_handler(hub):
                     p = discovery.transcript_path(a["provider"], a["session_id"])
                     data, media = transcript.image_at(p, a["provider"], qs.get("entry"), qs.get("n", 0))
                     return self._bytes(data, media)
+                if path == "/api/omni/health":
+                    return 200, ingine.health(hub.s, force=bool(qs.get("refresh")))
+                if path == "/api/omni/state":
+                    return 200, hub.omni.state(qs.get("agent") or omni.GLOBAL_SCOPE,
+                                               limit=min(int(qs.get("limit", 60)), 200))
+                if path == "/api/omni/stream":
+                    return self._omni_sse(qs.get("agent") or omni.GLOBAL_SCOPE)
+                m = re.fullmatch(r"/api/media/([\w.-]+)", path)
+                if m:
+                    meta = ingine.media_meta(m.group(1))
+                    if not meta:
+                        raise LookupError(m.group(1))
+                    return self._media_file(meta["path"], meta["media_type"])
                 m = re.fullmatch(r"/api/uploads/([\w.-]+)", path)
                 if m:
                     p, media = upload_path(m.group(1))
@@ -2100,7 +2231,49 @@ def make_handler(hub):
                         raise ValueError("image must be 15 MB or smaller")
                     media = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
                     return 200, save_upload(self.rfile.read(n), media)
+                if path == "/api/omni/upload":
+                    n = int(self.headers.get("Content-Length") or 0)
+                    if n > ingine.MAX_MEDIA_BYTES:
+                        raise ValueError("media file exceeds 200 MB limit")
+                    media = (self.headers.get("X-Media-Type") or self.headers.get("Content-Type") or
+                             "application/octet-stream").split(";")[0].strip().lower()
+                    qs_u = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+                    return 200, ingine.save_media(
+                        self.rfile.read(n), media,
+                        project=qs_u.get("project") or self.headers.get("X-Project") or "switchboard",
+                        agent=qs_u.get("agent") or self.headers.get("X-Scope") or omni.GLOBAL_SCOPE,
+                        name=self.headers.get("X-Filename") or qs_u.get("name"),
+                    )
+                if path == "/api/omni/transcribe":
+                    n = int(self.headers.get("Content-Length") or 0)
+                    if n <= 0 or n > 25 * 1024 * 1024:
+                        raise ValueError("audio clip must be between 1 byte and 25 MB")
+                    media = (self.headers.get("X-Media-Type") or self.headers.get("Content-Type") or
+                             "audio/webm").split(";")[0].strip().lower()
+                    qs_t = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+                    url = ingine.endpoint_url(hub.s)
+                    return 200, ingine.transcribe(
+                        url, qs_t.get("agent") or omni.GLOBAL_SCOPE,
+                        self.rfile.read(n), content_type=media,
+                        filename=self.headers.get("X-Filename") or "voice.webm",
+                    )
                 b = self._body()
+                if path == "/api/omni/prompt":
+                    return 200, hub.omni.submit(b)
+                if path == "/api/omni/cancel":
+                    return 200, hub.omni.cancel(b.get("agent") or b.get("scope") or omni.GLOBAL_SCOPE)
+                m = re.fullmatch(r"/api/media/([\w.-]+)/save", path)
+                if m:
+                    pid = b.get("project")
+                    aid = b.get("agent")
+                    cwd = None
+                    if aid and hub.s.agent(aid):
+                        cwd = hub.s.agent(aid).get("cwd")
+                    elif pid and hub.s.project(pid):
+                        cwd = hub.ensure_project_dir(pid)
+                    else:
+                        cwd = config.workspace()
+                    return 200, ingine.save_media_to_project(m.group(1), cwd, b.get("filename"))
                 m = re.fullmatch(r"/api/agents/([\w.-]+)/interrupt", path)
                 if m:
                     if not hub.s.agent(m.group(1)):
@@ -2134,6 +2307,71 @@ def make_handler(hub):
                 m = re.fullmatch(r"/api/jobs/([\w-]+)/stop", path)
                 if m:
                     return 200, jobs.stop(hub, m.group(1), b.get("from") or "owner", b.get("reason") or "")
+                if path == "/api/chains":  # sb chain add
+                    if self.viewer:
+                        b["agent"] = self.viewer
+                        me_c = hub.s.agent(self.viewer)
+                        if me_c and not barrier.unlimited(me_c["project"]):
+                            b["project"] = me_c["project"]
+                    return 200, chains.add(hub, b)
+                if path == "/api/chains/tick":
+                    return 200, chains.tick(hub)
+                if path == "/api/autopilot":  # owner / switchboard maintainers only
+                    cfg = autopilot.set_settings(hub.s, b)
+                    cg = autopilot.sync_credit_guard(hub)
+                    return 200, {"settings": cfg, "credit_guard": cg}
+                if path == "/api/autopilot/run":
+                    return 200, autopilot.tick(hub)
+                if path == "/api/vast/toggle":  # owner / switchboard maintainers only
+                    st = hub.vast.toggle(bool(b.get("enabled")), destroy_now=bool(b.get("destroy")))
+                    hub.vast.wake()
+                    return 200, st
+                if path == "/api/vast/config":  # owner / switchboard maintainers only
+                    vast.set_settings(hub.s, b)
+                    hub.vast.wake()
+                    return 200, hub.vast.status()
+                if path == "/api/vast/destroy":  # owner / switchboard maintainers only
+                    return 200, hub.vast.destroy_target(b.get("target"), b.get("reason") or "owner requested destroy")
+                if path == "/api/vast/tick":  # owner / switchboard maintainers only
+                    hub.vast.wake()
+                    return 200, hub.vast.status()
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/queue", path)
+                if m:
+                    actor = self.viewer or b.get("from") or b.get("requested_by") or "owner"
+                    if self.viewer:
+                        b["requested_by"] = self.viewer
+                    res = queues.enqueue(hub.s, m.group(1), b, actor=actor)
+                    if vast.is_vast_pool(res.get("pool")):
+                        hub.vast.wake()
+                    return 200, res
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/queue/claim", path)
+                if m:
+                    actor = b.get("claimed_by") or self.viewer or b.get("from") or "owner"
+                    item = queues.claim(
+                        hub.s, m.group(1), actor=actor, pool=b.get("pool"), kind=b.get("kind"),
+                        max_priority=b.get("max_priority"), item_id=b.get("id"),
+                        lease_s=b.get("lease_s") or queues.DEFAULT_LEASE_S,
+                    )
+                    return 200, {"project": m.group(1), "item": item}
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/queue/(\d+)/(start|heartbeat|done|fail|cancel|pause|resume|release|retry)", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    res = queues.transition(hub.s, m.group(1), int(m.group(2)), m.group(3), b, actor=actor)
+                    if vast.is_vast_pool(res.get("pool")):
+                        hub.vast.wake()
+                    return 200, res
+                m = re.fullmatch(r"/api/chains/pools/([\w.-]+)", path)
+                if m:
+                    return 200, chains.upsert_pool(hub, m.group(1), b)
+                m = re.fullmatch(r"/api/chains/(\d+)/(pause|resume|cancel|retry)", path)
+                if m:
+                    tid, act = int(m.group(1)), m.group(2)
+                    me_c = hub.s.agent(self.viewer) if self.viewer else None
+                    if me_c and not barrier.unlimited(me_c["project"]):
+                        cur_t = chains.show(hub, tid)
+                        if cur_t.get("project") and cur_t["project"] != me_c["project"]:
+                            raise PermissionError(f"chain #{tid} belongs to project {cur_t['project']}")
+                    return 200, chains.action(hub, tid, act, self.viewer or b.get("from") or "owner")
                 m = re.fullmatch(r"/api/messages/([\w.-]+)/cancel", path)
                 if m:
                     return 200, hub.cancel_message(m.group(1))
@@ -2185,6 +2423,10 @@ def make_handler(hub):
                 if path == "/api/notifications":
                     if self.viewer:
                         b["agent"] = self.viewer
+                    routed = inbox.route_notify(hub, b.get("agent"), b.get("text"), b.get("level") or "need",
+                                                b.get("idem"), project=b.get("project") or None)
+                    if routed:
+                        return 200, routed
                     return 200, hub.notify(b.get("agent"), b.get("text"), "notify", b.get("level") or "need", b.get("idem"),
                                            project=b.get("project") or None, source=b.get("unit") or None,
                                            paths=[x for x in (b.get("paths") or []) if isinstance(x, str)][:4])
@@ -2380,10 +2622,16 @@ def make_handler(hub):
                         p = hub.s.project(p["id"])
                     return 200, p
                 if path == "/api/decisions":
+                    if self.viewer:
+                        b["agent"] = self.viewer
                     if not b.get("question"):
                         raise ValueError("question is required")
                     if b.get("agent") and b["agent"] != "owner" and not hub.s.agent(b["agent"]):
                         raise ValueError(f"unknown agent {b['agent']!r}: a request is filed under the asking agent's own name")
+                    routed = inbox.route_ask(hub, b.get("agent"), b["question"], b.get("options") or [],
+                                             project=b.get("project") or None)
+                    if routed:
+                        return 200, routed
                     did = new_id("d")
                     project = b.get("project")
                     if not project and b.get("agent") and hub.s.agent(b["agent"]):
@@ -2426,6 +2674,9 @@ def make_handler(hub):
                 m = re.fullmatch(r"/api/work/(\d+)", path)
                 if m:
                     return 200, fleet.work_delete(hub, m.group(1))
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/queue/(\d+)", path)  # owner/maintainer only
+                if m:
+                    return 200, queues.delete_item(hub.s, m.group(1), int(m.group(2)))
                 m = re.fullmatch(r"/api/projects/([\w.-]+)", path)  # owner only: not in barrier.AGENT_ROUTES
                 if m:
                     return 200, kill.kill_project(hub, m.group(1))
@@ -2469,6 +2720,10 @@ def make_handler(hub):
                 m = re.fullmatch(r"/api/work/(\d+)", path)
                 if m:
                     return 200, fleet.work_update(hub, m.group(1), b)
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/queue/(\d+)", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    return 200, queues.update_item(hub.s, m.group(1), int(m.group(2)), b, actor=actor)
                 m = re.fullmatch(r"/api/projects/([\w.-]+)", path)
                 if m:
                     if not hub.s.project(m.group(1)):

@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Messages, shared context, memory and checked claims</title>
+<link rel="stylesheet" href="guide.css">
+</head>
+<body>
+<h1>Quick Visual Guide: Messages, Shared Context, Memory and Checked Claims</h1>
+<p class="sub">Projects are kept apart. Inside one, agents coordinate through the hub, and nothing is pushed into an agent's context.</p>
+
+<div class="grid">
+  <section class="card c1">
+    <div class="tag mono">sb send</div>
+    <h2>Each message is delivered once</h2>
+    <p class="desc">It waits in the hub until the terminal is idle with an empty input box.</p>
+    <div class="flow">
+      <div>queued in the hub</div><b>→</b><div class="on">typed when idle</div><b>→</b><div>seen in transcript</div><b>→</b><div>reply sent back</div>
+    </div>
+    <ul>
+      <li>Waiting messages arrive as one batch</li>
+      <li>Not seen within 180 s: failed, not retyped</li>
+    </ul>
+    <div class="cmd">sb send tasker "run the load test" --wait
+sb status MESSAGE_ID</div>
+  </section>
+
+  <section class="card c2">
+    <div class="tag">DELIVERY STATUS</div>
+    <h2>A waiting message says why</h2>
+    <p class="desc">Paused, mid-turn, a draft in the input box, or a choice on screen that only you can make.</p>
+    <ul>
+      <li>Optional mid-turn push for Claude Code and Antigravity, off by default</li>
+      <li>After 120 s: one Esc to a busy agent, or a page to you if a question is open</li>
+    </ul>
+    <div class="cmd">POST /api/settings
+{"delivery": {"push": true}}</div>
+  </section>
+
+  <section class="card c3">
+    <div class="tag mono">sb context · sb note</div>
+    <h2>Context is pulled, not pushed</h2>
+    <p class="desc">Each agent is told the commands exist and reads what the others said when it needs to.</p>
+    <ul>
+      <li>Last ask and reply of each agent, and notes</li>
+      <li><code>--search</code> covers every project conversation</li>
+      <li><code>sb wiki</code>: goals, last deliverable, seats</li>
+    </ul>
+    <div class="cmd">sb context --search "retry path"
+sb note "use the cart id as the key"</div>
+  </section>
+
+  <section class="card c4">
+    <div class="tag mono">sb memory</div>
+    <h2>Project memory cites its sources</h2>
+    <p class="desc">Three layers, each pointing at the one below. A small model with no tools writes the top two.</p>
+    <div class="stack">
+      <div>Project memory <span>· each line ends in [#41] or [n12]</span></div>
+      <div>Outline #41 <span>· each point quotes its messages</span></div>
+      <div>Transcript <span>· the CLI's own file on disk</span></div>
+    </div>
+    <div class="cmd">sb memory
+sb memory 41 --at 7</div>
+  </section>
+
+  <section class="card c5">
+    <div class="tag mono">sb attest</div>
+    <h2>Claims are checked before "done"</h2>
+    <p class="desc">The agent names its evidence. The hub checks it and returns a receipt id, or asks "Are you sure?".</p>
+    <ul>
+      <li>A job: exists, running or exit 0, not a stub</li>
+      <li>A file: exists and is not empty</li>
+      <li>Evidence is checked, correctness is not</li>
+    </ul>
+    <div class="cmd">sb attest --claim "tests pass" \
+  --job JOB_ID --file out/report.md</div>
+  </section>
+
+  <section class="card c6">
+    <div class="tag">PROJECT BARRIER</div>
+    <h2>Projects are kept apart</h2>
+    <p class="desc">The hub reads who is calling from the process on the other end of the socket and its ancestors.</p>
+    <ul>
+      <li>An agent acts inside its own project only</li>
+      <li>You open access per project, by hand</li>
+      <li>A boundary between agents, not a sandbox</li>
+    </ul>
+    <div class="cmd">sb reads myproject otherproject
+sb outside myproject --read on</div>
+  </section>
+</div>
+</body>
+</html>

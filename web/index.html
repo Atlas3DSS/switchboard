@@ -22,6 +22,7 @@
     <button class="pbtn" id="tb-shell" type="button" title="Open a plain shell (for example to log in to a CLI)">Shell</button>
     <button class="pbtn" id="tb-phone" type="button" title="Pair your phone so it can open Switchboard from anywhere" hidden>Phone</button>
     <button class="pbtn" id="tb-restart" type="button" title="Restart the Switchboard hub on the code on disk (terminals keep running)">Restart</button>
+    <button class="pbtn tb-omni" id="tb-omni" type="button" title="Switch to Prompt Mode (Ctrl+F10)"><span>just create</span><kbd>Ctrl+F10</kbd></button>
     <span class="conn" id="conn" title="Connection to the hub"><i class="conn-dot"></i><span>connecting</span></span>
   </header>
   <div class="stale-banner" id="stale-banner" hidden><span id="stale-text"></span>
@@ -44,6 +45,7 @@
   <script src="vendor/qrcode.js"></script>
   <script src="setup.js"></script>
   <script src="viz.js"></script>
+  <script src="omni.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

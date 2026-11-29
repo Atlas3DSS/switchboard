@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Queues, jobs, the fleet and rented GPUs</title>
+<link rel="stylesheet" href="guide.css">
+</head>
+<body>
+<h1>Quick Visual Guide: Queues, Jobs, the Fleet and Rented GPUs</h1>
+<p class="sub">Agents ask for compute through the hub. The hub places the work, bounds it, tracks it under the agent's name and can stop it.</p>
+
+<div class="grid">
+  <section class="card c1">
+    <div class="tag mono">sb work</div>
+    <h2>Master work queue</h2>
+    <p class="desc">One list on the overview that you and every agent edit: priority, status, owner and project.</p>
+    <ul>
+      <li>todo, doing, blocked, done, dropped</li>
+      <li><code>--check</code>: done only if the command exits 0</li>
+      <li>Says what needs doing, launches nothing</li>
+    </ul>
+    <div class="cmd">sb work add "fix retry path" --pri 1
+sb work done 12</div>
+  </section>
+
+  <section class="card c2">
+    <div class="tag mono">sb queue</div>
+    <h2>One compute queue per project</h2>
+    <p class="desc">Kept by the hub and mirrored to <code>queues/&lt;project&gt;.json</code>. Agents add items, fleet managers claim them.</p>
+    <ul>
+      <li><code>--key</code> stops a duplicate enqueue</li>
+      <li>A claim is atomic and holds a 30 min lease</li>
+    </ul>
+    <div class="cmd">sb queue add "eval" --pool gpu \
+  --key eval-1 -- python eval.py
+sb queue claim --pool gpu</div>
+  </section>
+
+  <section class="card c3">
+    <div class="tag mono">sb run · sb jobs · sb stop</div>
+    <h2>Jobs are bounded systemd units</h2>
+    <p class="desc"><code>sb run</code> picks a host with room and starts a unit named <code>sb-job-&lt;id&gt;</code> with memory and runtime limits.</p>
+    <ul>
+      <li>Defaults: 1 thread, 2 GiB, 12 hours</li>
+      <li>Nothing fits: queued, with the reason</li>
+      <li>Tracked under the agent that launched it</li>
+    </ul>
+    <div class="cmd">sb run --name eval --threads 8 --mem 16 \
+  --gpu 24 -- python eval.py</div>
+  </section>
+
+  <section class="card c4">
+    <div class="tag mono">sb fleet · sb halt</div>
+    <h2>Fleet inventory and the off switch</h2>
+    <p class="desc">Hosts are ssh aliases in <code>hosts.json</code>, probed every 30 s with nothing installed on them.</p>
+    <ul>
+      <li>Free threads, RAM and VRAM per host</li>
+      <li><code>sb halt</code> (owner): tracked jobs stop everywhere</li>
+      <li>Guards refuse restarts until <code>sb unhalt</code></li>
+    </ul>
+    <div class="cmd">sb fleet
+sb fleet add-host gpu-box --ssh gpu-box</div>
+  </section>
+
+  <section class="card c5">
+    <div class="tag mono">sb chain · sb autopilot</div>
+    <h2>Chains, soak jobs, result ledger</h2>
+    <p class="desc">A pool keeps its cards fed with no agent watching. Each finished job is archived first.</p>
+    <ul>
+      <li><code>--after ID</code> orders jobs; <code>--soak</code> requeues one</li>
+      <li>Ledger: log tail and SHA-256 of outputs</li>
+      <li>A pool messages agents when it runs low</li>
+    </ul>
+    <div class="cmd">sb chain add --pool gpu --name sweep \
+  --soak -- ./sweep.sh
+sb autopilot results</div>
+  </section>
+
+  <section class="card c6">
+    <div class="tag mono">sb vast</div>
+    <h2>Vast.ai GPU chainer</h2>
+    <p class="desc">An owner switch, off by default. It rents only while the queue holds <code>--pool vast</code> items.</p>
+    <div class="kv">
+      <div>slots <b>6</b></div><div>per slot <b>$2.00/h</b></div>
+      <div>all slots <b>$10.00/h</b></div><div>credit floor <b>$5.00</b></div>
+      <div>slot lifetime <b>180 min</b></div><div>idle slot <b>destroyed</b></div>
+    </div>
+    <div class="cmd">sb vast status
+sb queue add "render" --pool vast -- CMD</div>
+  </section>
+</div>
+</body>
+</html>

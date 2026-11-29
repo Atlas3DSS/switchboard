@@ -10,6 +10,154 @@ import time
 
 from .store import epoch, now
 
+NEED_TTL_S = 24 * 3600  # non-decision need notices older than 24h auto-expire
+WAITING_GRACE_S = 30  # avoid racing a brand-new waiting notice while a terminal settles
+
+
+def expire(hub, now_s=None):
+    """Auto-ack stale hub/system inbox notices so resolved prompts, delivered holds, reset quotas, gone agents,
+    and 24h+ transient notices clear on their own. Open decisions stay until answered/ignored unless the agent is gone.
+    Returns the number of items cleared."""
+    now_s = time.time() if now_s is None else now_s
+    agents = {a["id"]: a for a in hub.s.agents(include_gone=True)}
+    cleared = 0
+    # 1. Open decisions whose asking agent is gone
+    for d in hub.s.decisions(open_only=True):
+        a = agents.get(d.get("agent"))
+        if a and a.get("gone"):
+            hub.s.x("UPDATE decisions SET state='dismissed', answer='expired: agent gone', answered_at=? WHERE id=?",
+                    (now(), d["id"]))
+            hub.ack(where="idem=?", args=(f"decision:{d['id']}",))
+            cleared += 1
+    # 2. Open need notifications (excluding decision echoes, which follow their decision row)
+    from . import antigravity, discovery
+    agy_accts = {a["name"]: a for a in discovery.accounts() if a["kind"] == "antigravity"}
+    rows = hub.s.q("SELECT * FROM notifications WHERE acked_at IS NULL AND level='need'")
+    for r in rows:
+        idem = r["idem"] or ""
+        if idem.startswith("decision:"):
+            continue
+        kind = r["kind"] or "notify"
+        aid = r["agent"]
+        created = epoch(r["created_at"]) or 0
+        age = max(0.0, now_s - created) if created else 0.0
+        a = agents.get(aid) if aid and aid != "owner" else None
+        drop = False
+        if a and a.get("gone"):
+            drop = True
+        elif kind == "waiting":
+            if not a:
+                drop = True
+            elif age >= WAITING_GRACE_S:
+                t = hub.t.term(aid) if hub.t.running(aid) else None
+                try:
+                    still = bool(t and t.dialog())
+                except (OSError, ValueError):
+                    still = False
+                if not still:
+                    drop = True
+        elif kind == "stuck":
+            if idem.startswith("held-120:"):
+                parts = idem.split(":", 2)
+                mid = parts[2] if len(parts) == 3 else None
+                m = hub.s.message(mid) if mid else None
+                if not m or m.get("state") != "queued":
+                    drop = True
+                elif a:
+                    t = hub.t.term(aid) if hub.t.running(aid) else None
+                    try:
+                        still_blocked = bool(t and (t.dialog() or t.view()[2]))
+                    except (OSError, ValueError):
+                        still_blocked = False
+                    if not still_blocked and age >= WAITING_GRACE_S:
+                        drop = True
+            elif a and a.get("last_reply_at") and created and (epoch(a["last_reply_at"]) or 0) > created:
+                drop = True
+            elif age >= NEED_TTL_S:
+                drop = True
+        elif kind == "quota":
+            acct = agy_accts.get(r["source"] or "")
+            if not acct or age >= NEED_TTL_S:
+                drop = True
+            else:
+                hit = antigravity.quota_hit(acct.get("config_dir"), now=now_s)
+                if not hit or hit["resets"] <= now_s or (created and hit["at"] > created + 60):
+                    drop = True
+                else:
+                    subs, sub_at = antigravity.subscription_usage(acct.get("config_dir"), now=now_s)
+                    own = [l for l in (subs or []) if "gemini" in l["group"].lower()]
+                    if own and sub_at and created and sub_at > created and all(l["left"] > 0 for l in own):
+                        drop = True
+        elif age >= NEED_TTL_S:
+            drop = True
+        if drop:
+            hub.ack(r["id"])
+            cleared += 1
+    return cleared
+
+
+def lead_target(hub, agent_id, project=None):
+    """The project lead who should triage a non-lead worker's `sb ask`/`sb notify` before the owner, or None
+    when the caller is already the lead, is not an agent (owner/script), or no live unpaused lead exists."""
+    if not agent_id or agent_id == "owner":
+        return None
+    sender = hub.s.agent(agent_id)
+    if not sender or sender.get("gone"):
+        return None
+    pid = project or sender.get("project")
+    if not pid or pid == "unsorted":
+        return None
+    proj = hub.s.project(pid)
+    if not proj or proj.get("paused"):
+        return None
+    lead = hub.lead_of(pid, proj=proj)
+    if not lead or lead == sender["id"]:
+        return None
+    la = hub.s.agent(lead)
+    if not la or la.get("gone") or la.get("paused"):
+        return None
+    return lead
+
+
+def route_ask(hub, agent_id, question, options=(), project=None):
+    """Route a non-lead worker's `sb ask` to its project lead instead of the owner's inbox; None if it stays for owner."""
+    lead = lead_target(hub, agent_id, project)
+    if not lead:
+        return None
+    from . import nodes
+    pid = project or hub.s.agent(agent_id)["project"]
+    opts = " / ".join(options or [])
+    body = (f"[Switchboard: {agent_id} ran `sb ask` on project {pid}. You hold its Lead seat: solve this yourself "
+            f"and reply with `sb send {agent_id} \"...\"`. Escalate to the owner with `sb ask` only if it cannot "
+            f"be solved or violates a rule.]\nQuestion: {question}" + (f"\nOptions: {opts}" if opts else ""))
+    nodes.brief_if_new(hub, hub.s.agent(lead))
+    m, _ = hub.s.enqueue(lead, body, frm=agent_id)
+    hub.s.event(agent_id, "system", f"ask routed to project lead {lead}: {question[:140]}")
+    return {"id": m["id"], "routed_to": lead, "project": pid, "agent": agent_id,
+            "question": question, "options": list(options or []), "state": "routed"}
+
+
+def route_notify(hub, agent_id, text, level="need", idem=None, project=None):
+    """Route a non-lead worker's inbox-bound `sb notify` (level='need') to its project lead; None if it stays for owner."""
+    if level == "info":
+        return None
+    text = (text or "").strip()
+    if not text:
+        raise ValueError("text is required")
+    lead = lead_target(hub, agent_id, project)
+    if not lead:
+        return None
+    from . import nodes
+    pid = project or hub.s.agent(agent_id)["project"]
+    body = (f"[Switchboard: {agent_id} ran `sb notify` on project {pid}. You hold its Lead seat: handle this "
+            f"yourself (reply with `sb send {agent_id} \"...\"` if needed). Escalate to the owner with "
+            f"`sb notify` or `sb ask` only if it cannot be solved or violates a rule.]\n{text}")
+    nodes.brief_if_new(hub, hub.s.agent(lead))
+    m, _ = hub.s.enqueue(lead, body, frm=agent_id, idem=f"lead-notify:{idem}" if idem else None)
+    hub.s.event(agent_id, "system", f"notify routed to project lead {lead}: {text[:140]}")
+    return {"id": m["id"], "routed_to": lead, "project": pid, "agent": agent_id,
+            "text": text, "level": level, "state": "routed"}
+
 
 def items(hub, project=None):
     agents = {a["id"]: a for a in hub.s.agents(include_gone=True)}

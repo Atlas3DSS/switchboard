@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Install Switchboard and start your first agents</title>
+<link rel="stylesheet" href="guide.css">
+</head>
+<body>
+<h1>Quick Visual Guide: Install Switchboard and Start Your First Agents</h1>
+<p class="sub">From a fresh clone to agents talking on one project. Linux or WSL2, Python 3.10 or newer, a browser. Nothing to pip install.</p>
+
+<div class="grid">
+  <section class="card c1">
+    <div class="tag">STEP 1 · INSTALL</div>
+    <h2>Install and start the hub</h2>
+    <p class="desc">One script puts <code>sb</code> on your PATH and starts the hub as a systemd user service.</p>
+    <ul>
+      <li>The hub listens on 127.0.0.1:8802 only</li>
+      <li>Python standard library, no build step</li>
+      <li>Open http://127.0.0.1:8802/ in a browser</li>
+      <li>Safe to run again after an update</li>
+    </ul>
+    <div class="cmd">./install.sh
+python3 -m switchboard.hub   <i># no systemd</i></div>
+  </section>
+
+  <section class="card c2">
+    <div class="tag">STEP 2 · ACCOUNTS</div>
+    <h2>Say which accounts you have</h2>
+    <p class="desc">A subscription runs through its vendor's CLI, logged in once. An API key runs on the built-in agent.</p>
+    <ul>
+      <li>Setup lists the CLIs installed and logged in</li>
+      <li>Keys stay in accounts.json, mode 0600</li>
+      <li>Any OpenAI-compatible endpoint works</li>
+    </ul>
+    <div class="cmd">sb setup            <i># or the Setup page</i>
+codex login         <i># each CLI, once</i></div>
+  </section>
+
+  <section class="card c3">
+    <div class="tag">STEP 3 · PROJECT</div>
+    <h2>Create a project</h2>
+    <p class="desc"><b>+ Project</b> on the overview makes a project with its own folder. Its agents stay inside it.</p>
+    <ul>
+      <li>Four seats: lead, architect, tasker, janitor</li>
+      <li>A live wiki page for every project</li>
+      <li>Kill project removes it; its files stay</li>
+    </ul>
+    <div class="cmd">sb projects
+sb nodes myproject</div>
+  </section>
+
+  <section class="card c4">
+    <div class="tag">STEP 4 · AGENTS</div>
+    <h2>Add agents</h2>
+    <p class="desc"><b>+ Agent</b> picks the account, model and folder, or takes a session id to resume.</p>
+    <ul>
+      <li>Nothing launches until you open or message it</li>
+      <li>Ghost: sealed to one task, erased on removal</li>
+      <li>One to four terminal panes side by side</li>
+    </ul>
+    <div class="cmd">sb agents
+sb relaunch tasker --model MODEL</div>
+  </section>
+
+  <section class="card c5">
+    <div class="tag">STEP 5 · MESSAGES</div>
+    <h2>Talk to them, and let them talk</h2>
+    <p class="desc">Type in a pane, or send from any shell. Every agent has <code>sb</code> on its PATH and a short note about it.</p>
+    <ul>
+      <li>A project name goes to that project's lead</li>
+      <li><code>--wait</code> prints the reply when it comes</li>
+      <li><code>sb whoami</code>: what an agent may reach</li>
+    </ul>
+    <div class="cmd">sb send myproject "start on the docs"
+sb send tasker "run the tests" --wait</div>
+  </section>
+
+  <section class="card c6">
+    <div class="tag">STEP 6 · OVERVIEW</div>
+    <h2>See what is going on</h2>
+    <p class="desc">The overview shows the work queue, accounts with their limits, projects, the fleet and running jobs.</p>
+    <ul>
+      <li>Inbox: questions agents filed for you</li>
+      <li>Insights, Team and Context views</li>
+      <li>Restart reloads the hub; terminals keep running</li>
+    </ul>
+    <div class="cmd">sb brief --hours 24
+sb inbox</div>
+  </section>
+</div>
+</body>
+</html>

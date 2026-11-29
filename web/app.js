@@ -889,7 +889,9 @@ function projectCard(p0) {
       document.body.append(box);
     } catch (err) { toast(err.message, 'err'); }
   });
-  nodeBox.append(wikiBtn);
+  const queueBtn = h('button', { class: 'pc-node queue', type: 'button', text: 'Queue', title: 'Canonical project queue (sb queue): what agents enqueue and fleet managers claim' });
+  queueBtn.addEventListener('click', (e) => { e.stopPropagation(); openProjectQueue(pid); });
+  nodeBox.append(wikiBtn, queueBtn);
   addBtn.addEventListener('click', async (e) => {
     e.stopPropagation();
     const ex = addBtn._extras || [];
@@ -925,6 +927,11 @@ function projectCard(p0) {
         setCls(b, 'pc-node ' + n.state);
         setAttr(b, 'title', n.agent ? `${n.title}: ${n.agent} on ${n.running_provider}/${n.account} ${n.running_model || ''}, idle ${n.idle_hours ?? '?'} h. ${n.state === 'live' ? 'Open it (its session is kept).' : 'Click to clear and brief it.'}` : `${n.title}: empty. Click to start a clean one on ${n.provider} ${n.model}.`);
       }
+      const q = p.queue || {};
+      const qAct = (q.running || 0) + (q.claimed || 0) + (q.queued || 0);
+      setText(queueBtn, qAct ? `Queue: ${q.running || 0}r/${q.queued || 0}q` : 'Queue');
+      queueBtn.classList.toggle('warm', qAct > 0 && !(q.failed > 0));
+      queueBtn.classList.toggle('warn', (q.failed || 0) > 0);
       addBtn._extras = p.node_extras || [];
       setText(addBtn, `Fold ${addBtn._extras.length} outside the seats`); addBtn.hidden = !addBtn._extras.length;
       const list = projectAgents(pid);
@@ -1265,6 +1272,108 @@ function fleetPanel() {
   const unRows = keyedList(unBox, (p) => p.host + ':' + p.pid, untrackedRow);
   const unEmpty = h('div', { class: 'muted small', text: 'Nothing heavy is running outside a tracked job.' });
   const wb = h('div', { class: 'muted small fl-wb' });
+  const vMode = h('span', { class: 'vast-pill m-off', text: 'OFF' });
+  const vMeta = h('span', { class: 'muted small' });
+  const vToggle = h('button', { class: 'pbtn vast-toggle', type: 'button', text: 'Turn ON', title: 'Toggle Vast 6-slot chainer ON/OFF (demand-rents from sb queue --pool vast)' });
+  const vCfgBtn = h('button', { class: 'pbtn', type: 'button', text: 'Config' });
+  const vSlotsBox = h('div', { class: 'vast-slots' });
+  const vErr = h('div', { class: 'err small', hidden: true });
+  const vcSlots = h('input', { type: 'number', min: 1, max: 12, 'aria-label': 'Max slots' });
+  const vcDph = h('input', { type: 'number', step: '0.05', min: '0.05', 'aria-label': 'Max $/h per slot' });
+  const vcTot = h('input', { type: 'number', step: '0.1', min: '0.1', 'aria-label': 'Max total $/h' });
+  const vcCred = h('input', { type: 'number', step: '0.5', min: '0.5', 'aria-label': 'Credit floor $' });
+  const vcPreset = h('select', { 'aria-label': 'GPU preset' },
+    h('option', { value: 'rtxp6k', text: '1x RTX PRO 6000 (96GB · default)' }),
+    h('option', { value: 'rtxp6k-2x', text: '2x RTX PRO 6000' }),
+    h('option', { value: 'rtxp6k-4x', text: '4x RTX PRO 6000' }),
+    h('option', { value: 'gb10', text: '1x GB10 (128GB)' }),
+    h('option', { value: 'rtx5090', text: '1x RTX 5090 (32GB)' }),
+    h('option', { value: 'rtx4090', text: '1x RTX 4090 (24GB)' }),
+    h('option', { value: 'any24', text: 'Any verified >=24GB' }),
+    h('option', { value: 'custom', text: 'Custom query' }));
+  const vcQuery = h('input', { type: 'text', class: 'vast-wide', placeholder: 'vastai offer query (auto-filled by preset, or customize)', 'aria-label': 'Default GPU query', autocomplete: 'off' });
+  const vcWarm = h('input', { type: 'checkbox' });
+  const vcSave = h('button', { class: 'btn primary small', type: 'submit', text: 'Save' });
+  const vcCancel = h('button', { class: 'btn ghost small', type: 'button', text: 'Cancel' });
+  const vCfgForm = h('form', { class: 'vast-cfg', hidden: true },
+    h('div', { class: 'vast-cfg-grid' },
+      h('label', null, 'Slots', vcSlots), h('label', null, 'Max $/h/slot', vcDph),
+      h('label', null, 'Max total $/h', vcTot), h('label', null, 'Credit floor $', vcCred),
+      h('label', { class: 'vast-wide' }, 'GPU preset (chooseable; per-job payload can also override)', vcPreset),
+      h('label', { class: 'vast-wide' }, 'GPU query (optional custom override)', vcQuery)),
+    h('div', { class: 'vast-cfg-foot' },
+      h('label', { class: 'pq-chk' }, vcWarm, ' keep warm standby when queue empty (OFF = immediate zero-idle kill)'),
+      h('span', { class: 'spacer' }), vcCancel, vcSave));
+  const vastBox = h('div', { class: 'vast-box' },
+    h('div', { class: 'vast-head' }, h('b', { text: 'Vast Chainer' }), vMode, vMeta, h('span', { class: 'spacer' }), vCfgBtn, vToggle),
+    vCfgForm, vSlotsBox, vErr);
+  let lastVast = null;
+  vCfgBtn.addEventListener('click', () => {
+    vCfgForm.hidden = !vCfgForm.hidden;
+    if (!vCfgForm.hidden && lastVast && lastVast.settings) {
+      const s = lastVast.settings;
+      vcSlots.value = s.max_slots ?? 6;
+      vcDph.value = s.max_dph_per_slot ?? 2.0;
+      vcTot.value = s.max_total_dph ?? 10.0;
+      vcCred.value = s.min_credit_usd ?? 5.0;
+      vcPreset.value = s.gpu_preset || 'rtxp6k';
+      vcQuery.value = s.default_gpu_query || '';
+      vcWarm.checked = !!s.warm_standby;
+    }
+  });
+  vcCancel.addEventListener('click', () => { vCfgForm.hidden = true; });
+  vCfgForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    vcSave.disabled = true;
+    try {
+      const body = {
+        max_slots: +vcSlots.value, max_dph_per_slot: +vcDph.value,
+        max_total_dph: +vcTot.value, min_credit_usd: +vcCred.value,
+        gpu_preset: vcPreset.value, warm_standby: vcWarm.checked,
+      };
+      if (vcPreset.value === 'custom' && vcQuery.value.trim()) body.default_gpu_query = vcQuery.value.trim();
+      await api('POST', '/vast/config', body);
+      toast('Vast chainer config saved'); vCfgForm.hidden = true; tick();
+    } catch (err) { toast(err.message, 'err'); } finally { vcSave.disabled = false; }
+  });
+  guarded(vToggle, async () => {
+    const next = !(lastVast && lastVast.enabled);
+    const r = await api('POST', '/vast/toggle', { enabled: next });
+    toast(`Vast chainer ${r.enabled ? 'ON' : 'OFF'}`);
+    tick();
+  });
+  function renderVast(v) {
+    lastVast = v;
+    if (!v) { vastBox.hidden = true; return; }
+    vastBox.hidden = false;
+    setText(vMode, (v.mode || 'off').toUpperCase().replace('_', ' '));
+    setCls(vMode, 'vast-pill m-' + (v.mode || 'off'));
+    const cred = v.credit_usd != null ? `$${Number(v.credit_usd).toFixed(2)} credit` : 'credit —';
+    setText(vMeta, `${v.active_slots || 0}/${v.max_slots || 6} slots · $${Number(v.total_dph || 0).toFixed(2)}/h · ${cred} · ${v.queued_vast || 0} queued`);
+    setText(vToggle, v.enabled ? 'Turn OFF' : 'Turn ON');
+    vToggle.classList.toggle('on', !!v.enabled);
+    setText(vErr, v.last_error || ''); vErr.hidden = !v.last_error;
+    const cards = (v.slots || []).map((s) => {
+      const empty = s.state === 'empty';
+      const delBtn = !empty ? h('button', { class: 'pbtn vast-x', type: 'button', text: '×', title: `Destroy owned Vast slot ${s.slot}`, onclick: async () => {
+        try { await api('POST', '/vast/destroy', { target: s.slot }); toast(`Destroyed Vast slot ${s.slot}`); tick(); } catch (err) { toast(err.message, 'err'); }
+      } }) : null;
+      return h('div', { class: 'vast-slot st-' + s.state },
+        h('div', { class: 'vast-sh' }, h('b', { text: `S${s.slot}` }), h('span', { class: 'muted small', text: s.state }), h('span', { class: 'spacer' }), delBtn),
+        empty ? h('div', { class: 'muted small', text: 'idle / unrented' })
+          : h('div', { class: 'small' },
+            h('div', { text: `${s.num_gpus || 1}x ${s.gpu_name || 'GPU'} · $${Number(s.dph || 0).toFixed(2)}/h` }),
+            h('div', { class: 'muted', text: s.queue_item_id ? `#${s.queue_item_id} ${s.task_title || ''}` : (s.instance_id ? `id ${s.instance_id}` : '') })));
+    });
+    for (const ex of (v.external_instances || [])) {
+      cards.push(h('div', { class: 'vast-slot st-ext', title: 'External Vast instance (not created by chainer; counted toward slot cap)' },
+        h('div', { class: 'vast-sh' }, h('b', { text: 'EXT' }), h('span', { class: 'muted small', text: ex.state || 'running' })),
+        h('div', { class: 'small' },
+          h('div', { text: `${ex.num_gpus || 1}x ${ex.gpu_name || 'GPU'} · $${Number(ex.dph || 0).toFixed(2)}/h` }),
+          h('div', { class: 'muted', text: `${ex.label || ex.id} (${Math.round(ex.gpu_util || 0)}% GPU)` }))));
+    }
+    vSlotsBox.replaceChildren(...cards);
+  }
   const closeHalt = () => { haltForm.hidden = true; haltBtn.hidden = false; reasonIn.value = ''; };
   haltBtn.addEventListener('click', () => { haltForm.hidden = false; haltBtn.hidden = true; reasonIn.focus(); });
   haltCancel.addEventListener('click', closeHalt);
@@ -1286,7 +1395,7 @@ function fleetPanel() {
   });
   const el = h('section', { class: 'block fleet' },
     h('h2', null, 'Fleet ', count, h('span', { class: 'spacer' }), haltBtn, haltForm),
-    hostBox, hint,
+    hostBox, hint, vastBox,
     h('h3', null, 'Jobs ', jobsN), jobBox, jobsEmpty,
     h('h3', null, 'Untracked ', unN), unBox, unEmpty, wb);
   let detail = null, inflight = false, lastFetch = 0;
@@ -1327,6 +1436,7 @@ function fleetPanel() {
       hint.hidden = !hint.textContent;
       haltBtn.disabled = !!f.halt;
       setAttr(haltBtn, 'title', f.halt ? 'HALT is already raised; the banner at the top lowers it' : 'Stop every tracked job and raise HALT on every host (sb halt)');
+      renderVast(S.ov && S.ov.vast);
       fetchDetail();
     },
   };
@@ -1949,6 +2059,7 @@ function projectView(pid, initialAgent) {
   const shellBtn = h('button', { class: 'pbtn', type: 'button', text: '+ Shell', title: 'Open a plain bash shell in this project' });
   const summonBtn = h('button', { class: 'pbtn', type: 'button', text: 'Summon', title: 'Side agent beside the focused agent: a much bigger /btw that leaves it undisturbed' });
   const shareBtn = h('button', { class: 'pbtn', type: 'button', text: 'Shared', title: "What this project's agents are doing, and their shared notes" });
+  const queueBtn = h('button', { class: 'pbtn pq-hbtn', type: 'button', text: 'Queue', title: 'Canonical project queue (sb queue): deterministic queue agents write and fleet managers claim', onclick: () => openProjectQueue(pid) });
   const teamBtn = h('button', { class: 'pbtn', type: 'button', text: 'Team', title: 'Messages, notes and decisions between this project\'s agents and you, on a timeline', onclick: () => openTeam(pid) });
   const memFilesBtn = h('button', { class: 'pbtn', type: 'button', text: 'Memory', title: 'This project\'s running memory, its conversation outlines and transcripts, and every memory file its agents wrote: read and edit them', onclick: () => openMemFiles(pid, null) });
   const insBtn = h('a', { class: 'pbtn', href: '#/insights/' + enc(pid), text: 'Insights', title: 'Token use, cost, tools and activity for this project' });
@@ -2024,7 +2135,7 @@ function projectView(pid, initialAgent) {
   const side = h('aside', { class: 'side' }, shareSec, limSec, srcSec);
   const el = h('div', { class: 'pv' },
     h('div', { class: 'pv-head' }, h('a', { class: 'back', href: '#/', text: '← Projects', title: 'Back to all projects' }), pinBtn, name, goal,
-      h('span', { class: 'spacer' }), seg, addBtn, summonBtn, shellBtn, outRead, outWrite, teamBtn, insBtn, memFilesBtn, shareBtn, limBtn, srcBtn, killBtn),
+      h('span', { class: 'spacer' }), seg, addBtn, summonBtn, shellBtn, outRead, outWrite, queueBtn, teamBtn, insBtn, memFilesBtn, shareBtn, limBtn, srcBtn, killBtn),
     form.el, summonForm,
     h('div', { class: 'pv-bar' }, tabsBox, h('span', { class: 'spacer' }), ctl.el),
     h('div', { class: 'pv-body' }, h('div', { class: 'stage-wrap' }, stage), side));
@@ -2644,6 +2755,19 @@ function syncModelLists() {
 }
 $('#tb-shell').addEventListener('click', () => openShell(parseRoute().pid || 'unsorted'));
 $('#tb-setup').addEventListener('click', () => { location.hash = '#/setup'; });
+if (window.AtlasOmni) {
+  const omniShell = window.AtlasOmni.mountShell({
+    defaultMode: 'power_user',
+    getProject: () => parseRoute().pid || 'switchboard',
+    onModeChange: (m) => {
+      if (m === 'power_user') {
+        requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
+      }
+    },
+  });
+  const omniBtn = $('#tb-omni');
+  if (omniBtn) omniBtn.addEventListener('click', () => omniShell.setMode('prompt'));
+}
 window.addEventListener('hashchange', route);
 route();
 tick();

@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Why Switchboard</title>
+<style>
+  :root {
+    --bg: #0a0b0c; --ink: #f3f1ea; --body: #d6d4cd; --grey: #8d9197; --dim: #5d6166;
+    --rule: #3b3e42; --box: #121416; --line: #2b2e32; --green: #82C232; --red: #e5534b;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { background: var(--bg); }
+  body {
+    width: 1168px; height: 1594px; padding: 18px 17px 0; color: var(--body);
+    font: 400 15.5px/1.42 "Noto Sans", sans-serif; overflow: hidden;
+  }
+  code, .mono { font-family: "Noto Sans Mono", monospace; }
+  .brand { display: flex; align-items: center; justify-content: space-between; height: 26px; }
+  .brand b { display: flex; align-items: center; gap: 9px; color: var(--ink); font-size: 18.5px; font-weight: 700; }
+  .brand span { color: var(--grey); font-size: 14px; }
+  h1 {
+    margin-top: 26px; color: var(--ink); font: 700 46px/1.14 "Noto Serif", serif; letter-spacing: -0.3px;
+  }
+  .sub { margin-top: 16px; max-width: 1010px; color: var(--body); font-size: 19px; line-height: 1.45; }
+  .sub code { font-size: 17px; }
+  .band { display: flex; gap: 34px; margin-top: 30px; padding-top: 22px; border-top: 1px solid var(--rule); }
+  .left { flex: 0 0 280px; }
+  .left .n { color: var(--green); font: 700 13.5px/1 "Noto Sans Mono", monospace; letter-spacing: 1px; }
+  .left h2 { margin-top: 14px; color: var(--ink); font: 700 25px/1.2 "Noto Serif", serif; }
+  .left p { margin-top: 11px; }
+  .left code { font-size: 14px; color: var(--ink); }
+  .right { flex: 1; min-width: 0; }
+  .cap { color: var(--grey); font-size: 13.5px; }
+  .box {
+    border: 1px solid var(--line); border-radius: 7px; background: var(--box); padding: 9px 12px;
+    color: var(--ink); font-size: 14.5px; line-height: 1.3;
+  }
+  .box small { display: block; margin-top: 3px; color: var(--grey); font-size: 12.5px; line-height: 1.32; }
+  .box.g { border-color: var(--green); }
+  .box.dash { border-style: dashed; background: none; }
+  .row { display: flex; align-items: stretch; gap: 0; }
+  .arrow { flex: 0 0 34px; display: flex; align-items: center; justify-content: center; color: var(--green); font-size: 24px; font-weight: 700; }
+
+  /* band 01 */
+  .b1top .box { flex: 1; }
+  .drop { height: 30px; margin: 0 0 0 50%; border-left: 2px solid var(--green); position: relative; }
+  .drop span { position: absolute; left: 14px; top: 5px; white-space: nowrap; }
+  .drop span.l { left: auto; right: 100%; margin-right: 16px; }
+  .panes { display: grid; grid-template-columns: repeat(7, 1fr); gap: 7px; border-top: 2px solid var(--green); padding-top: 10px; }
+  .panes .box { padding: 8px 8px; font-size: 13.5px; text-align: center; }
+  .panes .box small { font-size: 11.5px; }
+
+  /* band 02 */
+  .lanes { display: flex; align-items: stretch; }
+  .proj { flex: 1; border: 1px solid var(--line); border-radius: 9px; padding: 10px 12px 12px; }
+  .proj.a { border-color: var(--green); }
+  .proj h3 { font: 700 13px/1 "Noto Sans", sans-serif; letter-spacing: 0.6px; color: var(--grey); text-transform: uppercase; }
+  .proj.a h3 { color: var(--green); }
+  .chips { display: flex; align-items: center; margin-top: 10px; }
+  .chip { flex: 1; text-align: center; border: 1px solid var(--line); border-radius: 15px; padding: 5px 4px; color: var(--ink); font-size: 13.5px; background: var(--box); }
+  .chips i { flex: 0 0 26px; text-align: center; color: var(--green); font-style: normal; font-size: 15px; }
+  .proj.b .chip { color: var(--grey); }
+  .proj.b .chips i { color: var(--dim); }
+  .shelf { margin-top: 9px; display: flex; gap: 6px; }
+  .shelf span { flex: 1; text-align: center; border-radius: 5px; background: #1b1e21; padding: 4px 2px; font-size: 12.5px; color: var(--body); }
+  .proj.b .shelf span { color: var(--dim); }
+  .wall { flex: 0 0 132px; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; position: relative; }
+  .wall::before { content: ""; position: absolute; top: 0; bottom: 0; left: 50%; border-left: 2px dashed var(--red); }
+  .wall b { position: relative; background: var(--bg); padding: 4px 0; color: var(--red); font-size: 12.5px; font-weight: 700; line-height: 1.3; }
+  .wall small { position: relative; background: var(--bg); padding: 3px 0 4px; color: var(--grey); font-size: 11.5px; line-height: 1.3; }
+  table { width: 100%; border-collapse: collapse; }
+  td { padding: 6px 0; border-top: 1px solid var(--line); vertical-align: top; font-size: 14.5px; }
+  tr:first-child td { border-top: 0; }
+  td.k { width: 196px; color: var(--ink); white-space: nowrap; }
+  td.k code { font-size: 14px; color: var(--green); }
+  .tools { margin-top: 12px; }
+
+  /* band 03 */
+  .flow { display: flex; align-items: stretch; }
+  .flow .box { flex: 1; }
+  .flow .box code { font-size: 14.5px; color: var(--green); font-weight: 700; }
+  .hosts { flex: 0 0 196px; display: flex; flex-direction: column; gap: 5px; }
+  .hosts .box { padding: 5px 10px; font-size: 13.5px; }
+  .hosts .box small { display: inline; margin: 0 0 0 4px; }
+  .halt { margin-top: 12px; border: 1px solid var(--red); border-radius: 7px; padding: 8px 12px; font-size: 14.5px; color: var(--ink); }
+  .halt code { color: var(--red); font-weight: 700; }
+  .caps { margin-top: 9px; }
+
+  /* band 04 */
+  .when td.k { width: 300px; white-space: normal; color: var(--grey); padding-right: 18px; }
+  .when td { font-size: 14.5px; color: var(--ink); }
+  .when th { text-align: left; padding-bottom: 6px; color: var(--grey); font: 700 12px/1 "Noto Sans", sans-serif; letter-spacing: 0.7px; text-transform: uppercase; }
+  .when tr:nth-child(2) td { border-top: 1px solid var(--rule); }
+
+  footer { margin-top: 28px; padding-top: 13px; border-top: 1px solid var(--rule); display: flex; justify-content: space-between; color: var(--grey); font-size: 13.5px; }
+</style>
+</head>
+<body>
+
+<div class="brand">
+  <b>
+    <svg width="24" height="20" viewBox="0 0 24 20" fill="none" stroke="#82C232" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M3 4h5c4 0 4 6 8 6h3M3 16h5c4 0 4-6 8-6"/><circle cx="20.5" cy="10" r="1.6" fill="#82C232"/>
+    </svg>
+    Switchboard
+  </b>
+  <span>Local hub for AI coding agents</span>
+</div>
+
+<h1>Run Claude Code, Codex and other coding agents side by side on one local page.</h1>
+<p class="sub">A hub on your own machine that keeps each agent in a real terminal, keeps projects apart, schedules their jobs on the machines you have, and keeps them going while you are away. Plain Python on <code>127.0.0.1:8802</code>, MIT.</p>
+
+<section class="band">
+  <div class="left">
+    <div class="n">01</div>
+    <h2>The vendors' own CLIs, side by side</h2>
+    <p>Each agent is the real interactive CLI in its own detached pseudo-terminal. Closing the browser tab or restarting the hub does not end it.</p>
+    <p>The hub is one Python process with nothing to <code>pip install</code>.</p>
+  </div>
+  <div class="right">
+    <div class="row b1top">
+      <div class="box">Browser page<small>one to four terminal panes per project</small></div>
+      <div class="arrow">⇄</div>
+      <div class="box g">Hub on <span class="mono">127.0.0.1:8802</span><small>projects, agents, messages, queues; state in SQLite</small></div>
+      <div class="arrow">⇄</div>
+      <div class="box"><span class="mono">sb</span> command<small>on every agent's PATH and in your shell</small></div>
+    </div>
+    <div class="drop"><span class="cap l">the hub reconnects after a restart</span><span class="cap">one holder process per terminal, about 2 MB of scrollback</span></div>
+    <div class="panes">
+      <div class="box">Claude Code<small>Anthropic</small></div>
+      <div class="box">Codex CLI<small>OpenAI</small></div>
+      <div class="box">Gemini CLI<small>Google</small></div>
+      <div class="box">Hermes Agent<small>Nous Research</small></div>
+      <div class="box">Antigravity CLI<small>Google</small></div>
+      <div class="box">Built-in agent<small>any OpenAI-compatible endpoint</small></div>
+      <div class="box dash">atlas-ingine pane<small>HTTP to a local server, no terminal</small></div>
+    </div>
+  </div>
+</section>
+
+<section class="band">
+  <div class="left">
+    <div class="n">02</div>
+    <h2>Projects kept apart, agents inside one working together</h2>
+    <p>An agent messages, reads and launches inside its own project. The hub works out who is calling from the calling process and its ancestors, not from what the caller says.</p>
+    <p>Inside a project, coordination goes through four commands.</p>
+  </div>
+  <div class="right">
+    <div class="lanes">
+      <div class="proj a">
+        <h3>Project A</h3>
+        <div class="chips"><div class="chip">lead</div><i>⇄</i><div class="chip">architect</div><i>⇄</i><div class="chip">tasker</div></div>
+        <div class="shelf"><span>messages</span><span>context, notes</span><span>memory</span><span>claims</span></div>
+      </div>
+      <div class="wall"><b>project barrier</b><small>cross-project calls refused unless you open them</small></div>
+      <div class="proj b">
+        <h3>Project B</h3>
+        <div class="chips"><div class="chip">lead</div><i>⇄</i><div class="chip">architect</div><i>⇄</i><div class="chip">tasker</div></div>
+        <div class="shelf"><span>messages</span><span>context, notes</span><span>memory</span><span>claims</span></div>
+      </div>
+    </div>
+    <table class="tools">
+      <tr><td class="k"><code>sb send</code></td><td>delivered once: typed into an idle terminal, confirmed from the session transcript</td></tr>
+      <tr><td class="k"><code>sb context</code> · <code>sb note</code></td><td>read on demand; nothing is pushed into an agent's context</td></tr>
+      <tr><td class="k"><code>sb memory</code></td><td>three layers; every line cites the conversation it came from</td></tr>
+      <tr><td class="k"><code>sb attest</code></td><td>the hub checks the job ids and files an agent names before it reports "done"</td></tr>
+    </table>
+  </div>
+</section>
+
+<section class="band">
+  <div class="left">
+    <div class="n">03</div>
+    <h2>Compute on several machines, scheduled and bounded</h2>
+    <p>Agents do not launch work by hand. They queue it, and the hub places it on a host with room as a systemd unit with memory and runtime limits.</p>
+    <p>One command stops tracked work on every host.</p>
+  </div>
+  <div class="right">
+    <div class="flow">
+      <div class="box"><code>sb work</code><small>what needs doing: one list for you and every agent</small></div>
+      <div class="arrow">→</div>
+      <div class="box"><code>sb queue</code><small>what should run: one queue per project, claimed atomically</small></div>
+      <div class="arrow">→</div>
+      <div class="box g"><code>sb run</code> · <code>sb chain</code><small>placed, bounded, tracked; chains and soak jobs refill a pool</small></div>
+      <div class="arrow">→</div>
+      <div class="hosts">
+        <div class="box">this machine</div>
+        <div class="box">workstation<small>ssh</small></div>
+        <div class="box">gpu-box<small>ssh</small></div>
+        <div class="box dash">Vast.ai<small>up to 6 rented slots</small></div>
+      </div>
+    </div>
+    <div class="halt"><code>sb halt</code> &nbsp;Owner only. Tracked jobs stop on every host, and systemd guards refuse restarts until <span class="mono">sb unhalt</span>.</div>
+    <p class="cap caps">Vast.ai chainer defaults: off · $2.00/h per slot · $10.00/h in total · $5.00 credit floor · 180 min per slot · an idle slot is destroyed</p>
+  </div>
+</section>
+
+<section class="band">
+  <div class="left">
+    <div class="n">04</div>
+    <h2>Keeps running while you are away</h2>
+    <p>The hub handles the events that normally stop an unattended agent, and files what only you can decide in one inbox.</p>
+    <p>One paired phone can reach the page over HTTPS.</p>
+  </div>
+  <div class="right">
+    <table class="when">
+      <tr><th>When</th><th>Switchboard</th></tr>
+      <tr><td class="k">an account reaches 95 % of a usage limit</td><td>moves the agent to another of your accounts at its next turn boundary</td></tr>
+      <tr><td class="k">a conversation passes its model's context mark</td><td>clears it at a natural pause and keeps an outline in project memory</td></tr>
+      <tr><td class="k">a terminal stops on a compact request or an API error</td><td>types the compact command, or reports the error to you</td></tr>
+      <tr><td class="k">an agent needs a decision or a permission</td><td>lists it in the Owner Inbox with the answer buttons</td></tr>
+      <tr><td class="k">you are not at the machine</td><td>lets exactly one paired phone in through an HTTPS gate</td></tr>
+    </table>
+  </div>
+</section>
+
+<footer>
+  <span>Diagrams show structure. Every number is a default read from the source; Switchboard publishes no performance figures.</span>
+  <span>MIT · Atlas3DSS</span>
+</footer>
+
+</body>
+</html>

@@ -135,6 +135,9 @@ def _parse(line, provider):
     if provider == "antigravity":
         from . import antigravity
         return antigravity.entries(line)
+    if provider == "atlas-ingine":
+        from . import ingine
+        return ingine.entries(line)
     if '"type"' not in line:
         return []
     try:
@@ -167,6 +170,9 @@ def read_chat(path, provider, limit=40, before=None, after=None):
     if provider == "antigravity" and path:
         from . import antigravity
         return antigravity.read_chat(path, limit, before, after)
+    if provider == "atlas-ingine" and path:
+        from . import ingine
+        return ingine.read_chat(path, limit, before, after)
     if not path or not os.path.exists(path):
         return {"entries": [], "before": None, "latest": None}
     size = os.path.getsize(path)
@@ -225,6 +231,9 @@ def last_reply(path, provider):
     if provider == "antigravity" and path:
         from . import antigravity
         return antigravity.last_reply(path)
+    if provider == "atlas-ingine" and path:
+        from . import ingine
+        return ingine.last_reply(path)
     r = read_chat(path, provider, limit=40)
     parts, ts = [], None
     for ent in reversed(r["entries"]):
@@ -316,6 +325,9 @@ def usage_stats(path, provider, since_epoch):
     if provider == "antigravity" and path:
         from . import antigravity
         return antigravity.usage_stats(path, since_epoch)
+    if provider == "atlas-ingine" and path:
+        from . import ingine
+        return ingine.usage_stats(path, since_epoch)
     if not path or not os.path.exists(path):
         return out
     seen = set()

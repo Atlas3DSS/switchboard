@@ -1,0 +1,66 @@
+/* Shared by the guide_*.html pages. Sizes are output pixels: the pages render at 2790x1655 with scale 1, and the
+   README shows them about 900 px wide, so body text stays at 30 px or more. */
+:root {
+  --bg: #0d1117; --card: #161b22; --well: #0b0f14; --tagbg: #1b222d; --line: #2a313c;
+  --ink: #eef2f7; --body: #e3e8ee; --mute: #9da7b4; --cmd: #45c8d1;
+  --teal: #2fc4c4; --blue: #58a6ff; --green: #3fb950; --purple: #a371f7; --amber: #d29922; --red: #f0564d;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { background: var(--bg); }
+body {
+  width: 2790px; height: 1655px; padding: 54px 74px 0; overflow: hidden;
+  color: var(--body); font: 400 31px/1.34 "Noto Sans", sans-serif;
+}
+code, .mono { font-family: "Noto Sans Mono", monospace; }
+h1 { color: var(--ink); font-size: 66px; font-weight: 700; line-height: 1.2; }
+.sub { margin-top: 10px; color: var(--mute); font-size: 34px; line-height: 1.3; }
+.grid { margin-top: 36px; display: grid; grid-template-columns: repeat(3, 1fr); grid-auto-rows: 682px; gap: 30px; }
+
+.card {
+  display: flex; flex-direction: column; border: 5px solid var(--c); border-radius: 34px;
+  background: var(--card); padding: 24px 30px 28px;
+}
+.c1 { --c: var(--teal); } .c2 { --c: var(--blue); } .c3 { --c: var(--green); }
+.c4 { --c: var(--purple); } .c5 { --c: var(--amber); } .c6 { --c: var(--red); }
+.tag {
+  border: 3px solid var(--c); border-radius: 16px; background: var(--tagbg); padding: 9px 12px;
+  color: var(--c); font-size: 27px; font-weight: 700; letter-spacing: 1.5px; text-align: center;
+}
+.tag.mono { letter-spacing: 0; }
+h2 { margin-top: 20px; color: var(--ink); font-size: 42px; font-weight: 700; line-height: 1.2; }
+.desc { margin-top: 10px; color: var(--mute); }
+.desc code, li code { font-size: 28px; color: var(--ink); white-space: nowrap; }
+ul { margin-top: 18px; list-style: none; }
+li { position: relative; padding-left: 34px; margin-top: 9px; }
+li::before { content: "•"; position: absolute; left: 4px; color: var(--c); }
+
+.cmd {
+  margin-top: auto; border: 3px solid var(--line); border-radius: 18px; background: var(--well);
+  padding: 20px 26px; color: var(--cmd); font: 400 27.5px/1.45 "Noto Sans Mono", monospace; white-space: pre;
+}
+.cmd i { color: var(--mute); font-style: normal; }
+
+/* a small left-to-right flow inside a card */
+.flow { margin-top: 20px; display: flex; align-items: stretch; }
+.flow div {
+  flex: 1; display: flex; align-items: center; justify-content: center; text-align: center;
+  border: 3px solid var(--line); border-radius: 14px; background: var(--tagbg); padding: 10px 8px;
+  color: var(--ink); font-size: 27px; line-height: 1.22;
+}
+.flow div.on { border-color: var(--c); }
+.flow b { flex: 0 0 50px; display: flex; align-items: center; justify-content: center; color: var(--c); font-size: 40px; font-weight: 700; }
+
+/* a small top-to-bottom stack inside a card */
+.stack { margin-top: 18px; }
+.stack div {
+  border: 3px solid var(--line); border-radius: 14px; background: var(--tagbg); padding: 8px 18px;
+  color: var(--ink); font-size: 28px; line-height: 1.25;
+}
+.stack div span { color: var(--mute); }
+.stack div + div { margin-top: 34px; position: relative; }
+.stack div + div::before { content: "↓"; position: absolute; left: 50%; top: -36px; transform: translateX(-50%); color: var(--c); font-size: 34px; font-weight: 700; line-height: 1; }
+
+/* a two-column list of defaults inside a card */
+.kv { margin-top: 18px; display: grid; grid-template-columns: 1fr 1fr; gap: 8px 22px; }
+.kv div { display: flex; justify-content: space-between; border-bottom: 2px solid var(--line); padding-bottom: 5px; font-size: 29px; color: var(--mute); }
+.kv div b { color: var(--ink); font-weight: 700; }

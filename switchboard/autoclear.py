@@ -22,8 +22,7 @@ import time
 from . import memory
 from .store import epoch
 
-DEFAULTS = {"fable": 382_000, "opus": 482_000, "haiku": 650_000, "codex": 125_000,
-            "neon": 470_000, "antigravity": 750_000}
+DEFAULTS = {"fable": 382_000, "opus": 482_000, "haiku": 650_000, "codex": 125_000}
 QUIET_S = 20         # the screen holds still this long after the turn before the clear is typed
 FOLLOW_S = 90        # the new session should show up by then; if not, the clear is taken as not done
 RETRY_S = 1800       # a clear that did not take is tried again no sooner than this
@@ -55,7 +54,8 @@ def state(store, aid):
 
 
 def eligible(agent):
-    return (agent["mode"] == "terminal" and agent["provider"] in ("claude", "codex", "antigravity")
+    # Antigravity uses its own native compaction (/compact); wiping with /clear hurts continuity.
+    return (agent["mode"] == "terminal" and agent["provider"] in ("claude", "codex")
             and not agent.get("gone") and agent.get("role") not in ("helper", "desk") and agent.get("session_id"))
 
 
@@ -79,6 +79,10 @@ def check(terms, agent, t):
         return
     if aid in terms.switching or not t.alive:
         return
+    if getattr(t, "listeners", None):
+        return  # owner is currently viewing this terminal on a page; never clear mid-read
+    if time.time() - (getattr(t, "last_viewed", 0.0) or 0.0) < QUIET_S:
+        return  # viewer just left or tab is reloading; wait before clearing
     ready, busy, comp = t.view()
     if not ready or busy or comp or t.dialog() or t.background():
         return

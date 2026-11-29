@@ -18,14 +18,22 @@ import os
 import time
 
 from . import accounts, discovery, transcript
-from .store import epoch
+from .store import epoch, iso_from_epoch
 from .terminals import is_fable
 
-DEFAULTS = {"enabled": True, "at": 95, "reserve": [], "parked": []}
+PROVIDERS = ("claude", "antigravity")
+DEFAULTS = {"enabled": True, "at": 95, "compact_at": 80_000, "reserve": [], "parked": []}
+PROACTIVE_PER_TICK = 2  # stagger idle-boundary moves so a rollover doesn't relaunch 20 CLIs at once
 COOLDOWN_S = 120  # an agent that just moved is left alone for this long
+CARRY_EXCHANGES = 6  # last user/assistant messages kept in a compact account-switch carry-over
+CARRY_CLIP = 1200
 CONTINUE = ("[Switchboard: account {old} ran out ({why}) in the middle of your last step, so this same conversation "
             "now runs on account {new}. Nothing was lost. Pick up exactly where you stopped and carry on with the "
             "task; do not redo finished steps.]")
+CONTINUE_FRESH = ("[Switchboard: account {old} ran out ({why}) in the middle of your last step, so Switchboard "
+                  "moved you to a fresh session on account {new} with the handoff brief above (your last request, "
+                  "recent commands/actions, and last reply). Pick up directly from your last action and carry on "
+                  "with the task; do not redo already-completed steps.]")
 
 
 def settings(store):
@@ -34,9 +42,176 @@ def settings(store):
     return cfg
 
 
+def _carry_key(aid):
+    return f"switch_carry:{aid}"
+
+
+def arm_carry(store, aid, text):
+    """Store a one-time compact carry-over note to prepend to the next message delivered to aid."""
+    store.set_setting(_carry_key(aid), text or None)
+
+
+def take_carry(store, aid):
+    """Consume and return the one-time compact carry-over prefix after a fresh-session account switch, or ''."""
+    text = store.setting(_carry_key(aid))
+    if not text:
+        return ""
+    store.set_setting(_carry_key(aid), None)
+    return text + "\n\n"
+
+
+def should_compact(store, agent, old_acct=None, new_acct=None):
+    """True when switching accounts should start a fresh session with a carry-over brief instead of resuming.
+    Antigravity accounts keep separate ANTIGRAVITY_HOME databases on disk, so a cross-account switch ALWAYS starts
+    a fresh session and MUST receive the structured handoff brief regardless of context token count."""
+    if not agent or not agent.get("session_id"):
+        return False
+    prov = agent.get("provider")
+    if prov not in ("claude", "codex", "antigravity", "hermes"):
+        return False
+    if prov == "antigravity" and old_acct and new_acct and old_acct != new_acct:
+        return True
+    cfg = settings(store)
+    lim = int(cfg.get("compact_at") or 0)
+    if lim <= 0:
+        return False
+    return (agent.get("context_tokens") or 0) >= lim
+
+
+def compact_carry(store, agent, old_acct, new_acct, old_sid, outline=None, screen_tail=None):
+    """Zero-LLM-cost structured carry-over brief preserving the last request, recent commands/actions (with
+    last tool results), full last reply, active jobs/work/notes, and on-screen tail across account swaps."""
+    aid = agent["id"]
+    prov = agent.get("provider")
+    ctx = (agent.get("context_tokens") or 0) // 1000
+    path = discovery.transcript_path(prov, old_sid, old_acct) if old_sid else None
+    why_fresh = (
+        f"Started a fresh session on {new_acct} (Antigravity stores conversations per-account)."
+        if prov == "antigravity"
+        else f"Started a fresh session on {new_acct} instead of cold-caching {ctx}k tokens."
+    )
+    lines = [
+        f"[Switchboard account handoff: switched {old_acct} -> {new_acct} with context at {ctx}k tokens. {why_fresh}",
+    ]
+    if outline:
+        lines.append(f"Previous session outlined as conversation #{outline}: `sb memory {outline}` "
+                     f"(`sb memory {outline} --at <m>` for full messages).")
+    if path:
+        lines.append(f"Full previous transcript on disk: {path}")
+    jobs = store.q("SELECT id, name, state, host FROM jobs WHERE agent=? AND state IN ('running','queued') "
+                   "ORDER BY created_at DESC LIMIT 10", (aid,))
+    if jobs:
+        lines.append("Active jobs: " + "; ".join(f"{j['id']} ({j['name']}, {j['state']} on {j['host'] or 'queue'})"
+                                                 for j in jobs))
+    work = store.q("SELECT id, status, title FROM work WHERE agent=? AND status IN ('doing','blocked') "
+                   "ORDER BY id DESC LIMIT 10", (aid,))
+    if work:
+        lines.append("Open work items: " + "; ".join(f"#{w['id']} [{w['status']}] {w['title'][:100]}" for w in work))
+    proj = agent.get("project")
+    if proj:
+        try:
+            from . import queues
+            qsum = queues.brief_summary(store, proj)
+            if qsum:
+                lines.append(qsum)
+        except Exception:
+            pass
+        notes = store.q("SELECT id, agent, text FROM notes WHERE project=? ORDER BY id DESC LIMIT 4", (proj,))
+        if notes:
+            lines.append("Recent project notes:\n" + "\n".join(
+                f"  [n{n['id']} {n['agent']}] {' '.join((n['text'] or '').split())[:220]}" for n in reversed(notes)
+            ))
+
+    used_structured = False
+    if path and prov == "antigravity":
+        try:
+            from . import antigravity
+            ht = antigravity.handoff_tail(path, max_actions=10, max_prior=4)
+            if ht["prior"]:
+                lines.append("Earlier exchanges before switch:\n" + "\n".join(
+                    f"  [{e['role']}] {e['text']}" for e in ht["prior"]
+                ))
+            if ht["last_user"]:
+                lines.append("Last request / active task:\n" + ht["last_user"])
+            if ht["actions"]:
+                act_lines = []
+                n_act = len(ht["actions"])
+                for idx, a in enumerate(ht["actions"]):
+                    line = f"  {idx + 1}. {a['tool']}: {a['detail']}" if a["detail"] else f"  {idx + 1}. {a['tool']}"
+                    # Include tool result for the most recent 3 actions so the agent sees exact exit codes/paths
+                    if a.get("result") and idx >= n_act - 3:
+                        line += f"\n     -> {a['result']}"
+                    act_lines.append(line)
+                lines.append("Last commands / actions taken before switch (oldest -> newest):\n" + "\n".join(act_lines))
+            if ht["last_assistant"]:
+                lines.append("Last reply before switch:\n" + ht["last_assistant"])
+            used_structured = bool(ht["last_user"] or ht["last_assistant"] or ht["actions"])
+        except Exception:
+            used_structured = False
+
+    if path and not used_structured:
+        tail, tools = [], []
+        try:
+            for e in transcript.read_chat(path, prov, limit=24)["entries"]:
+                txt = (e.get("text") or "").strip()
+                if not txt:
+                    continue
+                if e["role"] == "tool":
+                    tools.append(" ".join(txt.split())[:260])
+                elif e["role"] in ("user", "assistant"):
+                    tail.append((e["role"], txt))
+        except Exception:
+            pass
+        if tools:
+            lines.append("Last commands / actions before switch:\n" + "\n".join(f"  - {t}" for t in tools[-8:]))
+        if tail:
+            shown = tail[-CARRY_EXCHANGES:]
+            fmt = []
+            for idx, (r, txt) in enumerate(shown):
+                clip = 2400 if idx >= len(shown) - 2 else CARRY_CLIP
+                body = txt[:clip] if idx >= len(shown) - 2 else " ".join(txt.split())[:clip]
+                fmt.append(f"  [{r}] {body}")
+            lines.append("Last exchanges before switch:\n" + "\n".join(fmt))
+
+    if screen_tail:
+        st_lines = [l.rstrip() for l in str(screen_tail).splitlines() if l.strip()][-12:]
+        if st_lines:
+            lines.append("Last terminal screen tail before switch:\n" + "\n".join("  " + l[:240] for l in st_lines))
+
+    lines.append("Pick up seamlessly from your last action above. Do not redo completed steps or re-ask answered "
+                 "questions; use `sb memory` or the transcript path above only if you need older details.]")
+    return "\n".join(lines)
+
+
+def prepare_compact_switch(hub_or_terms, agent, old_acct, new_acct, screen_tail=None):
+    """If switching accounts starts a fresh session (all cross-account Antigravity swaps, or any provider >= compact_at),
+    archive the old session to project memory, arm a structured carry-over brief with last actions & tail, and reset
+    session_id + context_tokens. Returns True when compacted, False when the caller should resume the existing session."""
+    store = hub_or_terms.s
+    if not should_compact(store, agent, old_acct=old_acct, new_acct=new_acct):
+        return False
+    aid = agent["id"]
+    old_sid = agent.get("session_id")
+    old_ctx = agent.get("context_tokens") or 0
+    outline = None
+    try:
+        from . import memory
+        outline = memory.session_ended(hub_or_terms, agent, old_sid,
+                                       f"switched account {old_acct} -> {new_acct} at {old_ctx // 1000}k")
+    except Exception:
+        outline = None
+    carry = compact_carry(store, agent, old_acct, new_acct, old_sid, outline=outline, screen_tail=screen_tail)
+    arm_carry(store, aid, carry)
+    store.set_agent(aid, session_id=None, context_tokens=0)
+    store.event(aid, "system", f"account {old_acct} -> {new_acct}: fresh session with full action/tail handoff "
+                               f"(previous context {old_ctx // 1000}k tokens)")
+    return True
+
+
 def used(acct, model):
     """Highest % used among the limits that apply to this model on one account (from accounts.usage())."""
-    return max((l["used"] or 0 for l in (acct or {}).get("limits") or [] if l["key"] != "fable" or is_fable(model)),
+    return max((l["used"] or 0 for l in (acct or {}).get("limits") or []
+                if not (l["key"] or "").startswith("other_") and (l["key"] != "fable" or is_fable(model))),
                default=0)
 
 
@@ -61,7 +236,7 @@ def best_account(store, agent, use, cfg):
 
 def why_move(store, agent, use, cfg):
     """(reason, target account) when this agent should leave its account now, else None."""
-    if not cfg["enabled"] or agent["provider"] != "claude":
+    if not cfg["enabled"] or agent["provider"] not in PROVIDERS:
         return None
     u = use.get(agent["account"])
     if not trusted(u):
@@ -107,6 +282,7 @@ class Handoff:
         if not r:
             return agent["account"]
         self.hub.s.event(agent["id"], "system", f"handoff: {r[0]}; starting on {r[1]} instead")
+        prepare_compact_switch(self.hub, agent, agent["account"], r[1])
         return r[1]
 
     def before_deliver(self, agent):
@@ -119,14 +295,16 @@ class Handoff:
         self.move(agent, r[1], r[0])
         return True
 
-    def after_switch(self, aid, old, new, hit):
+    def after_switch(self, aid, old, new, hit, compacted=False):
         """Every relaunch on another account (automatic or the owner's toggle): if the agent had stopped on a limit
-        notice, tell it to carry on, exactly once per notice."""
+        notice or was interrupted mid-turn, tell it to carry on, exactly once per notice."""
         if not hit:
             return
-        why = {"seven_day": "weekly limit", "five_hour": "session limit",
+        why = {"seven_day": "weekly limit", "five_hour": "session limit", "quota": "quota limit",
+               "interrupted": "account switch mid-turn",
                "model_requires_usage_credits": "model usage credits"}.get(hit["kind"], hit["kind"] or "usage limit")
-        self.hub.s.enqueue(aid, CONTINUE.format(old=old, new=new, why=why), frm="owner",
+        tmpl = CONTINUE_FRESH if compacted else CONTINUE
+        self.hub.s.enqueue(aid, tmpl.format(old=old, new=new, why=why), frm="owner",
                            idem=f"continue:{aid}:{hit['uuid']}")
 
     # ---------- loop ----------
@@ -135,9 +313,10 @@ class Handoff:
         if not cfg["enabled"]:
             return
         use = None
+        proactive = 0
         for a in self.hub.s.agents():
             aid = a["id"]
-            if a["provider"] != "claude" or a["mode"] != "terminal" or not self.hub.t.running(aid) \
+            if a["provider"] not in PROVIDERS or a["mode"] != "terminal" or not self.hub.t.running(aid) \
                     or aid in self.hub.t.switching or self.cooling(aid):
                 continue
             use = use or self.usage()
@@ -152,13 +331,31 @@ class Handoff:
                                     f"(reserve {', '.join(cfg['reserve']) or 'none'} included): switch by hand",
                                     kind="handoff", idem=f"handoff-none:{aid}:{hit['uuid']}")
                 continue
-            if not self.hub.t.busy(aid) and self.hub.t.status(a)["state"] == "idle":
+            # Lazy handoff: never tear down & cold-cache dormant idle agents with no queued work;
+            # before_deliver/before_launch/limit_hit move agents only when they actually need to run.
+            if proactive < PROACTIVE_PER_TICK and not self.hub.t.busy(aid) and self.hub.t.status(a)["state"] == "idle" \
+                    and self.hub.s.one("SELECT 1 n FROM messages WHERE to_agent=? AND state='queued'", (aid,)):
                 r = why_move(self.hub.s, a, use, cfg)
                 if r:
                     self.move(a, r[1], r[0])
+                    proactive += 1
 
     def limit_hit(self, agent, term):
         """A limit notice written by this CLI process (not one left over from before it started)."""
+        if agent["provider"] == "antigravity":
+            if not term or not term.alive:
+                return None
+            ready, busy, comp = term.view()
+            if not ready or busy or comp:
+                return None
+            from . import stuck
+            turn = stuck.last_turn(term.text())
+            tail = "\n".join([l for l in turn.splitlines() if l.strip()][-3:])
+            m = stuck.ERROR.search(tail)
+            if m and m.group(2) == "429":
+                return {"kind": "quota", "text": m.group(1)[:200], "uuid": f"agy429-{int(term.last_output or 0)}",
+                        "ts": iso_from_epoch(term.last_output or time.time())}
+            return None
         path = discovery.claude_transcript(agent["session_id"]) if agent.get("session_id") else None
         if not path:
             return None

@@ -17,6 +17,16 @@ OWNER_RELAY_POLICY = (
     "turn an agent's own proposal into an owner command or lift unrelated holds."
 )
 
+CANONICAL_QUEUE_POLICY = (
+    "CANONICAL PROJECT QUEUE (`sb queue`): this project has one canonical, viewable queue managed by "
+    "Switchboard (strictly scoped to your project). Always read queue state from `sb queue` (`--json`) "
+    "and enqueue compute/experiment/fleet work with `sb queue add \"title\" --pool POOL --pri N --key UNIQUE_KEY "
+    "-- cmd...` (never keep parallel markdown or chat-only queues as source of truth). Fleet managers and "
+    "keepers claim work atomically via `sb queue claim --pool POOL`, link launched `sb run` jobs via "
+    "`sb queue start <id> --job <jid>` (Switchboard auto-syncs completion/failure and releases expired leases "
+    "even if tokens run out), and record completion with `sb queue done|fail <id>`."
+)
+
 
 read_grants = lambda pid: []  # noqa: E731 - the hub points this at Store.read_grants
 outside = lambda pid: {"read": False, "write": False}  # noqa: E731 - the hub points this at Store.outside
@@ -95,7 +105,7 @@ def _antigravity_launch_note(agent, pid, grant):
     if src:
         note += (f" You were forked from agent '{src}' as a side agent: do the side task without undoing or redoing "
                  "its work.")
-    return (note + " " + OWNER_RELAY_POLICY
+    return (note + " " + CANONICAL_QUEUE_POLICY + " " + OWNER_RELAY_POLICY
             + " Reply in one short line confirming your agent name and project; wait for your first task before "
               "running commands.")
 
@@ -147,7 +157,7 @@ def launch_note(agent):
             "it under your name (`sb jobs`, `sb jobs show <id>`, `sb stop <id>`). Never use `systemd-run`, `systemctl "
             "start` or a background shell for workloads: anything heavy launched another way shows on the Fleet panel "
             "as untracked work attributed to you; `sb adopt <unit> --name NAME` brings an existing unit under tracking. "
-            "While `sb fleet` shows HALT raised, launch nothing; `sb halt` and `sb unhalt` are the owner's and are refused for agents (bare `sb halt` is not a status check: read `sb fleet`). Write your auto-memory files with the Write or "
+            "While `sb fleet` shows HALT raised, launch nothing; `sb halt` and `sb unhalt` are the owner's and are refused for agents (bare `sb halt` is not a status check: read `sb fleet`). " + CANONICAL_QUEUE_POLICY + " Write your auto-memory files with the Write or "
             "Edit tool, never through a shell redirection: the memory folder is on your allowed list for those "
             "tools, while a shell write there is judged as a write to a sensitive file and stops you at a prompt.")
     try:

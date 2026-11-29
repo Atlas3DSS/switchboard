@@ -566,6 +566,473 @@ def stop_cmd(args):
     return 0
 
 
+def _queue_project(args):
+    if getattr(args, "project", None):
+        return args.project
+    who = call("GET", "/api/whoami?" + urllib.parse.urlencode({"from": me()}))
+    if who.get("project"):
+        return who["project"]
+    sys.exit("sb: pass --project <project> when running outside an agent terminal")
+
+
+def _queue_line(it):
+    st = it.get("effective_state") or it.get("state")
+    wi = f" {it['work_item']}" if it.get("work_item") else ""
+    by = f" claimed={it['claimed_by']}" if it.get("claimed_by") else ""
+    jid = f" job={it['job_id']}" if it.get("job_id") else ""
+    soak = f" soak({it.get('runs_done', 0)}/{it['max_runs'] or '∞'})" if it.get("soak") else ""
+    why = f" [{it['dep_reason']}]" if it.get("dep_reason") else (
+        f" err={it['last_error'][:60]}" if it.get("last_error") else (
+            f" -> {it['result_summary'][:60]}" if it.get("result_summary") else ""))
+    return (f"#{it['id']:<4} {st:<9} p{it['priority']:<3} {it['pool']:<15} {it['title'][:46]:<46}"
+            f"{wi}{soak}{by}{jid}{why}")
+
+
+def queue_cmd(args):
+    proj = _queue_project(args)
+    enc_p = urllib.parse.quote(proj, safe="")
+    act = args.action or "list"
+    if act == "list":
+        q = {}
+        if args.pool:
+            q["pool"] = args.pool
+        if args.state:
+            q["state"] = args.state
+        if args.all:
+            q["all"] = "1"
+        res = call("GET", f"/api/projects/{enc_p}/queue" + ("?" + urllib.parse.urlencode(q) if q else ""))
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0
+        c = res["counts"]
+        print(f"Queue [{proj}]  running={c.get('running', 0)} claimed={c.get('claimed', 0)} "
+              f"queued={c.get('queued', 0)} blocked={c.get('blocked', 0)} paused={c.get('paused', 0)} "
+              f"failed={c.get('failed', 0)} done={c.get('done', 0)}")
+        for it in res["items"]:
+            print("  " + _queue_line(it))
+        if not res["items"]:
+            print("  (queue empty; enqueue work with `sb queue add \"title\" --pool POOL --pri 50 -- cmd...`)")
+        return 0
+    if act == "next":
+        q = {}
+        if args.pool:
+            q["pool"] = args.pool
+        if args.kind:
+            q["kind"] = args.kind
+        if args.max_pri is not None:
+            q["max_priority"] = str(args.max_pri)
+        res = call("GET", f"/api/projects/{enc_p}/queue/next" + ("?" + urllib.parse.urlencode(q) if q else ""))
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0
+        print(_queue_line(res["item"]) if res.get("item") else f"Queue [{proj}]: no runnable items")
+        return 0
+    if act == "claim":
+        b = {"from": me(), "claimed_by": args.by or me()}
+        if args.pool:
+            b["pool"] = args.pool
+        if args.kind:
+            b["kind"] = args.kind
+        if args.max_pri is not None:
+            b["max_priority"] = args.max_pri
+        if args.id is not None:
+            b["id"] = args.id
+        elif args.arg and args.arg.isdigit():
+            b["id"] = int(args.arg)
+        if args.lease_min is not None:
+            b["lease_s"] = int(args.lease_min * 60)
+        res = call("POST", f"/api/projects/{enc_p}/queue/claim", b)
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0
+        print("claimed " + _queue_line(res["item"]) if res.get("item") else f"Queue [{proj}]: nothing claimable")
+        return 0
+    if act == "add":
+        title = args.title or args.arg
+        if not title:
+            sys.exit("sb: sb queue add \"title\" [--pool P] [--pri N] [--key K] [-- cmd...]")
+        argv = args.command[1:] if args.command and args.command[0] == "--" else (args.command or [])
+        resources = {}
+        for k, val in (("threads", args.threads), ("mem_gib", args.mem), ("gpu_gib", args.gpu),
+                       ("hours", args.hours), ("host", args.host), ("lane", args.lane)):
+            if val is not None:
+                resources[k] = val
+        payload = {}
+        if args.payload:
+            try:
+                payload = json.loads(args.payload)
+            except ValueError as e:
+                sys.exit(f"sb: invalid --payload JSON: {e}")
+        b = {
+            "title": title,
+            "pool": args.pool or "any",
+            "kind": args.kind or "command",
+            "priority": args.pri,
+            "key": args.key,
+            "work_item": args.work or "",
+            "depends_on": args.after,
+            "argv": argv,
+            "cwd": args.cwd or os.getcwd(),
+            "payload": payload,
+            "resources": resources,
+            "soak": args.soak,
+            "max_runs": args.max_runs,
+            "max_attempts": args.retries,
+            "notes": args.note or "",
+            "paused": args.paused,
+            "requested_by": me(),
+            "from": me(),
+        }
+        it = call("POST", f"/api/projects/{enc_p}/queue", b)
+        if args.json:
+            print(json.dumps(it, indent=2))
+            return 0
+        tag = "deduped " if it.get("deduped") else "queued "
+        print(tag + _queue_line(it))
+        return 0
+    if not args.arg or not args.arg.isdigit():
+        sys.exit(f"sb: sb queue {act} <id>")
+    iid = int(args.arg)
+    if act == "show":
+        it = call("GET", f"/api/projects/{enc_p}/queue/{iid}")
+        if args.json:
+            print(json.dumps(it, indent=2))
+            return 0
+        print(_queue_line(it))
+        print(f"  project={it['project']}  key={it['key'] or '-'}  kind={it['kind']}  requested_by={it['requested_by'] or '-'}")
+        print(f"  attempts={it['attempts']}/{it['max_attempts']}  depends_on={it['depends_on'] or '-'}  lease_until={it['lease_until'] or '-'}")
+        if it.get("cwd"):
+            print(f"  cwd: {it['cwd']}")
+        if it.get("command"):
+            print(f"  cmd: {it['command']}")
+        if it.get("resources"):
+            print(f"  resources: {json.dumps(it['resources'])}")
+        if it.get("payload"):
+            print(f"  payload: {json.dumps(it['payload'])}")
+        if it.get("result_path"):
+            print(f"  result_path: {it['result_path']}")
+        if it.get("result_summary"):
+            print(f"  result_summary: {it['result_summary']}")
+        if it.get("last_error"):
+            print(f"  last_error: {it['last_error']}")
+        if it.get("notes"):
+            print(f"  notes: {it['notes']}")
+        for e in (it.get("events") or [])[:15]:
+            print(f"  [{(e['created_at'] or '')[:19].replace('T', ' ')} {e['actor']}] {e['action']}" +
+                  (f": {e['detail']}" if e.get("detail") else ""))
+        return 0
+    if act == "rm":
+        res = call("DELETE", f"/api/projects/{enc_p}/queue/{iid}")
+        print(json.dumps(res, indent=2) if args.json else f"deleted #{iid} from {proj}")
+        return 0
+    if act == "set":
+        b = {"from": me()}
+        if args.pri is not None:
+            b["priority"] = args.pri
+        if args.pool:
+            b["pool"] = args.pool
+        if args.kind:
+            b["kind"] = args.kind
+        if args.title:
+            b["title"] = args.title
+        if args.work is not None:
+            b["work_item"] = args.work
+        if args.after is not None:
+            b["depends_on"] = args.after
+        if args.job is not None:
+            b["job_id"] = args.job
+        if args.note is not None:
+            b["notes"] = args.note
+            b["append_note"] = True
+        if args.result is not None:
+            b["result_path"] = args.result
+        if args.summary is not None:
+            b["result_summary"] = args.summary
+        it = call("PATCH", f"/api/projects/{enc_p}/queue/{iid}", b)
+        print(json.dumps(it, indent=2) if args.json else _queue_line(it))
+        return 0
+    b = {"from": me()}
+    if args.by:
+        b["claimed_by"] = args.by
+    if args.job is not None:
+        b["job_id"] = args.job
+    if args.lease_min is not None:
+        b["lease_s"] = int(args.lease_min * 60)
+    if args.summary is not None:
+        b["summary"] = args.summary
+    if args.result is not None:
+        b["result_path"] = args.result
+    if args.error is not None:
+        b["error"] = args.error
+    if args.requeue:
+        b["requeue"] = True
+    if args.note is not None:
+        b["note"] = args.note
+    it = call("POST", f"/api/projects/{enc_p}/queue/{iid}/{act}", b)
+    print(json.dumps(it, indent=2) if args.json else _queue_line(it))
+    return 0
+
+
+def vast_cmd(args):
+    act = args.action or "status"
+    if act == "status":
+        st = call("GET", "/api/vast")
+    elif act in ("on", "off"):
+        st = call("POST", "/api/vast/toggle", {"enabled": act == "on", "destroy": bool(args.destroy)})
+    elif act == "tick":
+        st = call("POST", "/api/vast/tick", {})
+    elif act == "destroy":
+        if not args.target:
+            sys.exit("sb: sb vast destroy <slot_or_instance_id>")
+        res = call("POST", "/api/vast/destroy", {"target": args.target, "reason": args.reason or "sb vast destroy"})
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0
+        print(f"destroy slot={res['slot']} instance={res['instance_id']} ok={res['ok']}")
+        st = res["status"]
+    elif act == "config":
+        upd = {}
+        if args.slots is not None:
+            upd["max_slots"] = args.slots
+        if args.max_dph is not None:
+            upd["max_dph_per_slot"] = args.max_dph
+        if args.max_total_dph is not None:
+            upd["max_total_dph"] = args.max_total_dph
+        if args.min_credit is not None:
+            upd["min_credit_usd"] = args.min_credit
+        if args.gpu is not None:
+            upd["default_gpu_query"] = args.gpu
+            if args.preset is None:
+                upd["gpu_preset"] = "custom"
+        if args.preset is not None:
+            upd["gpu_preset"] = args.preset
+        if args.image is not None:
+            upd["default_image"] = args.image
+        if args.disk is not None:
+            upd["default_disk_gb"] = args.disk
+        if args.ttl_min is not None:
+            upd["hard_ttl_min"] = args.ttl_min
+        if args.idle_s is not None:
+            upd["idle_teardown_s"] = args.idle_s
+        if args.warm_standby is not None:
+            upd["warm_standby"] = args.warm_standby == "on"
+        if args.projects is not None:
+            upd["projects"] = args.projects
+        st = call("POST", "/api/vast/config", upd) if upd else call("GET", "/api/vast")
+    else:
+        sys.exit(f"sb: unknown vast action {act}")
+
+    if args.json:
+        print(json.dumps(st, indent=2))
+        return 0
+    cred = f"${st['credit_usd']:.2f}" if st.get("credit_usd") is not None else "unknown"
+    cfg = st.get("settings") or {}
+    print(f"Vast Chainer [{st['mode'].upper()}]  slots={st['active_slots']}/{st['max_slots']} "
+          f"(owned={st['owned_slots']}, ext={len(st.get('external_instances') or [])})  "
+          f"burn=${st['total_dph']:.2f}/h  credit={cred} (floor=${cfg.get('min_credit_usd', 5):.2f})  "
+          f"queued_vast={st['queued_vast']}  warm_standby={'on' if cfg.get('warm_standby') else 'off'}")
+    print(f"  caps: max_dph=${cfg.get('max_dph_per_slot')}/slot  max_total=${cfg.get('max_total_dph')}/h  "
+          f"ttl={cfg.get('hard_ttl_min')}m  idle_teardown={cfg.get('idle_teardown_s')}s")
+    print(f"  query: {cfg.get('default_gpu_query')}")
+    for s in st.get("slots") or []:
+        if s["state"] == "empty":
+            print(f"  slot {s['slot']}: empty")
+        else:
+            task = f"  item #{s['queue_item_id']} ({s['project']}) {s['task_title']}" if s.get("queue_item_id") else ""
+            err = f"  err={s['last_error']}" if s.get("last_error") else ""
+            print(f"  slot {s['slot']}: {s['state']:<10} id={s.get('instance_id') or '-':<9} "
+                  f"{s.get('num_gpus') or 0}x {s.get('gpu_name') or '?':<16} ${float(s.get('dph') or 0):.2f}/h{task}{err}")
+    for e in st.get("external_instances") or []:
+        print(f"  external:  {e.get('state') or '?':<10} id={e['id']:<9} {e['num_gpus']}x {e['gpu_name']:<16} "
+              f"${float(e.get('dph') or 0):.2f}/h  label={e.get('label') or '-'} (not managed by chainer)")
+    if st.get("last_error"):
+        print(f"  last_error: {st['last_error']}")
+    return 0
+
+
+def _chain_line(t):
+    dep = ""
+    if t.get("after_id"):
+        dep += f" after=#{t['after_id']}"
+    if t.get("after_job"):
+        dep += f" after={t['after_job']}"
+    soak = f" soak({t['runs_done']}/{t['max_runs'] or 'inf'})" if t.get("soak") else (
+        f" runs={t['runs_done']}" if t.get("runs_done") else "")
+    job = f" job={t['job_id']}" if t.get("job_id") else ""
+    why = f"  [{t['dep_reason']}]" if t.get("dep_reason") else (f"  err={t['last_error']}" if t.get("last_error") else "")
+    return (f"#{t['id']:<4} {t['state']:<9} p{t['priority']:<3} {t['pool']:<15} {t['name']:<26} "
+            f"{t.get('project') or '-'}/{t.get('agent') or '-'}{soak}{dep}{job}{why}")
+
+
+def chain_cmd(args):
+    act = args.action or "status"
+    if act == "status":
+        q = {}
+        if args.pool:
+            q["pool"] = args.pool
+        if args.all:
+            q["all"] = "1"
+        res = call("GET", "/api/chains" + ("?" + urllib.parse.urlencode(q) if q else ""))
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0
+        for p in res["pools"]:
+            c = p.get("counts") or {}
+            gpus = f"  gpus {p['free_gpus']}/{p['total_gpus']} free" if "free_gpus" in p else ""
+            if p.get("free_cards"):
+                gpus += f" ({','.join(p['free_cards'])})"
+            paused = "  PAUSED" if p.get("paused") else ""
+            ntf = ",".join(p.get("notify_agents") or []) or "-"
+            print(f"[{p['name']}] host={p['host']} queued={c.get('queued', 0)} (min={p['min_queue']}) "
+                  f"running={c.get('running', 0)} done={c.get('done', 0)} soaks={p.get('soaks', 0)}"
+                  f"{gpus}{paused}  notify={ntf}")
+        for t in res["tasks"]:
+            print("  " + _chain_line(t))
+        if not res["tasks"]:
+            print("  (no active or queued chain tasks; pass --all for history)")
+        return 0
+    if act == "add":
+        argv = args.command[1:] if args.command and args.command[0] == "--" else args.command
+        if not args.name or not argv:
+            sys.exit("sb: sb chain add --pool P --name NAME [...] -- command args...")
+        b = {
+            "pool": args.pool or "default",
+            "name": args.name,
+            "argv": argv,
+            "cwd": args.cwd or os.getcwd(),
+            "threads": args.threads,
+            "mem_mib": int(args.mem * 1024),
+            "hours": args.hours,
+            "lane": args.lane,
+            "soak": args.soak,
+            "agent": me(),
+        }
+        if args.gpu is not None:
+            b["gpu_mib"] = int(args.gpu * 1024)
+        if args.gpu_uuid:
+            b["gpu_uuid"] = args.gpu_uuid
+        if args.priority is not None:
+            b["priority"] = args.priority
+        if args.after is not None:
+            b["after_id"] = args.after
+        if args.after_job:
+            b["after_job"] = args.after_job
+        if args.max_runs is not None:
+            b["max_runs"] = args.max_runs
+        if args.retries is not None:
+            b["max_attempts"] = args.retries
+        if args.notify:
+            b["notify"] = args.notify
+        if args.project:
+            b["project"] = args.project
+        t = call("POST", "/api/chains", b)
+        print(_chain_line(t))
+        return 0
+    if act == "show":
+        if not args.arg:
+            sys.exit("sb: sb chain show <id>")
+        t = call("GET", f"/api/chains/{int(args.arg)}")
+        print(_chain_line(t))
+        print(f"  cwd {t['cwd']}  threads {t['threads']}  mem {t['mem_mib'] / 1024:g}G"
+              + (f"  gpu {t['gpu_mib'] / 1024:g}G" if t.get("gpu_mib") else "")
+              + f"  hours {t['hours']:g}  lane {t['lane']}  attempts {t['attempts']}/{t['max_attempts']}")
+        print(f"  argv: {' '.join(t['argv'])}")
+        if t.get("job"):
+            j = t["job"]
+            print(f"  last job: {j['id']} {j['state']} on {j.get('host')} exit={j.get('exit_code')} {j.get('reason') or ''}")
+        return 0
+    if act in ("pause", "resume", "cancel", "retry"):
+        if not args.arg:
+            sys.exit(f"sb: sb chain {act} <id>")
+        t = call("POST", f"/api/chains/{int(args.arg)}/{act}", {"from": me()})
+        print(_chain_line(t))
+        return 0
+    if act == "pool":
+        pname = args.arg or args.pool
+        if not pname:
+            sys.exit("sb: sb chain pool <name> [--host H] [--min-queue N] [--notify a,b] [--pause|--resume]")
+        b = {}
+        if args.host:
+            b["host"] = args.host
+        if args.min_queue is not None:
+            b["min_queue"] = args.min_queue
+        if args.cooldown is not None:
+            b["alert_cooldown_s"] = args.cooldown
+        if args.notify is not None:
+            b["notify_agents"] = args.notify
+        if args.pause_pool:
+            b["paused"] = True
+        elif args.resume_pool:
+            b["paused"] = False
+        if args.cpu_only:
+            b["gpu_required"] = False
+        p = call("POST", f"/api/chains/pools/{pname}", b)
+        print(f"[{p['name']}] host={p['host']} min_queue={p['min_queue']} cooldown={p['alert_cooldown_s']}s "
+              f"paused={p['paused']} notify={','.join(p['notify_agents']) or '-'}")
+        return 0
+    sys.exit(f"sb: unknown chain action {act!r}")
+
+
+def autopilot_cmd(args):
+    act = args.action or "status"
+    if act in ("on", "off", "auto"):
+        r = call("POST", "/api/autopilot", {"mode": act})
+        print(f"autopilot mode={r['settings']['mode']}  credit_guard={r['settings']['credit_guard']} "
+              f"(active={r['credit_guard'].get('active', False)})")
+        return 0
+    if act in ("credits-on", "credits-off", "credits-auto"):
+        cg_mode = act.split("-", 1)[1]
+        r = call("POST", "/api/autopilot", {"credit_guard": cg_mode})
+        cg = r["credit_guard"]
+        print(f"credit_guard={r['settings']['credit_guard']}  active={cg.get('active', False)}  "
+              f"paused={len(cg.get('paused_agents') or [])}"
+              + (f"  restored={len(cg.get('restored') or [])}" if cg.get("restored") else ""))
+        return 0
+    if act == "run":
+        r = call("POST", "/api/autopilot/run", {})
+        print(json.dumps(r, indent=2))
+        return 0
+    if act == "results":
+        q = {"n": args.n}
+        if args.project:
+            q["project"] = args.project
+        r = call("GET", "/api/autopilot/results?" + urllib.parse.urlencode(q))
+        if args.json:
+            print(json.dumps(r, indent=2))
+            return 0
+        print(f"results ledger: {r['ledger_path']}")
+        for x in r["results"]:
+            arts = len(x.get("artifacts") or [])
+            rt = f"{x['runtime_s']}s" if x.get("runtime_s") is not None else "-"
+            print(f"{(x['archived_at'] or '')[:16].replace('T', ' ')}  {x['state']:<9} {x['job_id']:<26} "
+                  f"{(x.get('name') or '-'):<28} {x.get('host') or '-':<10} rt={rt:<7} arts={arts}  {(x.get('summary') or '')[:80]}")
+        if not r["results"]:
+            print("  (no archived results yet)")
+        return 0
+    st = call("GET", "/api/autopilot")
+    if args.json:
+        print(json.dumps(st, indent=2))
+        return 0
+    if act == "log":
+        print(f"audit log: {st['audit_path']}")
+        for e in st.get("recent_audit") or []:
+            print(f"  {(e.get('ts') or '')[:19]}  {e.get('kind')}  {json.dumps({k: v for k, v in e.items() if k not in ('ts', 'kind')})[:160]}")
+        if not st.get("recent_audit"):
+            print("  (no audit entries yet)")
+        return 0
+    cfg, cg, q, ep, disk = st["settings"], st["credit_guard"], st["google_quota"], st["local_model"], st["disk"]
+    print(f"autopilot: mode={cfg['mode']}  fallback_active={st['fallback_active']} ({st['fallback_reason']})")
+    print(f"credit_guard: setting={cfg['credit_guard']}  active={cg.get('active', False)}  "
+          f"allowed={','.join(cfg.get('credit_allowed_agents') or [])} ({','.join(cfg.get('credit_allowed_projects') or [])})  "
+          f"paused={len(cg.get('paused_agents') or [])}")
+    accts = ", ".join(f"{a['account']}={a['max_used_pct']}%{'(429)' if a['quota_hit'] else ''}" for a in q.get("accounts") or [])
+    print(f"quota: {q.get('reason')} [{accts or 'none'}]")
+    print(f"local model: {ep.get('url')} ({ep.get('status')}, backend={ep.get('backend')}, on_demand={ep.get('on_demand')}, model={ep.get('model')})")
+    print(f"disk safety: /={disk.get('root_gib')}G  storage={disk.get('storage_gib')}G ({disk.get('storage_inodes')} inodes)  issues={len(disk.get('issues') or [])}")
+    print(f"results ledger: {st['results_total']} archived -> {st['ledger_path']}")
+    return 0
+
+
 def adopt_cmd(args):
     b = {"name": args.name, "host": args.host, "agent": me(), "project": args.project, "threads": args.threads,
          "mem_mib": int(args.mem * 1024) if args.mem else 0}
@@ -793,6 +1260,44 @@ def main():
                     help="a quick command the hub runs in the project's folder when the item is marked done; the item "
                          "closes only if it exits 0 ('' removes it; only whoever set it, or the owner, changes it)")
     wk.add_argument("--all", action="store_true")
+    qu = sub.add_parser("queue", help="canonical per-project compute/work queue")
+    qu.add_argument("action", nargs="?", default="list",
+                    choices=["list", "add", "show", "next", "claim", "start", "heartbeat",
+                             "done", "fail", "release", "pause", "resume", "cancel", "retry", "set", "rm"])
+    qu.add_argument("arg", nargs="?", help="title (for add) or queue item id")
+    qu.add_argument("--project", help="project id (defaults to caller's own project)")
+    qu.add_argument("--pool", help="target pool (e.g. gpu, cpu, vast, any)")
+    qu.add_argument("--state", help="filter state (active, queued, claimed, running, blocked, paused, done, failed, cancelled)")
+    qu.add_argument("--kind", help="task kind (command, benchmark, eval, build, soak, ...)")
+    qu.add_argument("--pri", type=int, default=None, help="priority 1..100 (lower = higher: 10=P0, 25=P1, 50=P2, 90=soak)")
+    qu.add_argument("--max-pri", type=int, default=None, help="only items with priority <= N")
+    qu.add_argument("--key", help="idempotency / dedupe key (prevents duplicate enqueue across retries/handoffs)")
+    qu.add_argument("--title", help="item title")
+    qu.add_argument("--work", help="related sb work item (e.g. #42)")
+    qu.add_argument("--after", type=int, default=None, help="queue item id that must finish before this runs")
+    qu.add_argument("--cwd")
+    qu.add_argument("--threads", type=int, default=None)
+    qu.add_argument("--mem", type=float, default=None, help="RAM in GiB")
+    qu.add_argument("--gpu", type=float, default=None, help="VRAM in GiB")
+    qu.add_argument("--hours", type=float, default=None)
+    qu.add_argument("--host")
+    qu.add_argument("--lane", choices=["batch", "interactive"], default=None)
+    qu.add_argument("--soak", action="store_true", help="standing repeating backfill (auto-requeues on done)")
+    qu.add_argument("--max-runs", type=int, default=None)
+    qu.add_argument("--retries", type=int, default=3)
+    qu.add_argument("--payload", help="JSON object of extra runner/fleet fields")
+    qu.add_argument("--paused", action="store_true")
+    qu.add_argument("--id", type=int, default=None, help="explicit item id for claim")
+    qu.add_argument("--by", help="claimer/runner name")
+    qu.add_argument("--lease-min", type=float, default=None, help="claim lease duration in minutes (default 30)")
+    qu.add_argument("--job", help="linked sb run job id (hub auto-syncs completion)")
+    qu.add_argument("--summary", help="result summary")
+    qu.add_argument("--result", help="result artifact/log path")
+    qu.add_argument("--error", help="failure reason")
+    qu.add_argument("--requeue", action="store_true", help="on fail, return to queued if attempts < max_attempts")
+    qu.add_argument("--note")
+    qu.add_argument("--all", action="store_true")
+    qu.add_argument("--json", action="store_true")
     fl = sub.add_parser("fleet")
     fl.add_argument("action", nargs="?", default="list", choices=["list", "check", "show", "add-host", "wsl-keepalive"])
     fl.add_argument("arg", nargs="?", help="host name (show, add-host) or WSL distro (wsl-keepalive)")
@@ -833,6 +1338,60 @@ def main():
     sp = sub.add_parser("stop")
     sp.add_argument("id")
     sp.add_argument("--reason", default="")
+    ch = sub.add_parser("chain")
+    ch.add_argument("action", nargs="?", default="status",
+                    choices=["status", "add", "show", "pause", "resume", "cancel", "retry", "pool"])
+    ch.add_argument("arg", nargs="?")
+    ch.add_argument("--pool", help="pool name")
+    ch.add_argument("--name")
+    ch.add_argument("--host")
+    ch.add_argument("--threads", type=int, default=4)
+    ch.add_argument("--mem", type=float, default=16.0, help="GiB")
+    ch.add_argument("--gpu", type=float, default=None, help="VRAM in GiB (defaults to 28 for GPU pools)")
+    ch.add_argument("--gpu-uuid")
+    ch.add_argument("--hours", type=float, default=None)
+    ch.add_argument("--cwd")
+    ch.add_argument("--project")
+    ch.add_argument("--lane", choices=["batch", "interactive"], default="batch")
+    ch.add_argument("--priority", type=int, default=None)
+    ch.add_argument("--after", type=int, default=None, help="chain task id that must finish first")
+    ch.add_argument("--after-job", help="existing sb job id that must finish first")
+    ch.add_argument("--soak", action="store_true", help="standing repeating soak backfill (auto-requeues on exit 0 & preemption)")
+    ch.add_argument("--max-runs", type=int, default=None, help="max iterations for --soak (default: unlimited)")
+    ch.add_argument("--retries", type=int, default=None, help="max failure attempts before marking failed (default 5)")
+    ch.add_argument("--notify", default=None, help="comma-separated agents to message on transitions/alerts")
+    ch.add_argument("--min-queue", type=int, default=None, help="pool low-queue alert threshold")
+    ch.add_argument("--cooldown", type=int, default=None, help="pool alert cooldown seconds")
+    ch.add_argument("--pause", dest="pause_pool", action="store_true")
+    ch.add_argument("--resume", dest="resume_pool", action="store_true")
+    ch.add_argument("--cpu-only", action="store_true")
+    ch.add_argument("--all", action="store_true")
+    ch.add_argument("--json", action="store_true")
+    ch.add_argument("command", nargs=argparse.REMAINDER)
+    ap_cmd = sub.add_parser("autopilot")
+    ap_cmd.add_argument("action", nargs="?", default="status",
+                        choices=["status", "on", "off", "auto", "credits-on", "credits-off", "credits-auto", "results", "log", "run"])
+    ap_cmd.add_argument("--n", type=int, default=20)
+    ap_cmd.add_argument("--project")
+    ap_cmd.add_argument("--json", action="store_true")
+    vs = sub.add_parser("vast", help="owner-toggleable Vast.ai 6-slot chainer (sb queue --pool vast)")
+    vs.add_argument("action", nargs="?", default="status", choices=["status", "on", "off", "config", "destroy", "tick"])
+    vs.add_argument("target", nargs="?", help="slot number or Vast instance id (for destroy)")
+    vs.add_argument("--destroy", action="store_true", help="with `off`: destroy active owned slots immediately")
+    vs.add_argument("--slots", type=int, default=None, help="max active Vast slots (default 6)")
+    vs.add_argument("--max-dph", type=float, default=None, help="max $/hr per slot")
+    vs.add_argument("--max-total-dph", type=float, default=None, help="max aggregate $/hr across all slots")
+    vs.add_argument("--min-credit", type=float, default=None, help="credit floor in USD (default 5.0)")
+    vs.add_argument("--preset", help="GPU preset: rtxp6k (default 1x PRO 6000 96GB), rtxp6k-2x, rtxp6k-4x, gb10, rtx5090, rtx4090, any24")
+    vs.add_argument("--gpu", help="custom vastai search offers query")
+    vs.add_argument("--image", help="default container image")
+    vs.add_argument("--disk", type=int, default=None, help="default disk GB")
+    vs.add_argument("--ttl-min", type=int, default=None, help="hard TTL per slot in minutes")
+    vs.add_argument("--idle-s", type=int, default=None, help="idle teardown seconds when queue empty")
+    vs.add_argument("--warm-standby", choices=["on", "off"], default=None)
+    vs.add_argument("--projects", help="comma-separated allowed projects (empty = all)")
+    vs.add_argument("--reason", default="")
+    vs.add_argument("--json", action="store_true")
     ad = sub.add_parser("adopt")
     ad.add_argument("target", help="a unit name or a pid")
     ad.add_argument("--name", required=True)
@@ -867,7 +1426,15 @@ def main():
                     help="exact text that is in that file (a result line, a number)")
     st = sub.add_parser("status")
     st.add_argument("id")
-    args = ap.parse_args()
+    raw_argv = sys.argv[1:]
+    queue_cmd_tail = []
+    if raw_argv and raw_argv[0] == "queue" and "--" in raw_argv[1:]:
+        sep = raw_argv.index("--", 1)
+        queue_cmd_tail = raw_argv[sep + 1:]
+        raw_argv = raw_argv[:sep]
+    args = ap.parse_args(raw_argv)
+    if args.cmd == "queue":
+        args.command = queue_cmd_tail
     if args.cmd == "setup":
         return setup()
 
@@ -1115,6 +1682,8 @@ def main():
         print(f"{a['id']} on {a['project']}{' (forked)' if res['forked'] else ''}; open: [[open:{a['project']}/{a['id']}]]")
     elif args.cmd == "work":
         return work(args)
+    elif args.cmd == "queue":
+        return queue_cmd(args)
     elif args.cmd == "fleet":
         return fleet_cmd(args)
     elif args.cmd == "halt":
@@ -1127,6 +1696,12 @@ def main():
         return jobs_cmd(args)
     elif args.cmd == "stop":
         return stop_cmd(args)
+    elif args.cmd == "chain":
+        return chain_cmd(args)
+    elif args.cmd == "autopilot":
+        return autopilot_cmd(args)
+    elif args.cmd == "vast":
+        return vast_cmd(args)
     elif args.cmd == "adopt":
         return adopt_cmd(args)
     elif args.cmd == "notify":

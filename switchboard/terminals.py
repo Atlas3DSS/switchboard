@@ -754,6 +754,9 @@ class Terminals:
             return "the Switchboard chat runs headless; it has no terminal"
         if agent["provider"] not in PROVIDERS:
             return f"unknown provider {agent['provider']}"
+        from . import autopilot
+        if autopilot.credit_blocked(self.s, agent):
+            return "Credit Guard active: usage credits reserved for allowed agents"
         if self.running(agent["id"]):
             return None
         turn = self.s.one("SELECT turn_id FROM messages WHERE to_agent=? AND state='delivering' AND turn_id IS NOT NULL "
@@ -1045,6 +1048,10 @@ class Terminals:
             agent = self.s.agent(row["to_agent"])
             if agent["paused"]:
                 self._waiting_on(agent["id"], "the agent is paused; unpause it to deliver")
+                continue
+            from . import autopilot
+            if autopilot.credit_blocked(self.s, agent):
+                self._waiting_on(agent["id"], "Credit Guard active: usage credits reserved for allowed agents")
                 continue
             proj = self.s.project(agent["project"]) if agent.get("project") else None
             if proj and proj.get("paused"):  # a paused project holds its agents' messages too

@@ -1,0 +1,971 @@
+"""Canonical per-project work/compute queue.
+
+Every project has one deterministic, hub-managed queue stored in SQLite (project_queue + project_queue_events)
+and atomically mirrored to $STATE/queues/<project>.json for zero-lock external reads:
+  - Worker agents deterministically enqueue work (`sb queue add ... --key DEDUPE_KEY`) and inspect state
+    (`sb queue`, `--json`) instead of scattering ad-hoc markdown/chat lists.
+  - Fleet managers and daemon keepers atomically claim the highest-priority unblocked item for a pool
+    (`sb queue claim --pool POOL`), link `sb run` job IDs (`sb queue start <id> --job <jid>`), heartbeat
+    leases, and record completion/failure (`sb queue done|fail <id>`).
+  - Switchboard deterministically reconciles linked `sb jobs` on every fleet_tick() (updating running/done/failed,
+    attaching archived log paths/summaries, re-queuing standing soaks) and releases expired `claimed` leases if a
+    fleet manager runs out of tokens mid-claim — so queue state stays accurate with zero LLM babysitting.
+"""
+import json
+import os
+import re
+import sqlite3
+import time
+
+from .store import STATE, epoch, iso_from_epoch, now, private_dir
+
+G4_QUEUE_DB = os.environ.get("SB_EXTERNAL_QUEUE_DB") or None
+
+POOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
+KIND_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
+KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,119}$")
+
+STATES = ("queued", "claimed", "running", "paused", "done", "failed", "cancelled")
+ACTIVE_STATES = frozenset({"queued", "claimed", "running", "paused"})
+TERMINAL_STATES = frozenset({"done", "failed", "cancelled"})
+DEFAULT_LEASE_S = 1800  # 30m lease for a claimed item before auto-release if no live job_id is linked
+MAX_LEASE_S = 24 * 3600
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS project_queue (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project TEXT NOT NULL,
+  key TEXT,
+  title TEXT NOT NULL,
+  pool TEXT NOT NULL DEFAULT 'any',
+  kind TEXT NOT NULL DEFAULT 'command',
+  priority INTEGER NOT NULL DEFAULT 50,
+  state TEXT NOT NULL DEFAULT 'queued',
+  work_item TEXT DEFAULT '',
+  depends_on INTEGER,
+  command TEXT DEFAULT '',
+  cwd TEXT DEFAULT '',
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  resources_json TEXT NOT NULL DEFAULT '{}',
+  soak INTEGER NOT NULL DEFAULT 0,
+  max_runs INTEGER,
+  runs_done INTEGER NOT NULL DEFAULT 0,
+  requested_by TEXT DEFAULT '',
+  claimed_by TEXT,
+  claimed_at TEXT,
+  lease_until TEXT,
+  job_id TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 3,
+  result_path TEXT DEFAULT '',
+  result_summary TEXT DEFAULT '',
+  last_error TEXT DEFAULT '',
+  notes TEXT DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS project_queue_proj_key
+  ON project_queue(project, key) WHERE key IS NOT NULL AND key <> '';
+CREATE INDEX IF NOT EXISTS project_queue_order
+  ON project_queue(project, state, priority, id);
+CREATE INDEX IF NOT EXISTS project_queue_job
+  ON project_queue(job_id) WHERE job_id IS NOT NULL AND job_id <> '';
+CREATE TABLE IF NOT EXISTS project_queue_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project TEXT NOT NULL,
+  item_id INTEGER NOT NULL,
+  actor TEXT NOT NULL,
+  action TEXT NOT NULL,
+  detail TEXT DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS project_queue_events_item ON project_queue_events(item_id, id);
+CREATE INDEX IF NOT EXISTS project_queue_events_proj ON project_queue_events(project, id);
+"""
+
+
+def _state_root():
+    return os.path.expanduser(os.environ.get("SB_STATE", STATE))
+
+
+def snapshot_dir():
+    d = os.path.join(_state_root(), "queues")
+    private_dir(d)
+    return d
+
+
+def snapshot_path(project):
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", (project or "unsorted").strip()) or "unsorted"
+    return os.path.join(snapshot_dir(), f"{safe}.json")
+
+
+def init(store):
+    """Create canonical project_queue tables and indexes idempotently."""
+    with store.lock:
+        store.db.executescript(SCHEMA)
+
+
+def _jobj(raw):
+    if isinstance(raw, dict):
+        return raw
+    if not raw:
+        return {}
+    try:
+        v = json.loads(raw)
+        return v if isinstance(v, dict) else {}
+    except ValueError:
+        return {}
+
+
+def _clean_pool(pool):
+    p = (pool or "any").strip()
+    if not POOL_RE.match(p):
+        raise ValueError("pool must be 1..40 chars of letters, digits, . _ -")
+    return p
+
+
+def _clean_kind(kind):
+    k = (kind or "command").strip()
+    if not KIND_RE.match(k):
+        raise ValueError("kind must be 1..40 chars of letters, digits, . _ -")
+    return k
+
+
+def _clean_key(key):
+    if key is None:
+        return None
+    k = str(key).strip()
+    if not k:
+        return None
+    if not KEY_RE.match(k):
+        raise ValueError("key must be 1..120 chars of letters, digits, . _ : / @ -")
+    return k
+
+
+def _clean_priority(pri, default=50):
+    if pri is None or pri == "":
+        return default
+    v = int(pri)
+    if not (1 <= v <= 100):
+        raise ValueError("priority must be 1..100 (lower = higher priority)")
+    return v
+
+
+def _clean_resources(res):
+    if not res:
+        return {}
+    if isinstance(res, str):
+        res = json.loads(res)
+    if not isinstance(res, dict):
+        raise ValueError("resources must be a JSON object")
+    out = {}
+    for k in ("threads", "mem_gib", "gpu_gib", "hours", "host", "lane", "gpu_uuid"):
+        if k in res and res[k] is not None and res[k] != "":
+            out[k] = res[k]
+    return out
+
+
+def _clean_payload(payload):
+    if not payload:
+        return {}
+    if isinstance(payload, str):
+        payload = json.loads(payload)
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a JSON object")
+    return payload
+
+
+def _dep_status(store, dep_id):
+    """Return (blocked: bool, reason: str) for depends_on item ID."""
+    if not dep_id:
+        return False, ""
+    d = store.one("SELECT id, title, state FROM project_queue WHERE id=?", (int(dep_id),))
+    if not d:
+        return False, ""
+    if d["state"] == "done":
+        return False, ""
+    return True, f"waiting on #{d['id']} ({d['state']})"
+
+
+def _item_view(store, r, dep_map=None):
+    dep_id = r["depends_on"]
+    blocked, dep_reason = False, ""
+    if dep_id:
+        if dep_map is not None and dep_id in dep_map:
+            ds = dep_map[dep_id]
+            if ds != "done":
+                blocked, dep_reason = True, f"waiting on #{dep_id} ({ds})"
+        else:
+            blocked, dep_reason = _dep_status(store, dep_id)
+    effective = "blocked" if (r["state"] == "queued" and blocked) else r["state"]
+    return {
+        "id": r["id"],
+        "project": r["project"],
+        "key": r["key"] or None,
+        "title": r["title"],
+        "pool": r["pool"],
+        "kind": r["kind"],
+        "priority": int(r["priority"]),
+        "state": r["state"],
+        "effective_state": effective,
+        "blocked": blocked,
+        "dep_reason": dep_reason,
+        "work_item": r["work_item"] or "",
+        "depends_on": dep_id,
+        "command": r["command"] or "",
+        "cwd": r["cwd"] or "",
+        "payload": _jobj(r["payload_json"]),
+        "resources": _jobj(r["resources_json"]),
+        "soak": bool(r["soak"]),
+        "max_runs": r["max_runs"],
+        "runs_done": int(r["runs_done"] or 0),
+        "requested_by": r["requested_by"] or "",
+        "claimed_by": r["claimed_by"] or None,
+        "claimed_at": r["claimed_at"] or None,
+        "lease_until": r["lease_until"] or None,
+        "job_id": r["job_id"] or None,
+        "attempts": int(r["attempts"] or 0),
+        "max_attempts": int(r["max_attempts"] or 3),
+        "result_path": r["result_path"] or "",
+        "result_summary": r["result_summary"] or "",
+        "last_error": r["last_error"] or "",
+        "notes": r["notes"] or "",
+        "created_at": r["created_at"],
+        "updated_at": r["updated_at"],
+        "started_at": r["started_at"],
+        "finished_at": r["finished_at"],
+    }
+
+
+def _log_event(store, project, item_id, actor, action, detail=""):
+    store.x(
+        "INSERT INTO project_queue_events(project,item_id,actor,action,detail,created_at) VALUES(?,?,?,?,?,?)",
+        (project, int(item_id), (actor or "system")[:80], action, (detail or "")[:400], now()),
+    )
+
+
+def _write_snapshot(store, project):
+    """Atomically write read-only canonical snapshot to $STATE/queues/<project>.json."""
+    try:
+        doc = list_queue(store, project, include_all=True, limit=500, include_events=40)
+        p = snapshot_path(project)
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(doc, f, indent=2, ensure_ascii=False)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, p)
+        return p
+    except OSError:
+        return None
+
+
+def _require_item(store, project, item_id):
+    r = store.one("SELECT * FROM project_queue WHERE id=? AND project=?", (int(item_id), project))
+    if not r:
+        raise LookupError(f"queue item #{item_id} not found on project {project!r}")
+    return r
+
+
+def summary_by_project(store):
+    """Fast per-project counts for /api/overview: {project: {queued, claimed, running, blocked, paused, failed, active}}."""
+    init(store)
+    rows = store.q("SELECT id, project, state, depends_on FROM project_queue WHERE state IN ('queued','claimed','running','paused','failed')")
+    dep_ids = {r["depends_on"] for r in rows if r["depends_on"]}
+    dep_states = {}
+    if dep_ids:
+        qs = ",".join("?" for _ in dep_ids)
+        for d in store.q(f"SELECT id, state FROM project_queue WHERE id IN ({qs})", tuple(dep_ids)):
+            dep_states[d["id"]] = d["state"]
+    out = {}
+    for r in rows:
+        p = r["project"]
+        c = out.setdefault(p, {"queued": 0, "claimed": 0, "running": 0, "blocked": 0, "paused": 0, "failed": 0, "active": 0})
+        st = r["state"]
+        if st == "queued" and r["depends_on"] and dep_states.get(r["depends_on"], "done") != "done":
+            c["blocked"] += 1
+            c["active"] += 1
+        elif st in c:
+            c[st] += 1
+            if st in ("queued", "claimed", "running", "paused"):
+                c["active"] += 1
+    return out
+
+
+def brief_summary(store, project, limit=4):
+    """One-line/short summary of a project's canonical queue for handoff/autoclear briefs."""
+    init(store)
+    rows = store.q(
+        "SELECT id, state, priority, pool, title, claimed_by, job_id FROM project_queue "
+        "WHERE project=? AND state IN ('running','claimed','queued','paused') "
+        "ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'claimed' THEN 1 WHEN 'queued' THEN 2 ELSE 3 END, "
+        "priority ASC, id ASC",
+        (project,),
+    )
+    if not rows:
+        return ""
+    counts = {}
+    for r in rows:
+        counts[r["state"]] = counts.get(r["state"], 0) + 1
+    parts = [f"{counts[k]} {k}" for k in ("running", "claimed", "queued", "paused") if counts.get(k)]
+    top = []
+    for r in rows[:limit]:
+        who = f" ({r['claimed_by']})" if r["claimed_by"] else ""
+        jid = f" [{r['job_id']}]" if r["job_id"] else ""
+        top.append(f"#{r['id']} p{r['priority']} {r['state']} [{r['pool']}] {r['title'][:60]}{who}{jid}")
+    return f"Canonical project queue ({', '.join(parts)}; run `sb queue` for full state): " + "; ".join(top)
+
+
+def list_queue(store, project, pool=None, state=None, include_all=False, limit=200, include_events=30):
+    """Canonical project queue view: counts, pools, ordered items, recent audit events, snapshot path."""
+    init(store)
+    all_rows = store.q("SELECT * FROM project_queue WHERE project=?", (project,))
+    dep_map = {r["id"]: r["state"] for r in all_rows}
+    counts = {"queued": 0, "claimed": 0, "running": 0, "blocked": 0, "paused": 0, "done": 0, "failed": 0, "cancelled": 0, "active": 0}
+    pools = {}
+    views = []
+    for r in all_rows:
+        v = _item_view(store, r, dep_map)
+        eff = v["effective_state"]
+        counts[eff] = counts.get(eff, 0) + 1
+        if v["state"] in ACTIVE_STATES:
+            counts["active"] += 1
+        pc = pools.setdefault(v["pool"], {"pool": v["pool"], "queued": 0, "claimed": 0, "running": 0, "blocked": 0, "paused": 0, "done": 0, "failed": 0})
+        if eff in pc:
+            pc[eff] += 1
+        views.append(v)
+
+    # Filter for returned items
+    filtered = views
+    if pool:
+        filtered = [v for v in filtered if v["pool"] == pool]
+    if state:
+        if state == "active":
+            filtered = [v for v in filtered if v["state"] in ACTIVE_STATES]
+        elif state == "blocked":
+            filtered = [v for v in filtered if v["effective_state"] == "blocked"]
+        else:
+            filtered = [v for v in filtered if v["state"] == state]
+    elif not include_all:
+        active = [v for v in filtered if v["state"] in ACTIVE_STATES]
+        term = sorted([v for v in filtered if v["state"] in TERMINAL_STATES],
+                      key=lambda x: x.get("finished_at") or x.get("updated_at") or "", reverse=True)[:25]
+        filtered = active + term
+
+    rank = {"running": 0, "claimed": 1, "queued": 2, "blocked": 3, "paused": 4, "failed": 5, "done": 6, "cancelled": 7}
+    filtered.sort(key=lambda v: (
+        rank.get(v["effective_state"], 9),
+        v["priority"] if v["state"] in ACTIVE_STATES else 0,
+        v["id"] if v["state"] in ACTIVE_STATES else -v["id"],
+    ))
+    filtered = filtered[:max(1, min(int(limit or 200), 1000))]
+
+    evs = []
+    if include_events:
+        evs = [dict(e) for e in store.q(
+            "SELECT * FROM project_queue_events WHERE project=? ORDER BY id DESC LIMIT ?",
+            (project, int(include_events)),
+        )]
+
+    return {
+        "project": project,
+        "counts": counts,
+        "pools": sorted(pools.values(), key=lambda x: x["pool"]),
+        "items": filtered,
+        "recent_events": evs,
+        "snapshot_path": snapshot_path(project),
+        "updated_at": now(),
+    }
+
+
+def show(store, project, item_id):
+    """Single canonical queue item with its full audit trail."""
+    init(store)
+    r = _require_item(store, project, item_id)
+    v = _item_view(store, r)
+    v["events"] = [dict(e) for e in store.q(
+        "SELECT * FROM project_queue_events WHERE item_id=? ORDER BY id DESC LIMIT 100", (int(item_id),))]
+    return v
+
+
+def enqueue(store, project, b, actor="owner"):
+    """Deterministically add an item to project's canonical queue. Idempotent on `key` for active items."""
+    init(store)
+    title = (b.get("title") or "").strip()
+    if not title:
+        raise ValueError("title is required")
+    pool = _clean_pool(b.get("pool"))
+    kind = _clean_kind(b.get("kind"))
+    key = _clean_key(b.get("key"))
+    soak = 1 if b.get("soak") else 0
+    priority = _clean_priority(b.get("priority"), 90 if soak else 50)
+    work_item = str(b.get("work_item") or "").strip()[:40]
+    depends_on = int(b["depends_on"]) if b.get("depends_on") not in (None, "") else None
+    if depends_on is not None:
+        dep = store.one("SELECT id, project FROM project_queue WHERE id=?", (depends_on,))
+        if not dep or dep["project"] != project:
+            raise LookupError(f"depends_on #{depends_on} not found on project {project!r}")
+    command = (b.get("command") or "").strip()
+    if not command and isinstance(b.get("argv"), list) and b["argv"]:
+        import shlex
+        command = " ".join(shlex.quote(str(x)) for x in b["argv"])
+    cwd = (b.get("cwd") or "").strip()
+    payload = _clean_payload(b.get("payload"))
+    resources = _clean_resources(b.get("resources"))
+    max_runs = int(b["max_runs"]) if b.get("max_runs") not in (None, "") else None
+    max_attempts = max(1, min(int(b.get("max_attempts") or 3), 20))
+    notes = (b.get("notes") or "").strip()[:2000]
+    requested_by = (b.get("requested_by") or actor or "owner").strip()[:80]
+    initial_state = "paused" if b.get("paused") else "queued"
+    ts = now()
+
+    with store.lock:
+        if key:
+            existing = store.one("SELECT * FROM project_queue WHERE project=? AND key=?", (project, key))
+            if existing:
+                if existing["state"] in ACTIVE_STATES:
+                    v = _item_view(store, existing)
+                    v["deduped"] = True
+                    return v
+                # Re-enqueueing a previously terminal key resets it deterministically in place so key uniqueness holds
+                store.db.execute(
+                    """UPDATE project_queue SET title=?, pool=?, kind=?, priority=?, state=?, work_item=?,
+                       depends_on=?, command=?, cwd=?, payload_json=?, resources_json=?, soak=?, max_runs=?,
+                       requested_by=?, claimed_by=NULL, claimed_at=NULL, lease_until=NULL, job_id=NULL,
+                       attempts=0, max_attempts=?, result_path='', result_summary='', last_error='',
+                       notes=?, updated_at=?, started_at=NULL, finished_at=NULL
+                       WHERE id=?""",
+                    (title, pool, kind, priority, initial_state, work_item, depends_on, command, cwd,
+                     json.dumps(payload, ensure_ascii=False), json.dumps(resources, ensure_ascii=False),
+                     soak, max_runs, requested_by, max_attempts, notes, ts, existing["id"]),
+                )
+                store.db.commit()
+                _log_event(store, project, existing["id"], actor, "re_enqueued", f"key={key} pool={pool} p{priority}")
+                _write_snapshot(store, project)
+                v = _item_view(store, store.one("SELECT * FROM project_queue WHERE id=?", (existing["id"],)))
+                v["deduped"] = False
+                return v
+
+        cur = store.db.execute(
+            """INSERT INTO project_queue(project,key,title,pool,kind,priority,state,work_item,depends_on,
+               command,cwd,payload_json,resources_json,soak,max_runs,runs_done,requested_by,attempts,
+               max_attempts,notes,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,0,?,?,?,?)""",
+            (project, key, title, pool, kind, priority, initial_state, work_item, depends_on,
+             command, cwd, json.dumps(payload, ensure_ascii=False), json.dumps(resources, ensure_ascii=False),
+             soak, max_runs, requested_by, max_attempts, notes, ts, ts),
+        )
+        iid = cur.lastrowid
+        store.db.commit()
+    _log_event(store, project, iid, actor, "enqueued", f"pool={pool} p{priority} kind={kind}" + (f" key={key}" if key else ""))
+    _write_snapshot(store, project)
+    v = _item_view(store, store.one("SELECT * FROM project_queue WHERE id=?", (iid,)))
+    v["deduped"] = False
+    return v
+
+
+def _runnable_candidates(store, project, pool=None, kind=None, max_priority=None, item_id=None):
+    sql = "SELECT * FROM project_queue WHERE project=? AND state='queued'"
+    args = [project]
+    if item_id is not None:
+        sql += " AND id=?"
+        args.append(int(item_id))
+    if pool and pool != "any":
+        sql += " AND (pool=? OR pool='any')"
+        args.append(pool)
+    if kind:
+        sql += " AND kind=?"
+        args.append(kind)
+    if max_priority is not None:
+        sql += " AND priority<=?"
+        args.append(int(max_priority))
+    sql += " ORDER BY priority ASC, id ASC"
+    rows = store.q(sql, tuple(args))
+    out = []
+    for r in rows:
+        blocked, _ = _dep_status(store, r["depends_on"])
+        if not blocked:
+            out.append(r)
+    return out
+
+
+def peek_next(store, project, pool=None, kind=None, max_priority=None):
+    """Return the highest-priority unblocked queued item without claiming it, or None."""
+    init(store)
+    cands = _runnable_candidates(store, project, pool=pool, kind=kind, max_priority=max_priority)
+    return _item_view(store, cands[0]) if cands else None
+
+
+def claim(store, project, actor, pool=None, kind=None, max_priority=None, item_id=None, lease_s=DEFAULT_LEASE_S):
+    """Atomically claim the next runnable queued item for a fleet manager/keeper; returns item or None."""
+    init(store)
+    claimer = (actor or "").strip()
+    if not claimer:
+        raise ValueError("claimed_by actor is required")
+    lease_s = max(60, min(int(lease_s or DEFAULT_LEASE_S), MAX_LEASE_S))
+    with store.lock:
+        cands = _runnable_candidates(store, project, pool=pool, kind=kind, max_priority=max_priority, item_id=item_id)
+        if not cands:
+            return None
+        row = cands[0]
+        ts = now()
+        until = iso_from_epoch(time.time() + lease_s)
+        cur = store.db.execute(
+            """UPDATE project_queue
+               SET state='claimed', claimed_by=?, claimed_at=?, lease_until=?, attempts=attempts+1, updated_at=?
+               WHERE id=? AND state='queued'""",
+            (claimer[:80], ts, until, ts, row["id"]),
+        )
+        store.db.commit()
+        if cur.rowcount != 1:
+            return None
+        iid = row["id"]
+    _log_event(store, project, iid, claimer, "claimed", f"pool={pool or row['pool']} lease_s={lease_s}")
+    _write_snapshot(store, project)
+    return _item_view(store, store.one("SELECT * FROM project_queue WHERE id=?", (iid,)))
+
+
+def update_item(store, project, item_id, b, actor="owner"):
+    """Update editable fields on a queue item (priority, pool, title, command, work_item, job_id, notes, etc.)."""
+    init(store)
+    cur = _require_item(store, project, item_id)
+    cols, args, changes = [], [], []
+    if "title" in b and b["title"] is not None:
+        t = str(b["title"]).strip()
+        if not t:
+            raise ValueError("title cannot be empty")
+        cols.append("title=?"); args.append(t); changes.append("title")
+    if "pool" in b and b["pool"] is not None:
+        p = _clean_pool(b["pool"])
+        cols.append("pool=?"); args.append(p); changes.append(f"pool={p}")
+    if "kind" in b and b["kind"] is not None:
+        k = _clean_kind(b["kind"])
+        cols.append("kind=?"); args.append(k); changes.append(f"kind={k}")
+    if "priority" in b and b["priority"] is not None:
+        pri = _clean_priority(b["priority"])
+        cols.append("priority=?"); args.append(pri); changes.append(f"p{pri}")
+    if "work_item" in b and b["work_item"] is not None:
+        w = str(b["work_item"]).strip()[:40]
+        cols.append("work_item=?"); args.append(w); changes.append(f"work={w}")
+    if "depends_on" in b:
+        dep = int(b["depends_on"]) if b["depends_on"] not in (None, "", 0) else None
+        if dep == int(item_id):
+            raise ValueError("item cannot depend on itself")
+        if dep is not None:
+            drow = store.one("SELECT id, project FROM project_queue WHERE id=?", (dep,))
+            if not drow or drow["project"] != project:
+                raise LookupError(f"depends_on #{dep} not found on project {project!r}")
+        cols.append("depends_on=?"); args.append(dep); changes.append(f"depends_on={dep}")
+    if "command" in b and b["command"] is not None:
+        cols.append("command=?"); args.append(str(b["command"]).strip()); changes.append("command")
+    if "cwd" in b and b["cwd"] is not None:
+        cols.append("cwd=?"); args.append(str(b["cwd"]).strip()); changes.append("cwd")
+    if "payload" in b and b["payload"] is not None:
+        cols.append("payload_json=?"); args.append(json.dumps(_clean_payload(b["payload"]), ensure_ascii=False)); changes.append("payload")
+    if "resources" in b and b["resources"] is not None:
+        cols.append("resources_json=?"); args.append(json.dumps(_clean_resources(b["resources"]), ensure_ascii=False)); changes.append("resources")
+    if "job_id" in b:
+        jid = (str(b["job_id"]).strip() or None) if b["job_id"] is not None else None
+        cols.append("job_id=?"); args.append(jid); changes.append(f"job={jid}")
+    if "soak" in b and b["soak"] is not None:
+        cols.append("soak=?"); args.append(1 if b["soak"] else 0); changes.append(f"soak={bool(b['soak'])}")
+    if "max_runs" in b:
+        mr = int(b["max_runs"]) if b["max_runs"] not in (None, "") else None
+        cols.append("max_runs=?"); args.append(mr); changes.append(f"max_runs={mr}")
+    if "result_path" in b and b["result_path"] is not None:
+        cols.append("result_path=?"); args.append(str(b["result_path"]).strip()[:500]); changes.append("result_path")
+    if "result_summary" in b and b["result_summary"] is not None:
+        cols.append("result_summary=?"); args.append(str(b["result_summary"]).strip()[:1000]); changes.append("result_summary")
+    if "last_error" in b and b["last_error"] is not None:
+        cols.append("last_error=?"); args.append(str(b["last_error"]).strip()[:1000]); changes.append("last_error")
+    if "notes" in b and b["notes"] is not None:
+        note = str(b["notes"]).strip()[:2000]
+        if b.get("append_note") and cur["notes"]:
+            note = (cur["notes"] + "\n" + note)[:2000]
+        cols.append("notes=?"); args.append(note); changes.append("notes")
+    if not cols:
+        return _item_view(store, cur)
+    cols.append("updated_at=?"); args.append(now())
+    args.append(int(item_id))
+    store.x(f"UPDATE project_queue SET {', '.join(cols)} WHERE id=?", tuple(args))
+    _log_event(store, project, item_id, actor, "updated", ", ".join(changes))
+    _write_snapshot(store, project)
+    return _item_view(store, store.one("SELECT * FROM project_queue WHERE id=?", (int(item_id),)))
+
+
+def transition(store, project, item_id, action, b=None, actor="owner"):
+    """Deterministic state transitions: start | heartbeat | done | fail | cancel | pause | resume | release | retry."""
+    init(store)
+    b = b or {}
+    cur = _require_item(store, project, item_id)
+    st = cur["state"]
+    ts = now()
+    note = (b.get("note") or b.get("reason") or "").strip()[:500]
+
+    if action == "start":
+        if st not in ("queued", "claimed", "running"):
+            raise ValueError(f"cannot start item #{item_id} from state {st!r}")
+        by = (b.get("claimed_by") or cur["claimed_by"] or actor or "system").strip()[:80]
+        jid = (str(b["job_id"]).strip() or None) if b.get("job_id") is not None else cur["job_id"]
+        lease_s = max(60, min(int(b.get("lease_s") or DEFAULT_LEASE_S), MAX_LEASE_S))
+        until = iso_from_epoch(time.time() + lease_s)
+        inc = 1 if st == "queued" else 0
+        store.x(
+            """UPDATE project_queue SET state='running', claimed_by=?, claimed_at=COALESCE(claimed_at,?),
+               lease_until=?, job_id=?, attempts=attempts+?, started_at=COALESCE(started_at,?),
+               finished_at=NULL, last_error='', updated_at=? WHERE id=?""",
+            (by, ts, until, jid, inc, ts, ts, int(item_id)),
+        )
+        _log_event(store, project, item_id, actor, "started", (f"job={jid} " if jid else "") + note)
+
+    elif action == "heartbeat":
+        if st not in ("claimed", "running"):
+            raise ValueError(f"cannot heartbeat item #{item_id} in state {st!r}")
+        lease_s = max(60, min(int(b.get("lease_s") or DEFAULT_LEASE_S), MAX_LEASE_S))
+        until = iso_from_epoch(time.time() + lease_s)
+        jid = (str(b["job_id"]).strip() or None) if b.get("job_id") is not None else cur["job_id"]
+        summary = (b.get("summary") or "").strip()[:1000]
+        if summary:
+            store.x("UPDATE project_queue SET lease_until=?, job_id=?, result_summary=?, updated_at=? WHERE id=?",
+                    (until, jid, summary, ts, int(item_id)))
+        else:
+            store.x("UPDATE project_queue SET lease_until=?, job_id=?, updated_at=? WHERE id=?",
+                    (until, jid, ts, int(item_id)))
+        if note or summary:
+            _log_event(store, project, item_id, actor, "heartbeat", note or summary)
+
+    elif action == "done":
+        if st not in ("claimed", "running", "queued"):
+            raise ValueError(f"cannot mark item #{item_id} done from state {st!r}")
+        runs = int(cur["runs_done"] or 0) + 1
+        rpath = (b.get("result_path") or cur["result_path"] or "").strip()[:500]
+        rsumm = (b.get("summary") or b.get("result_summary") or note or cur["result_summary"] or "").strip()[:1000]
+        if cur["soak"] and (cur["max_runs"] is None or runs < int(cur["max_runs"])):
+            store.x(
+                """UPDATE project_queue SET state='queued', runs_done=?, claimed_by=NULL, claimed_at=NULL,
+                   lease_until=NULL, job_id=NULL, attempts=0, result_path=?, result_summary=?, last_error='',
+                   started_at=NULL, finished_at=?, updated_at=? WHERE id=?""",
+                (runs, rpath, rsumm, ts, ts, int(item_id)),
+            )
+            _log_event(store, project, item_id, actor, "soak_requeued", f"run {runs} done; {rsumm}"[:400])
+        else:
+            store.x(
+                """UPDATE project_queue SET state='done', runs_done=?, lease_until=NULL, result_path=?,
+                   result_summary=?, last_error='', finished_at=?, updated_at=? WHERE id=?""",
+                (runs, rpath, rsumm, ts, ts, int(item_id)),
+            )
+            _log_event(store, project, item_id, actor, "done", rsumm or rpath)
+
+    elif action == "fail":
+        if st not in ("claimed", "running", "queued"):
+            raise ValueError(f"cannot fail item #{item_id} from state {st!r}")
+        err = (b.get("error") or note or "failed").strip()[:1000]
+        requeue = bool(b.get("requeue")) and int(cur["attempts"] or 0) < int(cur["max_attempts"] or 3)
+        if requeue:
+            store.x(
+                """UPDATE project_queue SET state='queued', claimed_by=NULL, claimed_at=NULL, lease_until=NULL,
+                   job_id=NULL, last_error=?, updated_at=? WHERE id=?""",
+                (err, ts, int(item_id)),
+            )
+            _log_event(store, project, item_id, actor, "requeued_after_fail", err)
+        else:
+            store.x(
+                """UPDATE project_queue SET state='failed', lease_until=NULL, last_error=?, finished_at=?,
+                   updated_at=? WHERE id=?""",
+                (err, ts, ts, int(item_id)),
+            )
+            _log_event(store, project, item_id, actor, "failed", err)
+
+    elif action == "release":
+        if st not in ("claimed", "running"):
+            raise ValueError(f"cannot release item #{item_id} from state {st!r}")
+        store.x(
+            """UPDATE project_queue SET state='queued', claimed_by=NULL, claimed_at=NULL, lease_until=NULL,
+               job_id=NULL, updated_at=? WHERE id=?""",
+            (ts, int(item_id)),
+        )
+        _log_event(store, project, item_id, actor, "released", note or "returned to queued")
+
+    elif action == "pause":
+        if st in TERMINAL_STATES:
+            raise ValueError(f"cannot pause terminal item #{item_id} ({st})")
+        store.x("UPDATE project_queue SET state='paused', updated_at=? WHERE id=?", (ts, int(item_id)))
+        _log_event(store, project, item_id, actor, "paused", note)
+
+    elif action == "resume":
+        if st != "paused":
+            raise ValueError(f"item #{item_id} is not paused ({st})")
+        next_st = "running" if cur["job_id"] else "queued"
+        store.x("UPDATE project_queue SET state=?, updated_at=? WHERE id=?", (next_st, ts, int(item_id)))
+        _log_event(store, project, item_id, actor, "resumed", f"-> {next_st}" + (f" ({note})" if note else ""))
+
+    elif action == "cancel":
+        if st == "cancelled":
+            return _item_view(store, cur)
+        store.x(
+            "UPDATE project_queue SET state='cancelled', lease_until=NULL, finished_at=?, last_error=?, updated_at=? WHERE id=?",
+            (ts, note or cur["last_error"] or "", ts, int(item_id)),
+        )
+        _log_event(store, project, item_id, actor, "cancelled", note)
+
+    elif action == "retry":
+        if st not in ("failed", "cancelled", "done", "paused"):
+            raise ValueError(f"cannot retry item #{item_id} in state {st!r}")
+        store.x(
+            """UPDATE project_queue SET state='queued', claimed_by=NULL, claimed_at=NULL, lease_until=NULL,
+               job_id=NULL, attempts=0, last_error='', started_at=NULL, finished_at=NULL, updated_at=? WHERE id=?""",
+            (ts, int(item_id)),
+        )
+        _log_event(store, project, item_id, actor, "retried", note or f"from {st}")
+
+    else:
+        raise ValueError(f"unknown queue action {action!r}")
+
+    _write_snapshot(store, project)
+    return _item_view(store, store.one("SELECT * FROM project_queue WHERE id=?", (int(item_id),)))
+
+
+def delete_item(store, project, item_id):
+    """Owner/maintainer hard-delete of a queue item and its events."""
+    init(store)
+    _require_item(store, project, item_id)
+    store.x("DELETE FROM project_queue_events WHERE item_id=?", (int(item_id),))
+    store.x("DELETE FROM project_queue WHERE id=? AND project=?", (int(item_id), project))
+    _write_snapshot(store, project)
+    return {"deleted": int(item_id), "project": project}
+
+
+def _job_pool(j):
+    host = (j.get("host") or j.get("host_pref") or "").strip()
+    is_gpu = bool(j.get("gpu_mib"))
+    return f"{host}_{'gpu' if is_gpu else 'cpu'}" if host else ("fleet_gpu" if is_gpu else "fleet_cpu")
+
+
+def _sync_sb_jobs(store):
+    """Deterministically mirror active Switchboard `sb run` jobs that have no manual queue item yet."""
+    touched = set()
+    rows = store.q("SELECT * FROM jobs WHERE state IN ('queued','running','stopping') ORDER BY created_at DESC LIMIT 200")
+    for j in rows:
+        proj = (j.get("project") or "").strip()
+        if not proj:
+            continue
+        jid = j["id"]
+        # Skip if already linked to any queue item (manual or mirrored)
+        linked = store.one("SELECT id, state, job_id FROM project_queue WHERE job_id=?", (jid,))
+        if linked:
+            continue
+        key = f"sbjob:{jid}"
+        pool = _job_pool(j)
+        st = "running" if j["state"] in ("running", "stopping") else "queued"
+        res = {}
+        if j.get("threads"):
+            res["threads"] = j["threads"]
+        if j.get("mem_mib"):
+            res["mem_gib"] = round(j["mem_mib"] / 1024, 2)
+        if j.get("gpu_mib"):
+            res["gpu_gib"] = round(j["gpu_mib"] / 1024, 2)
+        if j.get("hours"):
+            res["hours"] = j["hours"]
+        if j.get("host") or j.get("host_pref"):
+            res["host"] = j.get("host") or j.get("host_pref")
+        if j.get("lane"):
+            res["lane"] = j["lane"]
+        try:
+            argv = json.loads(j.get("argv") or "[]")
+            cmd = " ".join(str(x) for x in argv)[:2000] if isinstance(argv, list) else str(argv)[:2000]
+        except ValueError:
+            cmd = ""
+        ts = now()
+        existing = store.one("SELECT id FROM project_queue WHERE project=? AND key=?", (proj, key))
+        if existing:
+            store.x(
+                "UPDATE project_queue SET state=?, pool=?, job_id=?, claimed_by=?, updated_at=? WHERE id=?",
+                (st, pool, jid, j.get("host") or "switchboard", ts, existing["id"]),
+            )
+        else:
+            with store.lock:
+                cur = store.db.execute(
+                    """INSERT INTO project_queue(project,key,title,pool,kind,priority,state,work_item,
+                       command,cwd,payload_json,resources_json,soak,runs_done,requested_by,claimed_by,
+                       claimed_at,job_id,attempts,max_attempts,notes,created_at,updated_at,started_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0,0,?,?,?,?,1,1,?,?,?,?)""",
+                    (proj, key, j.get("name") or jid, pool, "sb_job", 40, st, "",
+                     cmd, j.get("cwd") or "", json.dumps({"source": "sb_jobs", "placer": j.get("placer") or ""}),
+                     json.dumps(res), j.get("agent") or "", j.get("host") or "switchboard",
+                     j.get("started_at") or ts, jid, j.get("reason") or "",
+                     j.get("created_at") or ts, ts, j.get("started_at")),
+                )
+                iid = cur.lastrowid
+                store.db.commit()
+            _log_event(store, proj, iid, "hub", "synced_sb_job", f"{jid} ({st} on {pool})")
+        touched.add(proj)
+    return touched
+
+
+def _sync_g4_queue(store, db_path=None, project="chemistry"):
+    """Read-only deterministic mirror of chemistry's g4_continuous_queue.sqlite into chemistry's canonical queue."""
+    if db_path is None:
+        db_path = G4_QUEUE_DB
+    if not db_path or not os.path.isfile(db_path):
+        return False
+    changed = False
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+        conn.row_factory = sqlite3.Row
+    except sqlite3.Error:
+        return False
+    try:
+        active = conn.execute(
+            "SELECT * FROM tasks WHERE state IN ('queued','running','paused') ORDER BY priority ASC, id ASC"
+        ).fetchall()
+        recent = conn.execute(
+            "SELECT * FROM tasks WHERE state IN ('completed','failed','cancelled') ORDER BY id DESC LIMIT 25"
+        ).fetchall()
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+
+    state_map = {"completed": "done", "queued": "queued", "running": "running",
+                 "paused": "paused", "failed": "failed", "cancelled": "cancelled"}
+    ts = now()
+    for r in list(active) + list(recent):
+        r = dict(r)
+        tkey = (r.get("task_key") or f"task-{r['id']}").strip()
+        key = f"g4:{tkey}"
+        pool = (r.get("target_pool") or "colab_g4").strip()
+        if not POOL_RE.match(pool):
+            pool = "colab_g4"
+        st = state_map.get(r.get("state"), "queued")
+        pri = max(1, min(int(r.get("priority") or 50), 100))
+        wi = str(r.get("work_item") or "").strip()[:40]
+        kind = (r.get("kind") or "colab_command").strip()
+        if not KIND_RE.match(kind):
+            kind = "colab_command"
+        claimed = (r.get("claimed_by_slot") or "").strip() or None
+        err = str(r.get("last_error") or "").strip()[:1000]
+        rpath = str(r.get("result_path") or "").strip()[:500]
+        try:
+            payload = json.loads(r.get("payload_json") or "{}")
+            if not isinstance(payload, dict):
+                payload = {}
+        except ValueError:
+            payload = {}
+        cmd = str(payload.get("command") or payload.get("cmd") or payload.get("script") or "")[:2000]
+        payload_out = {**payload, "source": "g4_continuous_queue", "g4_task_id": r["id"],
+                       "slot_affinity": r.get("slot_affinity") or "any"}
+        if r.get("model_cache_key"):
+            payload_out["model_cache_key"] = r["model_cache_key"]
+        res = {}
+        if r.get("threads"):
+            res["threads"] = r["threads"]
+        if r.get("ram_gib"):
+            res["mem_gib"] = r["ram_gib"]
+        if r.get("vram_gib"):
+            res["gpu_gib"] = r["vram_gib"]
+        if r.get("hours"):
+            res["hours"] = r["hours"]
+        existing = store.one("SELECT * FROM project_queue WHERE project=? AND key=?", (project, key))
+        if existing:
+            if (existing["state"] != st or existing["claimed_by"] != claimed or int(existing["priority"]) != pri
+                    or (existing["last_error"] or "") != err or (existing["result_path"] or "") != rpath
+                    or existing["pool"] != pool):
+                store.x(
+                    """UPDATE project_queue SET state=?, pool=?, priority=?, claimed_by=?, last_error=?,
+                       result_path=?, attempts=?, started_at=COALESCE(started_at,?),
+                       finished_at=?, updated_at=? WHERE id=?""",
+                    (st, pool, pri, claimed, err, rpath, int(r.get("attempts") or 0),
+                     r.get("started_utc"), r.get("completed_utc") if st in TERMINAL_STATES else None,
+                     r.get("updated_utc") or ts, existing["id"]),
+                )
+                _log_event(store, project, existing["id"], "g4-sync", f"state->{st}",
+                           (f"slot={claimed} " if claimed else "") + err[:200])
+                changed = True
+        else:
+            with store.lock:
+                cur = store.db.execute(
+                    """INSERT INTO project_queue(project,key,title,pool,kind,priority,state,work_item,
+                       command,cwd,payload_json,resources_json,soak,runs_done,requested_by,claimed_by,
+                       claimed_at,attempts,max_attempts,result_path,last_error,notes,created_at,updated_at,
+                       started_at,finished_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0,0,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (project, key, tkey, pool, kind, pri, st, wi, cmd, "",
+                     json.dumps(payload_out, ensure_ascii=False), json.dumps(res, ensure_ascii=False),
+                     "g4-queue", claimed, r.get("started_utc"), int(r.get("attempts") or 0),
+                     int(r.get("max_attempts") or 1), rpath, err,
+                     f"synced from g4_continuous_queue.sqlite #{r['id']}",
+                     r.get("created_utc") or ts, r.get("updated_utc") or ts,
+                     r.get("started_utc"), r.get("completed_utc") if st in TERMINAL_STATES else None),
+                )
+                iid = cur.lastrowid
+                store.db.commit()
+            _log_event(store, project, iid, "g4-sync", "imported", f"g4 #{r['id']} {st} p{pri}")
+            changed = True
+    return changed
+
+
+def tick(hub):
+    """Deterministic hub reconciliation called from fleet_tick():
+    1. Reconcile linked Switchboard jobs (job_id) -> running/done/failed + archived log/summary.
+    2. Mirror active `sb run` jobs and chemistry's g4_continuous_queue.sqlite into canonical queues.
+    3. Release expired `claimed` leases (where no live job is running) back to `queued` so token-exhausted
+       fleet managers never wedge the queue."""
+    init(hub.s)
+    touched = set()
+    now_ep = time.time()
+
+    # 1. Reconcile linked Switchboard jobs
+    linked = hub.s.q(
+        "SELECT * FROM project_queue WHERE state IN ('queued','claimed','running') AND job_id IS NOT NULL AND job_id <> ''"
+    )
+    for row in linked:
+        j = hub.s.one("SELECT * FROM jobs WHERE id=?", (row["job_id"],))
+        if not j:
+            continue
+        jst = j["state"]
+        if jst == "running" and row["state"] in ("queued", "claimed"):
+            transition(hub.s, row["project"], row["id"], "start",
+                       {"job_id": j["id"], "claimed_by": j.get("host") or row["claimed_by"] or "switchboard",
+                        "note": f"synced from sb job ({jst})"}, actor="hub")
+            touched.add(row["project"])
+        elif jst in ("finished", "done"):
+            try:
+                arch = hub.s.one("SELECT log_path, summary FROM job_results WHERE job_id=?", (j["id"],))
+            except Exception:
+                arch = None
+            rpath = (arch["log_path"] if arch else "") or row["result_path"] or ""
+            rsumm = (arch["summary"] if arch else "") or f"sb job {j['id']} exit 0"
+            transition(hub.s, row["project"], row["id"], "done",
+                       {"result_path": rpath, "summary": rsumm}, actor="hub")
+            touched.add(row["project"])
+        elif jst in ("failed", "stopped", "lost", "refused", "preempted"):
+            reason = j.get("reason") or f"sb job {j['id']} {jst} (exit={j.get('exit_code')})"
+            preempted = jst == "preempted" or "preempt" in reason.lower()
+            transition(hub.s, row["project"], row["id"], "fail",
+                       {"error": reason, "requeue": preempted}, actor="hub")
+            touched.add(row["project"])
+
+    # 2. Mirror active Switchboard jobs + chemistry's G4 queue into canonical queues
+    touched |= _sync_sb_jobs(hub.s)
+    if _sync_g4_queue(hub.s):
+        touched.add("chemistry")
+
+    # 3. Release expired claims that have no linked running job
+    claimed = hub.s.q(
+        "SELECT * FROM project_queue WHERE state='claimed' AND lease_until IS NOT NULL AND lease_until <> ''"
+    )
+    for row in claimed:
+        if epoch(row["lease_until"]) <= now_ep:
+            if row["job_id"]:
+                j = hub.s.one("SELECT state FROM jobs WHERE id=?", (row["job_id"],))
+                if j and j["state"] in ("queued", "running", "stopping"):
+                    continue
+            transition(hub.s, row["project"], row["id"], "release",
+                       {"note": f"claim lease expired ({row['claimed_by']})"}, actor="hub")
+            touched.add(row["project"])
+
+    for proj in touched:
+        _write_snapshot(hub.s, proj)
+
+    return {"reconciled_projects": sorted(touched)}

@@ -903,3 +903,215 @@ function openRewind(aid, openAt) {
   }
   load();
 }
+
+/* ---------- canonical per-project compute/work queue (GET/POST/PATCH /api/projects/<id>/queue) ---------- */
+function openProjectQueue(pid) {
+  vizTip();
+  const m = vzModal('Project queue');
+  setText(m.title, `${projName(pid)} · Canonical Queue`);
+  setText(m.sub, 'deterministic work/compute queue shared by agents and fleet managers (sb queue)');
+  let data = null, detail = null, selId = null, pool = 'all', state = 'active', q = '', showAdd = false, timer = null;
+
+  const refreshBtn = h('button', { class: 'btn ghost small', type: 'button', text: '↻ Refresh', onclick: () => load() });
+  const addToggle = h('button', { class: 'btn primary small', type: 'button', text: '+ Add item', onclick: () => { showAdd = !showAdd; render(); } });
+  m.tools.append(addToggle, refreshBtn);
+
+  const origDone = m.done;
+  m.done = () => { clearTimeout(timer); origDone(); };
+
+  async function act(method, path, body, msg) {
+    try {
+      const r = await api(method, path, body);
+      if (msg) toast(msg);
+      await load();
+      if (selId) await loadDetail(selId);
+      tick();
+      return r;
+    } catch (e) { toast(e.message, 'err'); return null; }
+  }
+
+  async function loadDetail(id) {
+    try { detail = await api('GET', `/projects/${enc(pid)}/queue/${id}`); if (m.live()) render(); }
+    catch (e) { detail = null; }
+  }
+
+  async function load() {
+    clearTimeout(timer);
+    try {
+      const qs = state === 'all' ? '?all=1' : '';
+      data = await api('GET', `/projects/${enc(pid)}/queue${qs}`);
+      if (selId && !data.items.some((x) => x.id === selId)) { selId = null; detail = null; }
+      if (m.live()) render();
+    } catch (e) {
+      if (m.live()) m.body.replaceChildren(h('p', { class: 'pad err', text: e.message }));
+    }
+    if (m.live()) timer = setTimeout(() => { if (!showAdd) load(); else timer = setTimeout(load, 6000); }, 6000);
+  }
+
+  function addFormEl() {
+    const fTitle = h('input', { type: 'text', placeholder: 'Task title (required)', required: true, autocomplete: 'off' });
+    const fPool = h('input', { type: 'text', placeholder: 'pool (e.g. gpu, vast, any)', value: pool !== 'all' ? pool : 'any', autocomplete: 'off' });
+    const fPri = h('select', {},
+      h('option', { value: '10', text: 'p10 · Urgent (P0)' }),
+      h('option', { value: '25', text: 'p25 · High (P1)' }),
+      h('option', { value: '50', text: 'p50 · Normal (P2)', selected: true }),
+      h('option', { value: '90', text: 'p90 · Soak / Backfill' }));
+    const fWork = h('input', { type: 'text', placeholder: 'work item (e.g. #981)', autocomplete: 'off' });
+    const fKey = h('input', { type: 'text', placeholder: 'dedupe key (optional)', autocomplete: 'off' });
+    const fCmd = h('input', { type: 'text', placeholder: 'command (optional)', autocomplete: 'off', class: 'pq-wide' });
+    const fNotes = h('input', { type: 'text', placeholder: 'notes (optional)', autocomplete: 'off', class: 'pq-wide' });
+    const fSoak = h('input', { type: 'checkbox' });
+    const submitBtn = h('button', { class: 'btn primary small', type: 'submit', text: 'Enqueue' });
+    const cancelBtn = h('button', { class: 'btn ghost small', type: 'button', text: 'Cancel', onclick: () => { showAdd = false; render(); } });
+    const form = h('form', { class: 'pq-add' },
+      h('div', { class: 'pq-add-grid' }, fTitle, fPool, fPri, fWork, fKey, fCmd, fNotes),
+      h('div', { class: 'pq-add-foot' },
+        h('label', { class: 'pq-chk' }, fSoak, ' repeating soak'),
+        h('span', { class: 'vz-grow' }), cancelBtn, submitBtn));
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const title = fTitle.value.trim();
+      if (!title) { fTitle.focus(); return; }
+      submitBtn.disabled = true;
+      const body = {
+        title, pool: fPool.value.trim() || 'any', priority: +fPri.value,
+        work_item: fWork.value.trim(), key: fKey.value.trim() || null,
+        command: fCmd.value.trim(), notes: fNotes.value.trim(), soak: fSoak.checked,
+      };
+      const res = await act('POST', `/projects/${enc(pid)}/queue`, body, `Queued: ${title}`);
+      submitBtn.disabled = false;
+      if (res) { showAdd = false; selId = res.id; loadDetail(res.id); }
+    });
+    return form;
+  }
+
+  function itemRow(it) {
+    const eff = it.effective_state || it.state;
+    const active = ['queued', 'claimed', 'running', 'paused'].includes(it.state);
+    const meta = [
+      it.work_item && it.work_item,
+      it.requested_by && `by ${it.requested_by}`,
+      it.claimed_by && `→ ${it.claimed_by}`,
+      it.job_id && `job ${it.job_id}`,
+      it.soak && `soak ${it.runs_done}/${it.max_runs || '∞'}`,
+      it.dep_reason && it.dep_reason,
+    ].filter(Boolean).join(' · ');
+    const btns = h('div', { class: 'pq-acts' });
+    const stop = (fn) => (e) => { e.stopPropagation(); fn(); };
+    if (active) {
+      btns.append(
+        h('button', { class: 'pbtn', type: 'button', text: '▲', title: 'Raise priority (-10)', onclick: stop(() => act('PATCH', `/projects/${enc(pid)}/queue/${it.id}`, { priority: Math.max(1, it.priority - 10) })) }),
+        h('button', { class: 'pbtn', type: 'button', text: '▼', title: 'Lower priority (+10)', onclick: stop(() => act('PATCH', `/projects/${enc(pid)}/queue/${it.id}`, { priority: Math.min(100, it.priority + 10) })) }),
+      );
+      if (it.state === 'paused') {
+        btns.append(h('button', { class: 'pbtn', type: 'button', text: 'Resume', onclick: stop(() => act('POST', `/projects/${enc(pid)}/queue/${it.id}/resume`, {}, `Resumed #${it.id}`)) }));
+      } else {
+        btns.append(h('button', { class: 'pbtn', type: 'button', text: 'Pause', onclick: stop(() => act('POST', `/projects/${enc(pid)}/queue/${it.id}/pause`, {}, `Paused #${it.id}`)) }));
+      }
+      if (it.state === 'claimed' || it.state === 'running') {
+        btns.append(h('button', { class: 'pbtn', type: 'button', text: 'Release', title: 'Return claim back to queued', onclick: stop(() => act('POST', `/projects/${enc(pid)}/queue/${it.id}/release`, {}, `Released #${it.id}`)) }));
+      }
+      btns.append(h('button', { class: 'pbtn', type: 'button', text: 'Cancel', onclick: stop(() => act('POST', `/projects/${enc(pid)}/queue/${it.id}/cancel`, {}, `Cancelled #${it.id}`)) }));
+    } else {
+      btns.append(h('button', { class: 'pbtn', type: 'button', text: 'Retry', onclick: stop(() => act('POST', `/projects/${enc(pid)}/queue/${it.id}/retry`, {}, `Re-queued #${it.id}`)) }));
+    }
+    const row = h('div', { class: 'pq-row' + (selId === it.id ? ' on' : '') + ' st-' + eff, role: 'button', tabindex: '0' },
+      h('div', { class: 'pq-top' },
+        h('span', { class: 'pq-id', text: `#${it.id}` }),
+        h('span', { class: 'pq-pri ' + (it.priority <= 15 ? 'p0' : it.priority <= 30 ? 'p1' : it.priority >= 85 ? 'p9' : 'p2'), text: `p${it.priority}` }),
+        h('span', { class: 'pq-st st-' + eff, text: eff }),
+        h('span', { class: 'pq-pool', text: it.pool }),
+        h('b', { class: 'pq-title', text: it.title }),
+        h('span', { class: 'vz-grow' }),
+        h('small', { class: 'muted', text: ago(it.updated_at) })),
+      h('div', { class: 'pq-sub' },
+        h('span', { class: 'muted small', text: meta || it.command || '(no command)' }),
+        btns));
+    row.addEventListener('click', () => { selId = it.id; detail = null; render(); loadDetail(it.id); });
+    return row;
+  }
+
+  function detailCard() {
+    const it = detail || (data && data.items.find((x) => x.id === selId));
+    if (!it) {
+      const evs = (data && data.recent_events) || [];
+      return card('Recent queue audit log', h('small', { class: 'muted', text: data ? data.snapshot_path : '' }),
+        evs.length ? h('div', { class: 'pq-evs' }, evs.map((e) => h('div', { class: 'pq-ev' },
+          h('span', { class: 'muted', text: (e.created_at || '').slice(5, 19).replace('T', ' ') }),
+          h('b', { text: `#${e.item_id}` }), h('span', { text: e.actor }), h('code', { text: e.action }),
+          e.detail ? h('span', { class: 'muted', text: e.detail }) : null)))
+          : h('p', { class: 'muted small', text: 'Click any item on the left to inspect its command, payload, resources, and audit history.' }));
+    }
+    const evs = it.events || [];
+    const kv = (k, v) => v ? h('div', { class: 'pq-kv' }, h('dt', { text: k }), h('dd', { text: String(v) })) : null;
+    return card(`#${it.id} · ${it.title}`, h('span', { class: 'pq-st st-' + (it.effective_state || it.state), text: it.effective_state || it.state }),
+      h('dl', { class: 'pq-dl' },
+        kv('Pool / Kind', `${it.pool} · ${it.kind} · p${it.priority}`),
+        kv('Dedupe key', it.key),
+        kv('Work item', it.work_item),
+        kv('Requested by', it.requested_by),
+        kv('Claimed by', it.claimed_by ? `${it.claimed_by}${it.lease_until ? ' (lease until ' + absTime(it.lease_until) + ')' : ''}` : null),
+        kv('Linked job', it.job_id),
+        kv('Depends on', it.depends_on ? `#${it.depends_on}${it.dep_reason ? ' · ' + it.dep_reason : ''}` : null),
+        kv('Attempts', `${it.attempts}/${it.max_attempts}` + (it.soak ? ` · soak runs ${it.runs_done}/${it.max_runs || '∞'}` : '')),
+        kv('CWD', it.cwd),
+        kv('Result path', it.result_path),
+        kv('Summary', it.result_summary)),
+      it.last_error ? h('p', { class: 'err small', text: 'Error: ' + it.last_error }) : null,
+      it.command ? h('div', null, h('small', { class: 'muted', text: 'COMMAND' }), h('pre', { class: 'vz-pre', text: it.command })) : null,
+      it.resources && Object.keys(it.resources).length ? h('div', null, h('small', { class: 'muted', text: 'RESOURCES' }), h('pre', { class: 'vz-pre', text: JSON.stringify(it.resources, null, 2) })) : null,
+      it.payload && Object.keys(it.payload).length ? h('div', null, h('small', { class: 'muted', text: 'PAYLOAD' }), h('pre', { class: 'vz-pre', text: JSON.stringify(it.payload, null, 2) })) : null,
+      it.notes ? h('div', null, h('small', { class: 'muted', text: 'NOTES' }), h('pre', { class: 'vz-pre', text: it.notes })) : null,
+      h('small', { class: 'muted', text: 'AUDIT TRAIL' }),
+      evs.length ? h('div', { class: 'pq-evs' }, evs.map((e) => h('div', { class: 'pq-ev' },
+        h('span', { class: 'muted', text: (e.created_at || '').slice(5, 19).replace('T', ' ') }),
+        h('span', { text: e.actor }), h('code', { text: e.action }),
+        e.detail ? h('span', { class: 'muted', text: e.detail }) : null)))
+        : h('p', { class: 'muted small', text: 'Loading events…' }));
+  }
+
+  function render() {
+    if (!data) return;
+    const c = data.counts || {};
+    const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+    const items = (data.items || []).filter((it) => {
+      if (pool !== 'all' && it.pool !== pool) return false;
+      if (state === 'active' && !['queued', 'claimed', 'running', 'paused'].includes(it.state)) return false;
+      else if (state === 'blocked' && it.effective_state !== 'blocked') return false;
+      else if (state !== 'all' && state !== 'active' && state !== 'blocked' && it.state !== state) return false;
+      if (words.length && !words.every((w) => `#${it.id} ${it.title} ${it.pool} ${it.key || ''} ${it.work_item || ''} ${it.command || ''} ${it.requested_by || ''} ${it.claimed_by || ''} ${it.job_id || ''}`.toLowerCase().includes(w))) return false;
+      return true;
+    });
+    const poolOpts = [['all', `All pools`], ...(data.pools || []).map((p) => [p.pool, `${p.pool} (${(p.queued || 0) + (p.running || 0) + (p.claimed || 0)})`])];
+    const stateOpts = [
+      ['active', `Active ${c.active || 0}`],
+      ['queued', `Queued ${c.queued || 0}`],
+      ['running', `Running ${(c.running || 0) + (c.claimed || 0)}`],
+      ['failed', `Failed ${c.failed || 0}`],
+      ['done', `Done ${c.done || 0}`],
+      ['all', 'All'],
+    ];
+    const search = h('input', { type: 'search', class: 'vz-search pq-search', placeholder: 'Filter queue…', value: q });
+    search.addEventListener('input', () => { q = search.value; const pos = search.selectionStart; render(); const s2 = m.body.querySelector('.pq-search'); if (s2) { s2.focus(); s2.setSelectionRange(pos, pos); } });
+
+    m.body.replaceChildren(
+      h('div', { class: 'vz-kpis pq-kpis' },
+        kpi('Running', String(c.running || 0), 'active execution'),
+        kpi('Claimed', String(c.claimed || 0), 'held by manager'),
+        kpi('Queued', String(c.queued || 0), 'ready to claim'),
+        kpi('Blocked', String(c.blocked || 0), 'waiting on dep'),
+        kpi('Paused', String(c.paused || 0), 'held'),
+        kpi('Done / Failed', `${c.done || 0} / ${c.failed || 0}`, 'terminal')),
+      showAdd ? addFormEl() : null,
+      h('div', { class: 'pq-bar' },
+        segButtons(stateOpts, state, (v) => { state = v; load(); }),
+        poolOpts.length > 1 ? segButtons(poolOpts, pool, (v) => { pool = v; render(); }) : null,
+        search),
+      h('div', { class: 'vz-row2 pq-grid' },
+        card(`Queue items (${items.length})`, h('small', { class: 'muted', text: `sb queue --project ${pid} · sorted running → claimed → priority` }),
+          items.length ? h('div', { class: 'pq-list' }, items.map(itemRow))
+            : h('p', { class: 'muted vz-empty', text: 'No items match this filter. Agents add work via `sb queue add` or click "+ Add item".' })),
+        detailCard()));
+  }
+  load();
+}

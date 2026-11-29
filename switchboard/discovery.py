@@ -87,7 +87,7 @@ def endpoint_env(agent, folder=None):
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "CLAUDE_CONFIG_DIR": endpoint_home(agent, folder)}
 
 
-AGENT_CLIS = ("claude", "codex", "gemini", "hermes", "antigravity")  # interactive agent CLIs Switchboard runs as terminals
+AGENT_CLIS = ("claude", "codex", "gemini", "hermes", "antigravity", "atlas-ingine")  # interactive agent providers Switchboard runs
 
 
 def slug(s):
@@ -101,6 +101,10 @@ def accounts():
         out.append({"name": a["name"], "kind": a["kind"], "label": a.get("label") or "", "model": a.get("model"),
                     "auth": "key" if a.get("api_key") else ("none" if a["kind"] == "api" else "login"), "base_url": a.get("base_url"),
                     "config_dir": os.path.expanduser(a.get("config_dir") or "")})
+    if not any(a["kind"] == "atlas-ingine" for a in out):
+        from . import ingine
+        out.append({"name": "atlas-ingine", "kind": "atlas-ingine", "label": "Local atlas-ingine", "model": None,
+                    "auth": "none", "base_url": ingine.DEFAULT_URL, "config_dir": ingine.ingine_dir()})
     return out
 
 
@@ -328,6 +332,9 @@ def transcript_path(provider, sid, account=None):
         d = next((a["config_dir"] for a in accounts() if a["name"] == account and a["kind"] == "antigravity"), None)
         p = antigravity.path_for(sid, d)
         return p if p and os.path.exists(p) else None
+    if provider == "atlas-ingine":
+        from . import ingine
+        return ingine.path_for(sid)
     return None
 
 
@@ -387,8 +394,8 @@ def _text(content):
 
 
 def last_assistant_text(path, provider):
-    """Last assistant text in a transcript (Claude jsonl, Codex rollout, Hermes or Antigravity session)."""
-    if provider in ("hermes", "antigravity"):
+    """Last assistant text in a transcript (Claude jsonl, Codex rollout, Hermes, Antigravity or atlas-ingine)."""
+    if provider in ("hermes", "antigravity", "atlas-ingine"):
         from . import transcript
         return transcript.last_reply(path, provider)[0]
     for line in reversed(_tail_lines(path)):
@@ -446,6 +453,9 @@ def last_model(path, provider):
     if provider == "antigravity":
         from . import antigravity
         return antigravity.last_model(path)
+    if provider == "atlas-ingine":
+        from . import ingine
+        return ingine.last_model(path)
     from .transcript import _reverse_lines
     for line in _reverse_lines(path, 16 << 20):
         if provider != "codex":  # Claude and built-in agent transcripts share a format
@@ -531,6 +541,9 @@ def transcript_read_at(path, provider, needle, since_epoch):
     if provider == "antigravity":
         from . import antigravity
         return antigravity.read_at(path, needle, since_epoch)
+    if provider == "atlas-ingine":
+        from . import ingine
+        return True if ingine.has_user_text(path, needle, since_epoch) else None
     return _scan_claude_or_codex(path, provider, needle, since_epoch, "read")
 
 
@@ -538,7 +551,7 @@ def transcript_accepted(path, provider, needle, since_epoch):
     """True if the CLI has accepted `needle` into its input queue or transcript after since_epoch."""
     if not path:
         return False
-    if provider in ("hermes", "antigravity"):
+    if provider in ("hermes", "antigravity", "atlas-ingine"):
         return bool(transcript_read_at(path, provider, needle, since_epoch))
     return bool(_scan_claude_or_codex(path, provider, needle, since_epoch, "accepted"))
 

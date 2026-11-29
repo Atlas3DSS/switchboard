@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Running unattended and reaching Switchboard from a phone</title>
+<link rel="stylesheet" href="guide.css">
+</head>
+<body>
+<h1>Quick Visual Guide: Running Unattended and Reaching It From Your Phone</h1>
+<p class="sub">What the hub does by itself when an account, a context window or a terminal runs out, and how it reaches you.</p>
+
+<div class="grid">
+  <section class="card c1">
+    <div class="tag">ACCOUNT HANDOFF</div>
+    <h2>Move before a usage limit</h2>
+    <p class="desc">For Claude Code and Antigravity agents, when you have more than one account.</p>
+    <div class="flow">
+      <div>account A at&nbsp;95&nbsp;%</div><b>→</b><div class="on">next turn boundary</div><b>→</b><div>continues on account B</div>
+    </div>
+    <ul>
+      <li>Limit hit mid-step: it moves at once and is told to continue</li>
+    </ul>
+    <div class="cmd">POST /api/settings
+{"handoff": {"enabled": true, "at": 95}}</div>
+  </section>
+
+  <section class="card c2">
+    <div class="tag">CONTEXT AUTO-CLEAR</div>
+    <h2>Clear at a pause, keep an outline</h2>
+    <p class="desc">Past its model's mark, a Claude Code or Codex conversation is cleared at a natural pause.</p>
+    <ul>
+      <li>Never mid-turn, never over a draft or dialog</li>
+      <li>The old conversation is outlined into memory</li>
+      <li>The next message points at that outline</li>
+    </ul>
+    <div class="cmd">sb memory
+sb memory 41</div>
+  </section>
+
+  <section class="card c3">
+    <div class="tag">RECOVERY · REWIND</div>
+    <h2>Stuck terminals and rewind</h2>
+    <p class="desc">An Antigravity terminal that ends a turn asking for <code>/compact</code> gets it typed. An API error is reported.</p>
+    <ul>
+      <li>A permission prompt shows in your inbox</li>
+      <li>Transcript: rewind to before a message</li>
+      <li>Relaunch a CLI on the same session</li>
+      <li>Edit any entry of a transcript</li>
+    </ul>
+    <div class="cmd">sb relaunch tasker --model MODEL</div>
+  </section>
+
+  <section class="card c4">
+    <div class="tag">OWNER INBOX</div>
+    <h2>Decisions wait in one place</h2>
+    <p class="desc">Every open question and need agents filed for you, grouped by project, with answer buttons.</p>
+    <ul>
+      <li><code>sb ask</code>: a decision with options</li>
+      <li><code>sb notify</code>: a need; <code>--info</code> for an FYI</li>
+      <li>Your answer reaches the agent as a message</li>
+    </ul>
+    <div class="cmd">sb ask "Ship it?" --options hold,ship
+sb inbox</div>
+  </section>
+
+  <section class="card c5">
+    <div class="tag">PHONE GATE</div>
+    <h2>One paired phone over HTTPS</h2>
+    <p class="desc">The hub stays on 127.0.0.1. A gate in front of it lets exactly one phone through.</p>
+    <div class="flow">
+      <div>phone</div><b>→</b><div>HTTPS proxy</div><b>→</b><div class="on">gate :8810</div><b>→</b><div>hub :8802</div>
+    </div>
+    <ul>
+      <li>QR pairing code: 10 minutes, used once</li>
+      <li>The key cannot leave the phone's browser</li>
+    </ul>
+    <div class="cmd">python3 -m switchboard.gate</div>
+  </section>
+
+  <section class="card c6">
+    <div class="tag">PROMPT MODE · VIEWS</div>
+    <h2>Omni Prompt Mode and the views</h2>
+    <p class="desc">Ctrl+F10 swaps the dashboard for one input bar. A prefix sends the prompt to an agent or a lead.</p>
+    <ul>
+      <li>Insights: tokens, estimated cost, tools</li>
+      <li>Team: who messaged whom, on a timeline</li>
+      <li>Context: what fills one agent's context</li>
+    </ul>
+    <div class="cmd">@tasker rerun the failed test
+myproject: summarise the open work</div>
+  </section>
+</div>
+</body>
+</html>

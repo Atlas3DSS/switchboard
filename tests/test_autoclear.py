@@ -55,7 +55,7 @@ class AutoClear(unittest.TestCase):
 
     def agent(self, model="claude-opus-5-5", tokens=500_000, **kw):
         aid = f"a{time.time_ns()}"
-        self.s.add_agent({"id": aid, "project": "p", "title": aid, "provider": "claude", "account": "main",
+        self.s.add_agent({"id": aid, "project": "p", "title": aid, "provider": "claude", "account": "orwel",
                           "model": model, "mode": "terminal", "session_id": "old-sid", "context_tokens": tokens, **kw})
         return self.s.agent(aid)
 
@@ -156,22 +156,31 @@ class AutoClear(unittest.TestCase):
         autoclear.check(self.terms, self.agent(role="helper"), self.t)
         self.assertEqual(self.t.typed, [])
 
-    def test_antigravity_limits_and_clear(self):
-        self.assertEqual(autoclear.limit_for(self.s, "gemini-4-neon-high", "antigravity"), 470_000)
-        self.assertEqual(autoclear.limit_for(self.s, "gemini-4-carbon-high", "antigravity"), 750_000)
-        a = self.agent(model="gemini-4-neon-high", tokens=469_999, provider="antigravity", cwd="/w")
+    def test_antigravity_is_not_autocleared(self):
+        self.assertIsNone(autoclear.limit_for(self.s, "gemini-4-neon-high", "antigravity"))
+        self.assertIsNone(autoclear.limit_for(self.s, "gemini-4-carbon-high", "antigravity"))
+        a = self.agent(model="gemini-4-neon-high", tokens=490_000, provider="antigravity", cwd="/w")
+        self.assertFalse(autoclear.eligible(a))
         autoclear.check(self.terms, a, self.t)
         self.assertEqual(self.t.typed, [])
-        self.s.set_agent(a["id"], context_tokens=480_000)
-        autoclear.check(self.terms, self.s.agent(a["id"]), self.t)
+        # Even if an old setting still had a neon/antigravity mark, eligible() refuses to wipe agy with /clear
+        self.s.set_setting("autoclear", {"neon": 470_000, "antigravity": 750_000})
+        autoclear.check(self.terms, a, self.t)
+        self.assertEqual(self.t.typed, [])
+
+    def test_viewed_terminal_is_never_autocleared(self):
+        a = self.agent(model="claude-opus-5-5", tokens=500_000)
+        self.t.listeners = {object()}
+        autoclear.check(self.terms, a, self.t)
+        self.assertEqual(self.t.typed, [])
+        # Right after the viewer closes/reloads the tab, still wait QUIET_S before clearing
+        self.t.listeners = set()
+        self.t.last_viewed = time.time()
+        autoclear.check(self.terms, a, self.t)
+        self.assertEqual(self.t.typed, [])
+        self.t.last_viewed = time.time() - autoclear.QUIET_S - 1
+        autoclear.check(self.terms, a, self.t)
         self.assertEqual(self.t.typed, ["/clear", "\r"])
-        cur = self.s.agent(a["id"])
-        self.assertIsNone(cur["session_id"])
-        self.assertEqual(cur["context_tokens"], 0)
-        self.assertFalse(autoclear.holding(self.s, a["id"]))
-        note = autoclear.reminder(self.s, cur)
-        self.assertIn("470k mark", note)
-        self.assertEqual(autoclear.state(self.s, a["id"])["phase"], "moved")
 
     def test_autoclear_captures_full_formatted_tail_for_owner_pane_once(self):
         self.s.upsert_project({"id": "p", "name": "P"})
