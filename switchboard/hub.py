@@ -15,7 +15,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import accounts, autoclear, autopilot, barrier, boardwatch, chains, claims, config, discovery, fleet, ghost, handoff, helpers, hosts, inbox, ingine, insights, jobs, kill, leasedecay, memory, nodes, omni, queues, rewind, team, terminals, trace, vast, phone, retention, sessions, shared, sources, transcript, ws
+from . import accounts, autoclear, autopilot, barrier, boardwatch, branches, chains, claims, config, discovery, fleet, ghost, handoff, helpers, hosts, inbox, ingine, insights, jobs, kill, leasedecay, ledger, memory, nodes, omni, queues, rewind, team, terminals, trace, vast, phone, retention, sessions, shared, sources, transcript, ws
 from .runner import Runner
 from .terminals import PROVIDERS, NeedsConfirm, Terminals, is_fable
 from .store import STATE, Store, epoch, iso_from_epoch, new_id, now, save_upload, upload_path
@@ -34,6 +34,8 @@ SIMPLE_TYPES = ("application/x-www-form-urlencoded", "multipart/form-data", "tex
 ROUTER_MODELS = {"claude": "claude-sonnet-5-5"}
 STALE_S = 3 * 86400
 SEND_TIMEOUT_S = 20  # one send to a browser terminal taking longer ends that connection (the page reconnects)
+WS_CHUNK = 256 * 1024  # coalesce live terminal output up to this size per WebSocket frame
+WS_MAX_BACKLOG = 4 * 1024 * 1024  # collapse or abort a browser falling this far behind
 
 
 def code_fingerprint():
@@ -1561,10 +1563,13 @@ class Hub:
 
 
     def terminal_session(self, sock, a, start):
-        """One browser terminal: replay scrollback, stream output, forward keys and resizes."""
-        import queue
+        """One browser terminal: replay scrollback, stream coalesced output, forward keys and resizes."""
         aid = a["id"]
-        out = queue.Queue(maxsize=4096)
+        cond = threading.Condition()
+        pending = bytearray()
+        pending_chunks = 0
+        want_resync = False
+        exit_event = None  # (True, code) when CLI exits
 
         def status(**kw):
             st = self.t.status(self.s.agent(aid))
@@ -1578,7 +1583,7 @@ class Hub:
             try:
                 self.t.launch(a)
             except PermissionError as e:
-                sock.send(self.t.scrollback(aid))
+                sock.send(terminals.clean_tail(self.t.scrollback(aid), terminals.BROWSER_REPLAY_MAX))
                 sock.send(json.dumps({"t": "blocked", "reason": str(e)}))
             except Exception as e:
                 sock.send(json.dumps({"t": "blocked", "reason": f"launch failed: {e}"}))
@@ -1587,37 +1592,96 @@ class Hub:
 
         def watchdog():  # a browser that stops reading is cut off: never a writer stuck in send forever
             while not sock.closed:
-                time.sleep(1)
+                behind.wait(1.0)
                 if behind.is_set() or (sock.sending_since and time.time() - sock.sending_since > SEND_TIMEOUT_S):
                     sock.abort()
+                    with cond:
+                        cond.notify_all()
 
         threading.Thread(target=watchdog, daemon=True).start()
 
         def listener(kind, payload):
-            if behind.is_set():
+            nonlocal pending_chunks, want_resync, exit_event
+            if behind.is_set() or sock.closed:
                 return
-            if kind == "resync":  # we reattached to the holder: the page reconnects and gets the full scrollback
-                behind.set()
-                return
-            try:
-                out.put_nowait((kind, payload))
-            except queue.Full:
-                behind.set()  # never skip bytes: close it, the page reconnects and gets the scrollback again
+            with cond:
+                if kind == "resync":
+                    pending.clear()
+                    pending_chunks = 0
+                    want_resync = True
+                    cond.notify()
+                    return
+                if kind == "o":
+                    if not want_resync:
+                        pending.extend(payload)
+                        pending_chunks += 1
+                        if sock.sending_since and (len(pending) > WS_MAX_BACKLOG or pending_chunks > 4096):
+                            behind.set()
+                            cond.notify()
+                            return
+                        if len(pending) > WS_MAX_BACKLOG:
+                            pending.clear()
+                            pending_chunks = 0
+                            want_resync = True
+                    cond.notify()
+                    return
+                exit_event = (True, payload)
+                cond.notify()
+
+        def send_replay(buf_bytes):
+            replay = terminals.clean_tail(buf_bytes, terminals.BROWSER_REPLAY_MAX)
+            for i in range(0, len(replay), 128 * 1024):
+                sock.send(replay[i:i + 128 * 1024])
 
         def writer():
+            nonlocal pending_chunks, want_resync, exit_event, t
             while not sock.closed:
                 if behind.is_set():
                     sock.abort()
                     return
-                try:
-                    kind, payload = out.get(timeout=1)
-                except queue.Empty:
-                    continue
-                try:
-                    if kind == "o":
-                        sock.send(payload)
+                with cond:
+                    if not want_resync and not pending and exit_event is None and not behind.is_set() and not sock.closed:
+                        cond.wait(timeout=1.0)
+                    if behind.is_set() or sock.closed:
+                        if behind.is_set():
+                            sock.abort()
+                        return
+                    do_resync = want_resync
+                    if do_resync:
+                        want_resync = False
+                        pending.clear()
+                        pending_chunks = 0
+                        chunk = None
+                        ex = None
+                    elif pending:
+                        n = min(len(pending), WS_CHUNK)
+                        chunk = bytes(pending[:n])
+                        del pending[:n]
+                        if not pending:
+                            pending_chunks = 0
+                        ex = None
+                    elif exit_event is not None:
+                        ex = exit_event
+                        exit_event = None
+                        chunk = None
                     else:
-                        sock.send(json.dumps({"t": "exit", "code": payload}))
+                        continue
+                try:
+                    if do_resync:
+                        cur_t = self.t.term(aid) or t
+                        if cur_t:
+                            t = cur_t
+                            with cur_t.lock:
+                                snap = bytes(cur_t.buf)
+                        else:
+                            snap = b""
+                        sock.send(json.dumps({"t": "resync"}))
+                        send_replay(snap)
+                        sock.send(status())
+                    elif chunk is not None:
+                        sock.send(chunk)
+                    elif ex is not None:
+                        sock.send(json.dumps({"t": "exit", "code": ex[1]}))
                 except (OSError, ConnectionError):
                     return
 
@@ -1626,11 +1690,10 @@ class Hub:
                 with t.lock:
                     replay = bytes(t.buf)
                     t.listeners.add(listener)
-                for i in range(0, len(replay), 256 * 1024):
-                    sock.send(replay[i:i + 256 * 1024])
+                send_replay(replay)
                 sock.send(status())
             elif not start or held or aid in self.t.switching or self.t.launch_block(self.s.agent(aid)) is None:
-                sock.send(self.t.scrollback(aid))
+                send_replay(self.t.scrollback(aid))
                 sock.send(status(held=held))
             threading.Thread(target=writer, daemon=True).start()
             while True:
@@ -2165,6 +2228,49 @@ def make_handler(hub):
                                                limit=min(int(qs.get("limit", 60)), 200))
                 if path == "/api/omni/stream":
                     return self._omni_sse(qs.get("agent") or omni.GLOBAL_SCOPE)
+                m = re.fullmatch(r"/api/ledger/([\w.-]+)", path)
+                if m:
+                    scope = m.group(1)
+                    if me and not barrier.unlimited(me["project"]) and scope not in (me["project"], me["id"]):
+                        raise PermissionError(f"agent {me['id']} may only read ledger scope {me['project']!r}")
+                    limit = min(int(qs.get("limit", 100)), 500)
+                    st = ledger.materialized_state(scope)
+                    return 200, {
+                        "scope": scope,
+                        "chain": ledger.verify_chain(scope),
+                        "state": st,
+                        "entries": ledger.read_entries(scope, limit=limit),
+                    }
+                m = re.fullmatch(r"/api/ledger/([\w.-]+)/(render|verify|lessons|proposals)", path)
+                if m:
+                    scope, action = m.group(1), m.group(2)
+                    if me and not barrier.unlimited(me["project"]) and scope not in (me["project"], me["id"]):
+                        raise PermissionError(f"agent {me['id']} may only read ledger scope {me['project']!r}")
+                    if action == "verify":
+                        return 200, ledger.verify_chain(scope)
+                    if action == "render":
+                        mt = min(max(64, int(qs.get("max_tokens", 1000))), 8000)
+                        q = qs.get("query") or ""
+                        return 200, {"scope": scope, "max_tokens": mt,
+                                     "text": ledger.render_verified_state(scope, max_tokens=mt, query=q)}
+                    if action == "lessons":
+                        q = qs.get("query") or ""
+                        k = min(max(1, int(qs.get("top_k", 5))), 20)
+                        return 200, {"scope": scope, "query": q,
+                                     "lessons": ledger.retrieve_verified_lessons(scope, query=q, top_k=k)}
+                    return 200, {"scope": scope,
+                                 "proposals": ledger.read_proposals(scope, limit=min(int(qs.get("limit", 50)), 200))}
+                if path == "/api/branches":
+                    bscope = qs.get("scope")
+                    if me and not barrier.unlimited(me["project"]):
+                        bscope = me["project"]
+                    return 200, {"branches": branches.list_searches(limit=min(int(qs.get("limit", 20)), 100), scope=bscope)}
+                m = re.fullmatch(r"/api/branches/([\w.-]+)", path)
+                if m:
+                    rec = branches.get_search(m.group(1))
+                    if me and not barrier.unlimited(me["project"]) and rec.get("scope") not in (me["project"], me["id"]):
+                        raise PermissionError(f"agent {me['id']} may only read branch searches in project {me['project']!r}")
+                    return 200, rec
                 m = re.fullmatch(r"/api/media/([\w.-]+)", path)
                 if m:
                     meta = ingine.media_meta(m.group(1))
@@ -2492,6 +2598,47 @@ def make_handler(hub):
                     if not me or me.get("gone"):
                         raise ValueError("sb attest is run by an agent, inside its terminal")
                     return 200, claims.attest(hub, me, b)
+                m = re.fullmatch(r"/api/ledger/([\w.-]+)/propose", path)
+                if m:
+                    scope = m.group(1)
+                    caller_id = self.viewer or b.get("from") or "owner"
+                    actor = hub.s.agent(caller_id) if caller_id != "owner" else "owner"
+                    if self.viewer:
+                        me_ag = hub.s.agent(self.viewer)
+                        if me_ag and not barrier.unlimited(me_ag["project"]) and scope not in (me_ag["project"], me_ag["id"]):
+                            raise PermissionError(f"agent {me_ag['id']} may only propose to ledger scope {me_ag['project']!r}")
+                    allow_assert = bool(b.get("allow_host_assert")) and self.owner_at_keys and not self.viewer
+                    return 200, claims.verify_proposal(hub, scope, b, actor=actor or caller_id,
+                                                       allow_host_assert=allow_assert)
+                m = re.fullmatch(r"/api/ledger/([\w.-]+)/revoke", path)  # owner-only: monotonic revoke
+                if m:
+                    scope = m.group(1)
+                    tid = (b.get("entry_id") or b.get("id") or "").strip()
+                    if not tid:
+                        raise ValueError("entry_id is required")
+                    rec = ledger.revoke_entry(scope, tid, reason=b.get("reason") or "",
+                                              actor=self.viewer or b.get("from") or "owner")
+                    return 200, {"ok": True, "entry": rec, "chain": ledger.verify_chain(scope)}
+                if path == "/api/branches":
+                    caller_id = self.viewer or b.get("from") or "owner"
+                    me_ag = hub.s.agent(caller_id) if caller_id != "owner" else None
+                    scope = (b.get("scope") or (me_ag["project"] if me_ag else None) or omni.GLOBAL_SCOPE).strip()
+                    if self.viewer and me_ag and not barrier.unlimited(me_ag["project"]) and scope not in (me_ag["project"], me_ag["id"]):
+                        raise PermissionError(f"agent {me_ag['id']} may only run branches in project {me_ag['project']!r}")
+                    return 200, branches.run_branch_search(
+                        hub,
+                        scope,
+                        b.get("task") or "",
+                        stages=b.get("stages") or branches.DEFAULT_STAGES,
+                        branch_cmd=b.get("branch_cmd"),
+                        verify_cmd=b.get("verify_cmd"),
+                        base_cwd=b.get("cwd") or (me_ag.get("cwd") if me_ag else None),
+                        max_tokens=int(b.get("max_tokens") or 800),
+                        commit_to_ledger=bool(b.get("commit", True)),
+                        actor=caller_id,
+                        tags=b.get("tags") or [],
+                        timeout_s=int(b.get("timeout_s") or 60),
+                    )
                 if path == "/api/trust/require":  # owner: tick or untick an agent's attest box
                     a = hub.s.agent(b.get("agent") or "")
                     if not a or a.get("gone"):

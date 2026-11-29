@@ -22,8 +22,9 @@ import termios
 import time
 
 KEEP = 2 * 1024 * 1024
-BACKLOG = 4 * 1024 * 1024  # a client this far behind is dropped (a new one starts with up to KEEP of scrollback) ...
-STALL_S = 10  # ... as is one that takes nothing for this long; it reconnects and gets the scrollback again
+BACKLOG = 4 * 1024 * 1024  # a stalled client this far behind is dropped (a new one starts with up to KEEP of scrollback)
+ACTIVE_BACKLOG = 24 * 1024 * 1024  # an actively draining client gets burst headroom for multi-MB TUI redraws
+STALL_S = 20  # a client that takes nothing for this long is dropped; it reconnects and gets the scrollback again
 
 
 def frame(kind, payload=b""):
@@ -73,7 +74,8 @@ def main(spec_path):
     except OSError:
         pass
     master, slave = os.openpty()
-    set_size(slave, spec.get("cols") or 120, spec.get("rows") or 40)
+    cur_size = (max(2, int(spec.get("cols") or 120)), max(2, int(spec.get("rows") or 40)))
+    set_size(slave, *cur_size)
 
     def child_setup():
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
@@ -105,7 +107,7 @@ def main(spec_path):
     sel.register(master, selectors.EVENT_READ, "pty")
     sel.register(srv, selectors.EVENT_READ, "srv")
     clients = {}  # sock -> FrameReader
-    pending = {}  # sock -> [unsent output, last time it took some]; the loop never blocks on a client
+    pending = {}  # sock -> [unsent output, last_progress_ts, ever_read_live]; the loop never blocks on a client
 
     def drop(c):
         try:
@@ -128,6 +130,7 @@ def main(spec_path):
         if n:
             del out[0][:n]
             out[1] = time.time()
+            out[2] += n
         want = selectors.EVENT_READ | (selectors.EVENT_WRITE if out[0] else 0)
         if sel.get_key(c).events != want:
             sel.modify(c, want, "client")
@@ -141,10 +144,18 @@ def main(spec_path):
             flush(c)
 
     def pace():
-        """Drop a client that has fallen BACKLOG behind or taken nothing for STALL_S. The CLI never waits for a
-        client, so one slow reader cannot hold up the others."""
+        """Drop a stalled client past BACKLOG or STALL_S; actively draining clients get ACTIVE_BACKLOG burst room
+        so multi-MB full-chat redraws do not trigger reconnect loops."""
+        now_t = time.time()
         for c, out in list(pending.items()):
-            if len(out[0]) > BACKLOG or (out[0] and time.time() - out[1] > STALL_S):
+            qlen = len(out[0])
+            if not qlen:
+                continue
+            idle_s = now_t - out[1]
+            # A client that has drained past the initial socket buffer and took bytes recently is actively reading.
+            active = out[2] > 512 * 1024 and idle_s < 2.0
+            limit = ACTIVE_BACKLOG if active else BACKLOG
+            if qlen > limit or idle_s > STALL_S:
                 drop(c)
 
     def write_input(data):
@@ -160,8 +171,11 @@ def main(spec_path):
     signal.signal(signal.SIGTERM, lambda *_: os.killpg(proc.pid, signal.SIGTERM))
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     eof = False
+    log_dirty = False
+    last_flush = time.time()
     while not eof:
-        for key, mask in sel.select(timeout=1.0):
+        events = sel.select(timeout=1.0)
+        for key, mask in events:
             if key.data == "pty":
                 try:
                     data = os.read(master, 65536)
@@ -178,12 +192,14 @@ def main(spec_path):
                 if len(scroll) > KEEP:
                     del scroll[:len(scroll) - KEEP]
                 logf.write(data)
-                logf.flush()
-                if logf.tell() > 2 * KEEP:
+                log_dirty = True
+                if logf.tell() > 4 * KEEP:
                     logf.seek(0)
                     logf.truncate()
                     logf.write(scroll)
                     logf.flush()
+                    log_dirty = False
+                    last_flush = time.time()
                 send_all(frame(b"o", data))
             elif key.data == "srv":
                 try:
@@ -193,7 +209,7 @@ def main(spec_path):
                 c.setblocking(False)
                 clients[c] = FrameReader()
                 pending[c] = [bytearray(frame(b"h", json.dumps(state).encode()) + frame(b"o", bytes(scroll))),
-                              time.time()]
+                              time.time(), 0]
                 sel.register(c, selectors.EVENT_READ, "client")
                 flush(c)
             else:
@@ -217,7 +233,10 @@ def main(spec_path):
                     elif kind == b"r":
                         try:
                             sz = json.loads(payload)
-                            set_size(master, sz["cols"], sz["rows"])
+                            new_size = (max(2, int(sz["cols"])), max(2, int(sz["rows"])))
+                            if new_size != cur_size:
+                                cur_size = new_size
+                                set_size(master, *new_size)
                         except (ValueError, KeyError, OSError):
                             pass
                     elif kind == b"k":
@@ -238,6 +257,10 @@ def main(spec_path):
             except OSError:
                 pass
             eof = True
+        if log_dirty and (not events or time.time() - last_flush >= 1.0):
+            logf.flush()
+            log_dirty = False
+            last_flush = time.time()
         pace()
     code = proc.wait()
     # keep the on-disk scrollback bounded

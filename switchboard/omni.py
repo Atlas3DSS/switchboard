@@ -16,7 +16,7 @@ import shutil
 import threading
 import time
 
-from . import hosts, inbox, ingine, shared
+from . import hosts, inbox, ingine, ledger, shared
 from .store import epoch, new_id, now, upload_path
 
 GLOBAL_SCOPE = "omni"
@@ -63,55 +63,37 @@ def _scope_session_id(hub, scope):
 
 
 def _ledger_path(scope):
-    safe = "".join(c if c.isalnum() or c in "._-" else "-" for c in (scope or GLOBAL_SCOPE))
-    return os.path.join(ingine.ingine_dir(), f"ledger_{safe}.jsonl")
+    return ledger.ledger_path(scope or GLOBAL_SCOPE)
 
 
 def read_ledger(scope=GLOBAL_SCOPE, limit=80):
-    p = _ledger_path(scope)
-    if not os.path.isfile(p):
-        return []
-    rows = []
-    try:
-        with open(p, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                try:
-                    rows.append(json.loads(line))
-                except ValueError:
-                    continue
-    except OSError:
-        return []
-    return rows[-limit:]
+    return ledger.read_entries(scope or GLOBAL_SCOPE, limit=limit)
 
 
 def append_ledger(scope, label, item_id, item_type="text", agent=None, channel="text",
-                  verification="unverified", metrics=None, restored_from=None):
-    """Monotonic append-only Verified Ledger checkpoint (never deletes)."""
-    existing = read_ledger(scope, limit=500)
-    seq = (existing[-1]["sequence"] + 1) if existing else 1
-    cp = {
-        "id": new_id("cp"),
-        "sequence": seq,
-        "label": (label or "checkpoint")[:140],
-        "item_id": item_id,
-        "item_type": item_type,
-        "agent": agent,
-        "channel": channel,
-        "verification": verification,
-        "restored_from": restored_from,
-        "metrics": metrics,
-        "created_at": now(),
-    }
-    p = _ledger_path(scope)
-    with open(p, "a", encoding="utf-8") as f:
-        f.write(json.dumps(cp, ensure_ascii=False, separators=(",", ":")) + "\n")
-    try:
-        os.chmod(p, 0o600)
-    except OSError:
-        pass
-    return cp
+                  verification="unverified", metrics=None, restored_from=None,
+                  entry_type="checkpoint", key=None, data=None, receipt_id=None):
+    """Monotonic SHA-256 hash-chained append-only Verified Ledger entry (never deletes)."""
+    return ledger.append_entry(
+        scope or GLOBAL_SCOPE,
+        entry_type,
+        key or item_id or label or "checkpoint",
+        data if data is not None else {"label": (label or "checkpoint")[:140]},
+        label=(label or "checkpoint")[:140],
+        actor=agent or "host",
+        verification=verification,
+        receipt_id=receipt_id,
+        item_id=item_id,
+        item_type=item_type,
+        channel=channel,
+        restored_from=restored_from,
+        metrics=metrics,
+    )
+
+
+def render_verified_state(scope=GLOBAL_SCOPE, max_tokens=1000, query=""):
+    """Deterministic compact Verified Ledger state renderer for prompt injection."""
+    return ledger.render_verified_state(scope or GLOBAL_SCOPE, max_tokens=max_tokens, query=query)
 
 
 def _extract_code_or_text_items(text):
@@ -328,8 +310,10 @@ class OmniBus:
 
     def _build_messages(self, scope, sid, prompt_text, attachments, system_note=None):
         msgs = []
-        if system_note:
-            msgs.append({"role": "system", "content": system_note})
+        verified_ctx = ledger.render_verified_state(scope, max_tokens=800, query=prompt_text or "")
+        sys_parts = [p for p in (system_note, verified_ctx) if p]
+        if sys_parts:
+            msgs.append({"role": "system", "content": "\n\n".join(sys_parts)})
         path = ingine.path_for(sid)
         if path:
             hist = ingine.read_chat(path, limit=MAX_HISTORY_TURNS)["entries"]

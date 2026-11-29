@@ -43,7 +43,9 @@ browser ──HTTP/WebSocket──▶ hub (hub.py) ──unix socket──▶ pt
 | `rewind.py` | owner tools on one agent's history: memory files and rewinding to before a message |
 | `antigravity.py` | Google Antigravity CLI sessions, read as transcripts; its usage and quota readings |
 | `stuck.py` | an Antigravity terminal at rest on a compact request or an API error: typed past, relaunched, or reported |
-| `claims.py` | `sb attest` and claim checks: job ids and file paths an agent names are checked before "done" is passed on |
+| `claims.py` | `sb attest`, claim checks, and the Zero-Trust Subagent Commit Gate (`verify_proposal`, `vl-*`/`rej-*` receipts) |
+| `ledger.py` | SHA-256 hash-chained typed Verified Ledger, deterministic state renderer, and continual-learning retrieval (see [HOST-CONTROL.md](HOST-CONTROL.md)) |
+| `branches.py` | counterfactual fractal `5->3->2->1` branch search from one frozen Verified Ledger prefix (see [HOST-CONTROL.md](HOST-CONTROL.md)) |
 | `ghost.py` | ghost agents: sealed to their own task, erased when removed |
 | `kill.py` | removing a project entirely: agents, conversations and hub records; files stay |
 | `colab.py` | Google Colab compute units on the Antigravity account card, read from the `colab` CLI |
@@ -106,6 +108,8 @@ GET  /api/inbox?project=               POST /api/inbox/<id>/done {answer?}
 POST /api/broadcast {body, project?}   GET /api/brief?hours=24
 GET  /api/fleet   /api/jobs            POST /api/jobs {name, argv, threads, mem_gib, ...}   POST /api/jobs/<id>/stop
 GET  /api/memory?project=              GET /api/memory/<n>     POST /api/helpers {task, minutes?, model?}
+GET  /api/ledger/<scope>[/render|verify|lessons|proposals]     POST /api/ledger/<scope>/propose|revoke
+GET  /api/branches[/<id>]              POST /api/branches {scope, task, stages, branch_cmd, verify_cmd}
 GET  /api/insights?range=7d&project=   POST /api/projects/<id>/outside {read?, write?}   …/reads {reads}
 ```
 

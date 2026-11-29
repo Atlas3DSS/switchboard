@@ -36,7 +36,7 @@ import re
 import subprocess
 import time
 
-from . import discovery, shared, transcript
+from . import discovery, ledger, shared, transcript
 from .store import STATE, iso_from_epoch, now, private_dir
 
 # `writers`: which subscriptions may write the memory, in order. The next one is used only when the one before it
@@ -848,6 +848,16 @@ def _entry(r, full=False):
     return out
 
 
+def verified_state(scope, max_tokens=900, query=""):
+    """Deterministic compact Verified Ledger state + top-K verified lessons for a project scope."""
+    return ledger.render_verified_state(scope, max_tokens=max_tokens, query=query)
+
+
+def verified_lessons(scope, query="", top_k=5, max_chars=2400):
+    """Retrieve verifier-confirmed winning patterns and repair signatures (excludes unverified observations)."""
+    return ledger.retrieve_verified_lessons(scope, query=query, top_k=top_k, max_chars=max_chars)
+
+
 def view(hub, pid=None, viewer=None, n=8):
     pid = hub.context_scope(viewer, pid, read=True)
     s = hub.s
@@ -857,8 +867,17 @@ def view(hub, pid=None, viewer=None, n=8):
                (pid, *STATES_SHOWN, max(1, min(int(n), 60))))
     total = s.one(f"SELECT COUNT(*) n FROM memory_sessions WHERE project=? AND state IN ({marks})",
                   (pid, *STATES_SHOWN))["n"]
+    lst = ledger.materialized_state(pid)
     return {"project": pid, "memory": m.get("text") or "", "updated_at": m.get("updated_at"),
-            "sessions": [_entry(r) for r in rows], "total": total}
+            "sessions": [_entry(r) for r in rows], "total": total,
+            "ledger": {
+                "chain_ok": lst["chain_ok"],
+                "head_seq": lst["head_seq"],
+                "head_hash": lst["head_hash"],
+                "counts": {k: len(lst[k]) for k in ("facts", "constraints", "artifacts", "verdicts",
+                                                     "blockers", "winners", "repairs", "observations")},
+                "rendered": ledger.render_verified_state(pid, max_tokens=800),
+            }}
 
 
 def entry(hub, eid, viewer=None, tail=0, at=0, around=2):

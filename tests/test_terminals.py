@@ -1030,11 +1030,12 @@ class SlowReaderTests(unittest.TestCase):
     def test_browser_that_falls_behind_is_closed_not_skipped(self):
         t = terminals.Term("br", {"started_at": time.time()})
         t.buf += b"earlier output"
-        b = self.Browser(stall_on=lambda d: d == b"slow")
+        b = self.Browser(stall_on=lambda d: isinstance(d, bytes) and b"slow" in d)
         session = self.session_for(t, b)
         self.assertTrue(wait_for(lambda: t.listeners and len(b.sent) == 2))  # scrollback + status
         fn = next(iter(t.listeners))
         fn("o", b"slow")
+        self.assertTrue(wait_for(lambda: bool(b.sending_since), 5))
         for _ in range(5000):
             fn("o", b"more")
         session.join(10)  # nobody releases the stalled send: the hub's own watchdog aborts it
@@ -1090,10 +1091,13 @@ class SlowReaderTests(unittest.TestCase):
         b = self.Browser()
         session = self.session_for(t, b)
         self.assertTrue(wait_for(lambda: t.listeners and len(b.sent) == 2))
-        next(iter(t.listeners))("resync", None)  # what a reattached reader sends once the holder's replay is in
-        session.join(10)
-        self.assertFalse(session.is_alive())
-        self.assertEqual(b.aborts, 1)  # the page reconnects and gets the whole scrollback, no gap, no repeat
+        t.buf += b"-after"
+        next(iter(t.listeners))("resync", None)
+        self.assertTrue(wait_for(lambda: any(isinstance(x, str) and '"t": "resync"' in x for x in b.sent)))
+        self.assertTrue(wait_for(lambda: b"before-after" in b"".join(x for x in b.sent if isinstance(x, bytes))))
+        self.assertEqual(b.aborts, 0)
+        b.close()
+        session.join(5)
 
     def test_a_browser_that_reconnects_before_the_replay_arrives_is_resynced(self):
         import socket
@@ -1120,17 +1124,58 @@ class SlowReaderTests(unittest.TestCase):
             self.assertTrue(wait_for(lambda: h.t.terms["rp"] is not old))
             early = page()  # a page that connects in the gap reads the new, still empty buffer
             self.assertNotIn(b"mark-2", b"".join(x for x in early.sent if isinstance(x, bytes)))
-            time.sleep(2.5)  # a told page is aborted within about a second
-            self.assertEqual((first.aborts, early.aborts), (0, 0))  # nobody is told to reconnect before the replay
+            time.sleep(1.5)
+            self.assertFalse(any(isinstance(x, str) and '"t": "resync"' in x for x in first.sent))
+            self.assertFalse(any(isinstance(x, str) and '"t": "resync"' in x for x in early.sent))
         finally:
             gate.set()
         try:
-            # once the replay is in, both are told to reconnect, and a page connecting now gets all of it
-            self.assertTrue(wait_for(lambda: first.aborts == 1 and early.aborts == 1))
+            self.assertTrue(wait_for(lambda: any(isinstance(x, str) and '"t": "resync"' in x for x in first.sent)
+                                     and b"mark-2" in b"".join(x for x in early.sent if isinstance(x, bytes))))
+            self.assertEqual((first.aborts, early.aborts), (0, 0))
             late = page()
             self.assertIn(b"mark-2", b"".join(x for x in late.sent if isinstance(x, bytes)))
+            first.close(); early.close(); late.close()
         finally:
             h.t.exit_cli("rp")
+
+    def test_multi_mb_redraw_burst_and_noop_resize_never_disconnect(self):
+        big = b"old-line\r\n" * 80000 + b"\x1b[?2026hVISIBLE-TAIL-OK\x1b[?2026l"
+        trimmed = terminals.clean_tail(big, 64 * 1024)
+        self.assertLessEqual(len(trimmed), 64 * 1024)
+        self.assertTrue(trimmed.startswith(b"\x1b[?2026h") or trimmed.startswith(b"old-line"))
+        self.assertTrue(trimmed.endswith(b"VISIBLE-TAIL-OK\x1b[?2026l"))
+
+        sent_frames = []
+        t = terminals.Term("lg", {"started_at": time.time()})
+        t.send = lambda kind, payload: sent_frames.append((kind, payload))
+        t.resize(160, 48)
+        t.resize(160, 48)
+        t.resize(160, 48)
+        self.assertEqual(len(sent_frames), 1)
+        t.resize(180, 50)
+        self.assertEqual(len(sent_frames), 2)
+
+        burst = (b"\x1b[?2026h" + b"x" * 200 + b"\r\n\x1b[?2026l") * 15000 + b"\r\nFINAL-VISIBLE-ROW\r\n"
+        with t.lock:
+            t._queue_screen(burst)
+        self.assertLessEqual(len(t._screen_pending), terminals.SCREEN_MAX_PENDING)
+        self.assertIn("FINAL-VISIBLE-ROW", t.text())
+
+        b = self.Browser()
+        session = self.session_for(t, b)
+        self.assertTrue(wait_for(lambda: t.listeners and len(b.sent) >= 1))
+        fn = next(iter(t.listeners))
+        with t.lock:
+            t.buf += b"FINAL-WS-TAIL"
+        chunk = b"A" * (256 * 1024)
+        for _ in range(24):
+            fn("o", chunk)
+        self.assertTrue(wait_for(lambda: b"FINAL-WS-TAIL" in b"".join(x for x in b.sent if isinstance(x, bytes))
+                                 or sum(len(x) for x in b.sent if isinstance(x, bytes)) >= 6 * 1024 * 1024, 10))
+        self.assertEqual(b.aborts, 0)
+        b.close()
+        session.join(5)
 
 
 class ModelFollowTests(unittest.TestCase):

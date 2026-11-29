@@ -22,6 +22,14 @@
   sb attest --claim 'what you report' [--job ID] [--file PATH] [--quote PATH 'text'] ...
                                     before reporting work as done: the hub checks the evidence and prints a receipt
                                     id (att-...) to put in the report, or "Are you sure?" with what did not hold
+  sb ledger show|render|verify|lessons|proposals [SCOPE] [--query Q] [--max-tokens 1000] [--top-k 5] [--json]
+                                    inspect, verify SHA-256 chain integrity, or render compact Verified Ledger state
+  sb ledger propose [SCOPE] --claim "..." [--file PATH[:SHA256]] [--cmd "CMD"] [--job ID] [--fact K=V] [--constraint K=V] [--repair SIG=RULE]
+                                    submit a typed proposal through the Zero-Trust Commit Gate (vl-* on pass, rej-* on fail)
+  sb ledger revoke [SCOPE] ENTRY_ID [--reason "..."]
+                                    owner: monotonically revoke a Verified Ledger entry without deleting history
+  sb branch list|show|run [--scope S] [--task "..."] [--stages 5,3,2,1] [--branch-cmd "..."] [--verify-cmd "..."] [--json]
+                                    run or inspect fractal counterfactual branch searches from one frozen Verified Ledger prefix
   sb trust --require|--release AGENT   owner: tick or untick an agent's attest box (also on its pane)
   sb trust [--hours 168]            owner: per agent, the claims the hub checked (jobs and files a message named)
                                     and how many did not hold; watched agents are asked "are you sure?"
@@ -1424,6 +1432,38 @@ def main():
     at.add_argument("--file", action="append", default=[], metavar="PATH")
     at.add_argument("--quote", action="append", default=[], nargs=2, metavar=("PATH", "TEXT"),
                     help="exact text that is in that file (a result line, a number)")
+    lg = sub.add_parser("ledger")
+    lg.add_argument("action", choices=("show", "render", "verify", "lessons", "proposals", "propose", "revoke"),
+                    default="show", nargs="?")
+    lg.add_argument("scope", nargs="?", default=None, help="ledger scope (defaults to your project or 'omni')")
+    lg.add_argument("entry_id", nargs="?", default=None, help="for revoke: entry id to revoke")
+    lg.add_argument("--claim", default="")
+    lg.add_argument("--file", action="append", default=[], metavar="PATH[:SHA256]")
+    lg.add_argument("--cmd", dest="verify_cmds", action="append", default=[], metavar="CMD")
+    lg.add_argument("--job", action="append", default=[], metavar="JOB_ID")
+    lg.add_argument("--fact", action="append", default=[], metavar="KEY=VALUE")
+    lg.add_argument("--constraint", action="append", default=[], metavar="KEY=VALUE")
+    lg.add_argument("--blocker", action="append", default=[], metavar="KEY=VALUE")
+    lg.add_argument("--repair", action="append", default=[], metavar="SIG=RULE")
+    lg.add_argument("--winner", default=None, metavar="TASK_ID=SUMMARY")
+    lg.add_argument("--query", default="")
+    lg.add_argument("--max-tokens", type=int, default=1000)
+    lg.add_argument("--top-k", type=int, default=5)
+    lg.add_argument("--reason", default="")
+    lg.add_argument("--cwd", default=None)
+    lg.add_argument("--json", action="store_true")
+    br = sub.add_parser("branch")
+    br.add_argument("action", choices=("list", "show", "run"), default="list", nargs="?")
+    br.add_argument("id", nargs="?", default=None)
+    br.add_argument("--scope", default=None)
+    br.add_argument("--task", default="")
+    br.add_argument("--stages", default="5,3,2,1")
+    br.add_argument("--branch-cmd", default=None)
+    br.add_argument("--verify-cmd", default=None)
+    br.add_argument("--max-tokens", type=int, default=800)
+    br.add_argument("--no-commit", action="store_true")
+    br.add_argument("--tag", action="append", default=[])
+    br.add_argument("--json", action="store_true")
     st = sub.add_parser("status")
     st.add_argument("id")
     raw_argv = sys.argv[1:]
@@ -1725,6 +1765,169 @@ def main():
                                          "quotes": args.quote})
         print(r["say"])
         return 0 if r["ok"] else 1
+    elif args.cmd == "ledger":
+        scope = args.scope
+        if not scope:
+            who = call("GET", "/api/whoami?" + urllib.parse.urlencode({"from": me()}))
+            scope = who.get("project") or "omni"
+        if args.action == "verify":
+            r = call("GET", f"/api/ledger/{urllib.parse.quote(scope)}/verify")
+            if args.json:
+                print(json.dumps(r, indent=1))
+            else:
+                st = "OK" if r["ok"] else "BROKEN"
+                print(f"ledger {scope}: {st} ({r['count']} entries, head seq={r['head_seq']} {r['head_hash'][:12]})")
+                for e in r.get("errors") or []:
+                    print(f"  ERROR: {e}")
+            return 0 if r["ok"] else 1
+        elif args.action == "render":
+            qs = urllib.parse.urlencode({"max_tokens": args.max_tokens, "query": args.query})
+            r = call("GET", f"/api/ledger/{urllib.parse.quote(scope)}/render?{qs}")
+            print(json.dumps(r, indent=1) if args.json else (r.get("text") or "(empty verified ledger)"))
+            return 0
+        elif args.action == "lessons":
+            qs = urllib.parse.urlencode({"query": args.query, "top_k": args.top_k})
+            r = call("GET", f"/api/ledger/{urllib.parse.quote(scope)}/lessons?{qs}")
+            if args.json:
+                print(json.dumps(r, indent=1))
+            else:
+                for l in r.get("lessons") or []:
+                    print(l["line"])
+                if not r.get("lessons"):
+                    print("(no matching verified lessons)")
+            return 0
+        elif args.action == "proposals":
+            r = call("GET", f"/api/ledger/{urllib.parse.quote(scope)}/proposals")
+            if args.json:
+                print(json.dumps(r, indent=1))
+            else:
+                for p in r.get("proposals") or []:
+                    print(f"{p.get('receipt','-'):14} {p.get('status','-'):10} {p.get('actor','-'):18} {p.get('claim','')[:80]}")
+                if not r.get("proposals"):
+                    print("(no proposals logged)")
+            return 0
+        elif args.action == "revoke":
+            eid = args.entry_id
+            if not eid:
+                sys.exit("sb ledger revoke <scope> <entry-id> [--reason '...']")
+            r = call("POST", f"/api/ledger/{urllib.parse.quote(scope)}/revoke",
+                     {"entry_id": eid, "reason": args.reason, "from": me()})
+            print(json.dumps(r, indent=1) if args.json else f"revoked {eid} (record {r['entry']['id']}, head seq={r['chain']['head_seq']})")
+            return 0
+        elif args.action == "propose":
+            files_spec = []
+            for item in args.file:
+                if ":" in item and len(item.rsplit(":", 1)[1]) == 64:
+                    p, sha = item.rsplit(":", 1)
+                    files_spec.append({"path": p, "sha256": sha})
+                else:
+                    files_spec.append({"path": item})
+            def _kv(items):
+                out = []
+                for it in items:
+                    if "=" not in it:
+                        sys.exit(f"expected KEY=VALUE, got {it!r}")
+                    k, v = it.split("=", 1)
+                    out.append({"key": k.strip(), "value": v.strip()})
+                return out
+            muts = {}
+            if args.fact:
+                muts["facts"] = _kv(args.fact)
+            if args.constraint:
+                muts["constraints"] = _kv(args.constraint)
+            if args.blocker:
+                muts["blockers"] = _kv(args.blocker)
+            if args.repair:
+                reps = []
+                for it in args.repair:
+                    if "=" not in it:
+                        sys.exit(f"expected SIG=RULE, got {it!r}")
+                    sig, rule = it.split("=", 1)
+                    reps.append({"error_signature": sig.strip(), "fix_rule": rule.strip()})
+                muts["repairs"] = reps
+            if args.winner:
+                if "=" not in args.winner:
+                    sys.exit("expected --winner TASK_ID=SUMMARY")
+                tid, summ = args.winner.split("=", 1)
+                muts["winners"] = [{"task_id": tid.strip(), "summary": summ.strip()}]
+            body = {
+                "from": me(),
+                "claim": args.claim or "proposal",
+                "cwd": args.cwd or os.getcwd(),
+                "files": files_spec,
+                "commands": [{"cmd": c} for c in args.verify_cmds],
+                "jobs": args.job,
+                "mutations": muts,
+            }
+            r = call("POST", f"/api/ledger/{urllib.parse.quote(scope)}/propose", body)
+            if args.json:
+                print(json.dumps(r, indent=1))
+            elif r["ok"]:
+                print(f"COMMITTED {r['receipt']} ({len(r['committed'])} entries, head seq={r['head_seq']} {r['head_hash'][:12]})")
+            else:
+                print(f"REJECTED {r['receipt']} (0 mutations committed to parent ledger)")
+                for c in r.get("failed") or []:
+                    print(f"  - {c['what']}: {c['why']}")
+            return 0 if r["ok"] else 1
+        else:
+            r = call("GET", f"/api/ledger/{urllib.parse.quote(scope)}")
+            if args.json:
+                print(json.dumps(r, indent=1))
+            else:
+                ch = r["chain"]
+                st = r["state"]
+                print(f"ledger {scope}: chain={'OK' if ch['ok'] else 'BROKEN'} seq={ch['head_seq']} head={ch['head_hash'][:12]}")
+                print(f"  facts={len(st['facts'])} constraints={len(st['constraints'])} artifacts={len(st['artifacts'])} "
+                      f"verdicts={len(st['verdicts'])} blockers={len(st['blockers'])} winners={len(st['winners'])} "
+                      f"repairs={len(st['repairs'])} observations={len(st['observations'])}")
+                for e in (r.get("entries") or [])[-15:]:
+                    print(f"  #{e.get('sequence')} [{e.get('entry_type')}/{e.get('verification')}] {e.get('id')} {e.get('label','')[:80]}")
+            return 0
+    elif args.cmd == "branch":
+        if args.action == "show":
+            if not args.id:
+                sys.exit("sb branch show <search-id>")
+            r = call("GET", f"/api/branches/{urllib.parse.quote(args.id)}")
+            print(json.dumps(r, indent=1))
+            return 0
+        elif args.action == "run":
+            if not args.task or not args.branch_cmd or not args.verify_cmd:
+                sys.exit("sb branch run --task '...' --branch-cmd '...' --verify-cmd '...' [--stages 5,3,2,1]")
+            r = call("POST", "/api/branches", {
+                "from": me(),
+                "scope": args.scope,
+                "task": args.task,
+                "stages": args.stages,
+                "branch_cmd": args.branch_cmd,
+                "verify_cmd": args.verify_cmd,
+                "max_tokens": args.max_tokens,
+                "commit": not args.no_commit,
+                "tags": args.tag,
+                "cwd": os.getcwd(),
+            })
+            if args.json:
+                print(json.dumps(r, indent=1))
+            else:
+                w = r.get("winner")
+                c = r.get("commit") or {}
+                print(f"{r['id']} scope={r['scope']} ok={r['ok']} prefix={r['prefix_sha256'][:12]} stages={r['stages_plan']}")
+                if w:
+                    print(f"  winner: {w['branch_id']} score={w['score']:g} {w['summary']}")
+                if c.get("receipt"):
+                    print(f"  ledger: {c['receipt']} (ok={c.get('ok')})")
+            return 0 if r.get("ok") else 1
+        else:
+            qs = urllib.parse.urlencode({"scope": args.scope}) if args.scope else ""
+            r = call("GET", "/api/branches" + (f"?{qs}" if qs else ""))
+            if args.json:
+                print(json.dumps(r, indent=1))
+            else:
+                for b in r.get("branches") or []:
+                    w = (b.get("winner") or {}).get("branch_id") or "-"
+                    print(f"{b['id']:22} {b['scope']:16} ok={str(b['ok']):5} winner={w:24} {(b.get('task') or '')[:60]}")
+                if not r.get("branches"):
+                    print("(no branch searches yet)")
+            return 0
     elif args.cmd == "trust":
         if args.require or args.release:
             r = call("POST", "/api/trust/require", {"agent": args.require or args.release, "on": bool(args.require)})

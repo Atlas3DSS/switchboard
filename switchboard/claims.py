@@ -36,10 +36,11 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import threading
 import time
 
-from . import hosts
+from . import hosts, ledger as vledger
 from .store import epoch, now
 
 DEFAULTS = {"enabled": True, "providers": ["antigravity"], "agents": [], "attest_off": [], "attest_on": [],
@@ -555,3 +556,391 @@ def ledger(store, hours=168):
                                          "asked": 0, "things": 0, "things_failed": 0, "last_failed": None})
         a["attests"], a["attests_failed"] = r["n"], r["n"] - (r["passed"] or 0)
     return {"hours": hours, "agents": sorted(rows.values(), key=lambda a: (-a["failed"], -a["claims"]))}
+
+
+# ---------- Zero-Trust Subagent Commit Gate (MonkeySNARK host plane) ----------
+VL_RECEIPT = re.compile(r"\bvl-[0-9a-f]{8}\b")
+MAX_PROPOSAL_CHECKS = 24
+MAX_CMD_TIMEOUT_S = 60
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    total = 0
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            h.update(chunk)
+    return h.hexdigest(), total
+
+
+def _default_run_cmd(argv, cwd=None, timeout_s=30):
+    try:
+        p = subprocess.run(
+            argv,
+            cwd=cwd or None,
+            capture_output=True,
+            text=True,
+            timeout=max(1, min(int(timeout_s or 30), MAX_CMD_TIMEOUT_S)),
+        )
+        return p.returncode, (p.stdout or "")[-2000:], (p.stderr or "")[-2000:]
+    except subprocess.TimeoutExpired as e:
+        out = (e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+        err = (e.stderr or b"").decode("utf-8", "replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+        return 124, out[-1000:], (err[-1000:] + " [timeout]").strip()
+    except OSError as e:
+        return 127, "", str(e)
+
+
+def _resolve_path(raw, base_cwd=None):
+    p = os.path.expanduser(str(raw or "").strip())
+    if not p:
+        return ""
+    if not os.path.isabs(p) and base_cwd:
+        p = os.path.normpath(os.path.join(base_cwd, p))
+    return os.path.normpath(p)
+
+
+def verify_proposal(
+    hub,
+    scope,
+    proposal,
+    actor=None,
+    *,
+    run_cmd=None,
+    check_facts=None,
+    allow_host_assert=False,
+):
+    """Zero-Trust Subagent Commit Gate: treat `proposal` as untrusted until host-verified.
+
+    Independently verifies files (+ optional sha256 pins), bounded verification commands, Switchboard
+    job records, and optional git state against actual host disk/process state.
+    - On pass: atomically commits a compact rollup receipt (`vl-<8hex>`) plus verified artifacts,
+      verdicts, and declared mutations into the parent `scope` Verified Ledger.
+    - On fail: writes ZERO verified entries into the parent ledger, records an isolated rejection
+      receipt (`rej-<8hex>`) with exact failure reasons in `proposals_<scope>.jsonl`, and returns
+      `{"ok": False, "receipt": "rej-...", ...}`.
+    """
+    prop = dict(proposal or {})
+    actor_id = actor["id"] if isinstance(actor, dict) else (str(actor) if actor else "host")
+    base_cwd = prop.get("cwd") or (actor.get("cwd") if isinstance(actor, dict) else None)
+    claim = " ".join(str(prop.get("claim") or "proposal").split())[:400] or "proposal"
+    exec_cmd = run_cmd or _default_run_cmd
+    facts_fn = check_facts or _facts
+
+    files_in = list(prop.get("files") or [])[:MAX_PROPOSAL_CHECKS]
+    cmds_in = list(prop.get("commands") or [])[:MAX_PROPOSAL_CHECKS]
+    jobs_in = list(prop.get("jobs") or [])[:MAX_PROPOSAL_CHECKS]
+    git_in = prop.get("git") if isinstance(prop.get("git"), dict) else None
+    mutations = prop.get("mutations") if isinstance(prop.get("mutations"), dict) else {}
+
+    checks = []
+    verified_artifacts = []
+    verified_verdicts = []
+
+    for item in files_in:
+        if isinstance(item, str):
+            raw_p, want_sha, allow_empty = item, None, False
+            f_cwd = base_cwd
+        elif isinstance(item, dict):
+            raw_p = item.get("path") or ""
+            want_sha = (item.get("sha256") or "").strip().lower() or None
+            allow_empty = bool(item.get("allow_empty"))
+            f_cwd = item.get("cwd") or base_cwd
+        else:
+            continue
+        path = _resolve_path(raw_p, f_cwd)
+        if not path or not os.path.isfile(path):
+            checks.append({"kind": "file", "what": path or str(raw_p), "ok": False, "why": "file not found on host"})
+            continue
+        try:
+            actual_sha, nbytes = _sha256_file(path)
+        except OSError as e:
+            checks.append({"kind": "file", "what": path, "ok": False, "why": f"unreadable: {e}"})
+            continue
+        if nbytes == 0 and not allow_empty:
+            checks.append({"kind": "file", "what": path, "ok": False, "why": "file is empty (0 bytes)"})
+            continue
+        if want_sha and actual_sha != want_sha:
+            checks.append({
+                "kind": "file",
+                "what": path,
+                "ok": False,
+                "why": f"sha256 mismatch: claimed {want_sha[:12]}, actual {actual_sha[:12]}",
+                "actual_sha256": actual_sha,
+            })
+            continue
+        checks.append({
+            "kind": "file",
+            "what": path,
+            "ok": True,
+            "why": f"{nbytes}B sha256={actual_sha[:12]}",
+            "sha256": actual_sha,
+            "bytes": nbytes,
+        })
+        verified_artifacts.append({"path": path, "sha256": actual_sha, "bytes": nbytes})
+
+    cfg = hosts.load_config() if jobs_in else None
+    byname = {h["name"]: h for h in cfg["hosts"]} if cfg else {}
+    for item in jobs_in:
+        if isinstance(item, str):
+            jid, req_fin = item.strip(), False
+        elif isinstance(item, dict):
+            jid = str(item.get("id") or "").strip()
+            req_fin = bool(item.get("require_finished"))
+        else:
+            continue
+        if not jid:
+            continue
+        j = hub.s.one("SELECT * FROM jobs WHERE id=?", (jid,)) if hub and getattr(hub, "s", None) else None
+        if not j:
+            checks.append({"kind": "job", "what": jid, "ok": False, "why": "no such job in hub database"})
+            continue
+        st, code = j["state"], j.get("exit_code")
+        if req_fin and (st != "finished" or code != 0):
+            checks.append({"kind": "job", "what": jid, "ok": False, "why": f"state={st}, exit={code} (expected finished/0)"})
+            continue
+        if st in ("failed", "stopped", "queued") or (st == "finished" and code not in (0, None)):
+            checks.append({"kind": "job", "what": jid, "ok": False, "why": f"state={st}, exit={code}"})
+            continue
+        script = _script(json.loads(j.get("argv") or "[]"))
+        h = byname.get(j.get("host"))
+        if script and h:
+            if not script.startswith("/"):
+                script = os.path.join(j.get("cwd") or "", script)
+            f = facts_fn(h, script)
+            if f and f.get("exists") and (f.get("stub") or (f.get("lines") or 0) <= 5):
+                checks.append({"kind": "job", "what": jid, "ok": False,
+                               "why": f"script {script} looks like a stub ({f.get('lines')} lines)"})
+                continue
+        why = f"{st} on {j.get('host') or '?'}" + (f" exit={code}" if code is not None else "")
+        checks.append({"kind": "job", "what": jid, "ok": True, "why": why})
+        verified_verdicts.append({"ok": True, "job_id": jid, "summary": f"job {jid}: {why}"})
+
+    for item in cmds_in:
+        if isinstance(item, str):
+            argv, cmd_cwd, expect_rc, timeout_s, must_contain = shlex.split(item), base_cwd, 0, 30, None
+            disp = item
+        elif isinstance(item, dict):
+            raw_argv = item.get("argv")
+            raw_cmd = item.get("cmd") or item.get("command") or ""
+            argv = [str(x) for x in raw_argv] if isinstance(raw_argv, list) and raw_argv else shlex.split(str(raw_cmd))
+            cmd_cwd = item.get("cwd") or base_cwd
+            expect_rc = int(item.get("expect_exit", 0))
+            timeout_s = max(1, min(int(item.get("timeout_s", 30)), MAX_CMD_TIMEOUT_S))
+            must_contain = item.get("must_contain")
+            disp = raw_cmd or " ".join(argv)
+        else:
+            continue
+        if not argv:
+            checks.append({"kind": "command", "what": disp or "(empty)", "ok": False, "why": "empty command"})
+            continue
+        rc, out_tail, err_tail = exec_cmd(argv, cwd=cmd_cwd, timeout_s=timeout_s)
+        combined = (out_tail or "") + "\n" + (err_tail or "")
+        ok = rc == expect_rc and (not must_contain or str(must_contain) in combined)
+        why = f"exit={rc} (expected {expect_rc})"
+        if rc == expect_rc and must_contain and str(must_contain) not in combined:
+            why = f"exit={rc}, missing required output {must_contain!r}"
+        checks.append({
+            "kind": "command",
+            "what": disp[:180],
+            "ok": ok,
+            "why": why,
+            "exit_code": rc,
+            "stdout_tail": (out_tail or "")[-400:],
+            "stderr_tail": (err_tail or "")[-400:],
+        })
+        if ok:
+            verified_verdicts.append({"ok": True, "command": disp[:180], "exit_code": rc,
+                                      "summary": f"cmd `{disp[:120]}` exit={rc}"})
+
+    if git_in:
+        gcwd = git_in.get("cwd") or base_cwd
+        if not gcwd or not os.path.isdir(gcwd):
+            checks.append({"kind": "git", "what": str(gcwd or "git"), "ok": False, "why": "git cwd not found"})
+        else:
+            rc, out, err = exec_cmd(["git", "rev-parse", "HEAD"], cwd=gcwd, timeout_s=10)
+            head = (out or "").strip()
+            if rc != 0 or not head:
+                checks.append({"kind": "git", "what": gcwd, "ok": False, "why": f"git rev-parse failed: {err[:160]}"})
+            else:
+                want_head = (git_in.get("expect_head") or "").strip()
+                if want_head and not head.startswith(want_head):
+                    checks.append({"kind": "git", "what": gcwd, "ok": False,
+                                   "why": f"HEAD {head[:12]} != expected {want_head[:12]}"})
+                else:
+                    checks.append({"kind": "git", "what": gcwd, "ok": True, "why": f"HEAD {head[:12]}", "head": head})
+                if git_in.get("require_clean"):
+                    rc2, out2, _ = exec_cmd(["git", "status", "--porcelain"], cwd=gcwd, timeout_s=10)
+                    dirty = [ln for ln in (out2 or "").splitlines() if ln.strip()]
+                    checks.append({"kind": "git", "what": f"{gcwd} clean", "ok": rc2 == 0 and not dirty,
+                                   "why": "clean" if not dirty else f"{len(dirty)} dirty path(s)"})
+
+    if not checks and not allow_host_assert:
+        checks.append({
+            "kind": "policy",
+            "what": "evidence",
+            "ok": False,
+            "why": "unverified proposal: at least one host-verifiable proof (files, commands, jobs, or git) is required",
+        })
+
+    failed = [c for c in checks if not c["ok"]]
+    if failed:
+        rej_id = "rej-" + os.urandom(4).hex()
+        audit = vledger.log_proposal(scope, {
+            "receipt": rej_id,
+            "status": "rejected",
+            "actor": actor_id,
+            "claim": claim,
+            "checks": checks,
+            "failed": failed,
+            "mutations_discarded": list(mutations.keys()),
+        })
+        if prop.get("record_failure_observation"):
+            vledger.record_observation(
+                scope,
+                f"rejected:{rej_id}",
+                {"claim": claim, "failed": failed, "receipt": rej_id},
+                label=f"rejected proposal {rej_id}: {failed[0]['why'][:120]}",
+                actor=actor_id,
+            )
+        return {
+            "ok": False,
+            "receipt": rej_id,
+            "scope": scope,
+            "committed": [],
+            "checks": checks,
+            "failed": failed,
+            "audit_logged_at": audit["logged_at"],
+        }
+
+    rid = "vl-" + os.urandom(4).hex()
+    committed = []
+    rollup = vledger.append_entry(
+        scope,
+        "verdict",
+        f"rollup:{rid}",
+        {"ok": True, "summary": claim, "checks_passed": len(checks), "actor": actor_id},
+        label=claim,
+        actor=actor_id,
+        verification="verified",
+        receipt_id=rid,
+        entry_id=rid,
+    )
+    committed.append(rollup["id"])
+
+    for art in verified_artifacts:
+        e = vledger.append_entry(
+            scope,
+            "artifact",
+            f"file:{art['path']}",
+            art,
+            label=f"{os.path.basename(art['path'])} @{art['sha256'][:12]}",
+            actor=actor_id,
+            verification="verified",
+            receipt_id=rid,
+        )
+        committed.append(e["id"])
+
+    for vd in verified_verdicts:
+        e = vledger.append_entry(
+            scope,
+            "verdict",
+            vd.get("job_id") or vd.get("command") or f"verdict:{rid}",
+            vd,
+            label=vd.get("summary") or claim,
+            actor=actor_id,
+            verification="verified",
+            receipt_id=rid,
+        )
+        committed.append(e["id"])
+
+    for bank_key, etype in (("facts", "fact"), ("constraints", "constraint"), ("blockers", "blocker")):
+        for item in mutations.get(bank_key) or []:
+            if not isinstance(item, dict):
+                continue
+            k = item.get("key") or item.get("k") or ""
+            if not k:
+                continue
+            v = item.get("value") if "value" in item else item.get("v")
+            e = vledger.append_entry(
+                scope,
+                etype,
+                k,
+                {"value": v, **{kk: vv for kk, vv in item.items() if kk not in ("key", "k", "label")}},
+                label=item.get("label") or f"{k}={v}",
+                actor=actor_id,
+                verification="verified",
+                receipt_id=rid,
+            )
+            committed.append(e["id"])
+
+    for w in mutations.get("winners") or []:
+        if not isinstance(w, dict) or not w.get("task_id") or not w.get("summary"):
+            continue
+        e = vledger.record_verified_winner(
+            scope,
+            w["task_id"],
+            w["summary"],
+            score=w.get("score", 1.0),
+            artifacts=w.get("artifacts") or [a["path"] for a in verified_artifacts],
+            tags=w.get("tags"),
+            verdict_id=rollup["id"],
+            actor=actor_id,
+            receipt_id=rid,
+        )
+        committed.append(e["id"])
+
+    for rep in mutations.get("repairs") or []:
+        if not isinstance(rep, dict) or not rep.get("error_signature") or not rep.get("fix_rule"):
+            continue
+        e = vledger.record_verified_repair(
+            scope,
+            rep["error_signature"],
+            rep["fix_rule"],
+            verdict_id=rollup["id"],
+            tags=rep.get("tags"),
+            actor=actor_id,
+            receipt_id=rid,
+        )
+        committed.append(e["id"])
+
+    for sup in mutations.get("supersedes") or []:
+        if not isinstance(sup, dict) or not sup.get("target_id"):
+            continue
+        e = vledger.supersede_entry(
+            scope,
+            sup["target_id"],
+            sup.get("data") or {},
+            label=sup.get("label") or "",
+            actor=actor_id,
+            verification="verified",
+            receipt_id=rid,
+        )
+        committed.append(e["id"])
+
+    chain = vledger.verify_chain(scope)
+    vledger.log_proposal(scope, {
+        "receipt": rid,
+        "status": "committed",
+        "actor": actor_id,
+        "claim": claim,
+        "checks": checks,
+        "committed": committed,
+        "head_seq": chain["head_seq"],
+        "head_hash": chain["head_hash"],
+    })
+    return {
+        "ok": True,
+        "receipt": rid,
+        "scope": scope,
+        "verdict_id": rollup["id"],
+        "committed": committed,
+        "checks": checks,
+        "failed": [],
+        "head_seq": chain["head_seq"],
+        "head_hash": chain["head_hash"],
+    }

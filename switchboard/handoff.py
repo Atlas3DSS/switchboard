@@ -17,7 +17,7 @@ agent on one by hand.
 import os
 import time
 
-from . import accounts, discovery, transcript
+from . import accounts, autoclear, discovery, transcript
 from .store import epoch, iso_from_epoch
 from .terminals import is_fable
 
@@ -93,6 +93,9 @@ def compact_carry(store, agent, old_acct, new_acct, old_sid, outline=None, scree
     lines = [
         f"[Switchboard account handoff: switched {old_acct} -> {new_acct} with context at {ctx}k tokens. {why_fresh}",
     ]
+    rehyd = autoclear.rehydrate_block(store, agent, max_tokens=900)
+    if rehyd:
+        lines.append(rehyd)
     if outline:
         lines.append(f"Previous session outlined as conversation #{outline}: `sb memory {outline}` "
                      f"(`sb memory {outline} --at <m>` for full messages).")

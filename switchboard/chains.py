@@ -14,7 +14,7 @@ import os
 import re
 import time
 
-from . import hosts, jobs
+from . import branches, hosts, jobs
 from .store import epoch, iso_from_epoch, now
 
 POOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
@@ -692,3 +692,9 @@ def status(hub, pool=None, include_all=False):
                 tv["dep_reason"] = why
         tasks.append(tv)
     return {"pools": pools, "tasks": tasks}
+
+
+# Re-export counterfactual fractal branch search orchestrator from branches.py
+run_branch_search = branches.run_branch_search
+list_branch_searches = branches.list_searches
+get_branch_search = branches.get_search

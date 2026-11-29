@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 
+from . import claims, ledger
 from .store import STATE, epoch, iso_from_epoch, now
 
 MAX_PER_PARENT = 2
@@ -99,23 +100,34 @@ def start(hub, b):
         if not s.agent(hid):
             s.x("DELETE FROM helpers WHERE id=?", (hid,))  # nothing was made: release the reservation
         raise
-    publish(hub, s.one("SELECT * FROM helpers WHERE id=?", (hid,)))
-    return {"helper": hid, "model": model, "deadline": iso_from_epoch(deadline), "project": parent["project"]}
+    verify_spec = b.get("verify_spec") if isinstance(b.get("verify_spec"), dict) else None
+    publish(hub, s.one("SELECT * FROM helpers WHERE id=?", (hid,)), verify_spec=verify_spec)
+    return {"helper": hid, "model": model, "deadline": iso_from_epoch(deadline), "project": parent["project"],
+            **({"verify_spec": True} if verify_spec else {})}
 
 
-def publish(hub, h):
+def publish(hub, h, verify_spec=None):
     """Mark the helper as one (role), give it its task as a message from the parent, start its clock. Idempotent:
     a start that died half-way is finished by tick."""
     s, hid = hub.s, h["id"]
-    s.set_agent(hid, role="helper", fork_from=json.dumps({"helper_of": h["parent"]}))
+    parent = s.agent(h["parent"]) or {}
+    meta = {"helper_of": h["parent"]}
+    if verify_spec:
+        meta["verify_spec"] = verify_spec
+    s.set_agent(hid, role="helper", fork_from=json.dumps(meta))
     deadline = epoch(h["deadline"])
     minutes = max(1, round((deadline - epoch(h["created_at"])) / 60))
+    proj = parent.get("project")
+    verified_ctx = ledger.render_verified_state(proj, max_tokens=600, query=h["task"]) if proj else ""
+    ctx_block = f"\n\n{verified_ctx}\n" if verified_ctx else "\n"
     brief = (f"You are a temporary helper of agent '{h['parent']}', running {h['model']}. Do only this one task and "
              f"answer it in your final reply; that reply is your result. You have until "
              f"{time.strftime('%H:%M', time.localtime(deadline))} ({minutes} min); at the deadline you will be asked "
              "to report what you have and then stopped. Do not start helpers, do not message other agents unless the "
-             "task says so, and do not change things outside the task. Pull context with `sb context "
-             f"{h['parent']}` only if you need it.\n\nTask:\n{h['task']}")
+             "task says so, and do not change things outside the task. Your output is treated as an untrusted "
+             "proposal until host-verified (`sb ledger propose ...` commits verified artifacts/verdicts with a vl-* "
+             f"receipt). Pull context with `sb context {h['parent']}` only if you need it."
+             f"{ctx_block}\nTask:\n{h['task']}")
     m, _ = s.enqueue(hid, brief, frm=h["parent"], idem=f"helper-task:{hid}")
     s.x("UPDATE helpers SET task_msg=?, state='running' WHERE id=? AND state='starting'", (m["id"], hid))
     s.event(h["parent"], "system", f"started helper {hid} ({h['model']}, {minutes} min): {h['task'][:200]}")
@@ -163,8 +175,30 @@ def _tick_one(hub, h):
             return finish(hub, h, "expired without a report", a.get("last_text") or "")
 
 
+def _helper_meta(store, hid):
+    ag = store.agent(hid) or {}
+    try:
+        m = json.loads(ag.get("fork_from") or "{}")
+        return m if isinstance(m, dict) else {}
+    except ValueError:
+        return {}
+
+
+def _reply_vl_receipt(scope, reply):
+    if not scope or not reply:
+        return None
+    found = claims.VL_RECEIPT.findall(reply)
+    if not found:
+        return None
+    entries = {e.get("receipt_id") or e.get("id") for e in ledger.read_entries(scope, limit=200)}
+    for rid in found:
+        if rid in entries:
+            return rid
+    return None
+
+
 def finish(hub, h, how, reply):
-    """Keep the result (owner-only file), tell the parent once, then retire."""
+    """Keep the raw result (owner-only file), apply the Zero-Trust Commit Gate, tell the parent once, then retire."""
     s, hid = hub.s, h["id"]
     os.makedirs(RESULTS, mode=0o700, exist_ok=True)
     os.chmod(RESULTS, 0o700)
@@ -174,12 +208,42 @@ def finish(hub, h, how, reply):
         f.write(f"# Helper {hid} of {h['parent']}: {how}\n\nModel: {h['model']} · started {h['created_at']} · "
                 f"deadline {h['deadline']} · finished {now()}\n\n## Task\n\n{h['task']}\n\n## Result\n\n"
                 f"{reply.strip() or '(no reply)'}\n")
+    parent = s.agent(h["parent"]) or {}
+    helper_ag = s.agent(hid) or {"id": hid, "cwd": parent.get("cwd")}
+    meta = _helper_meta(s, hid)
+    verify_spec = meta.get("verify_spec") if isinstance(meta.get("verify_spec"), dict) else None
+    scope = (verify_spec or {}).get("scope") or parent.get("project") or h["parent"]
     clip = reply.strip()[:3000] + (" …" if len(reply.strip()) > 3000 else "")
-    s.enqueue(h["parent"], f"Helper {hid} ({h['model']}) {how}. Result kept in {path}\n\n{clip or '(no reply)'}",
-              frm=hid, idem=f"helper-result:{hid}", is_reply=True)  # idem: told once, even if this runs again
+
+    if verify_spec:
+        gate = claims.verify_proposal(
+            hub,
+            scope,
+            {"claim": f"helper {hid}: {h['task'][:180]}", **verify_spec},
+            actor=helper_ag,
+        )
+        if gate["ok"]:
+            body = (f"Helper {hid} ({h['model']}) {how}. [VERIFIED COMMIT {gate['receipt']}] "
+                    f"Committed {len(gate['committed'])} ledger item(s) to scope '{scope}' "
+                    f"(head seq={gate['head_seq']} {gate['head_hash'][:12]}). Audit kept in {path}")
+        else:
+            why = "; ".join(f"{c['what']}: {c['why']}" for c in gate["failed"][:4])
+            body = (f"Helper {hid} ({h['model']}) {how}. [COMMIT GATE REJECTED {gate['receipt']} — "
+                    f"isolated from parent ledger '{scope}'] Failed checks: {why}. Raw audit in {path}")
+    else:
+        vl = _reply_vl_receipt(scope, reply)
+        if vl:
+            body = (f"Helper {hid} ({h['model']}) {how}. [VERIFIED COMMIT {vl}] "
+                    f"Result kept in {path}\n\n{clip or '(no reply)'}")
+        else:
+            body = (f"Helper {hid} ({h['model']}) {how}. "
+                    f"[UNVERIFIED HELPER PROPOSAL — not committed to Verified Ledger] "
+                    f"Result kept in {path}\n\n{clip or '(no reply)'}")
+
+    s.enqueue(h["parent"], body, frm=hid, idem=f"helper-result:{hid}", is_reply=True)
     s.x("UPDATE helpers SET state='retiring', result=?, outcome=?, finished_at=? WHERE id=?", (path, how, now(), hid))
     s.event(h["parent"], "system", f"helper {hid} {how}; result in {path}")
-    s.set_agent(hid, paused=1)  # nothing more is typed into it
+    s.set_agent(hid, paused=1)
     retire(hub, s.one("SELECT * FROM helpers WHERE id=?", (hid,)))
 
 

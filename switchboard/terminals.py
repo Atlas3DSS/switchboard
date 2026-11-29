@@ -38,6 +38,27 @@ PUSH_NOTE = ("(This arrived while you were working. Finish the step you are on, 
 ACCEPTED_WAIT = "waiting: typed; the agent reads it at its next step"
 AGY_QUEUED_RX = re.compile(r"Sending to agent\.\.\.|Press up to edit queued messages|\(alt\+m to send immediately\)", re.I)
 BATCH_KEEP_S = 7 * 86400
+SCREEN_MAX_PENDING = 512 * 1024  # cap unparsed VT mirror bytes during multi-MB TUI redraw bursts
+BROWSER_REPLAY_MAX = 512 * 1024  # cap initial/resync browser replay so xterm.js never stalls on 2 MB redraws
+
+
+def clean_tail(data, max_bytes):
+    """Return at most the last max_bytes of data, snapped forward to a clean ANSI frame/line/UTF-8 boundary."""
+    if not data or len(data) <= max_bytes:
+        return bytes(data) if not isinstance(data, bytes) else data
+    tail = bytes(data[-max_bytes:])
+    head = tail[:65536]
+    cut = head.find(b"\x1b[?2026h")
+    if cut < 0:
+        nl = head.find(b"\n")
+        if nl >= 0:
+            cut = nl + 1
+    if cut > 0:
+        return tail[cut:]
+    i = 0
+    while i < min(8, len(tail)) and 0x80 <= tail[i] <= 0xBF:
+        i += 1
+    return tail[i:]
 
 
 def delivery_settings(store):
@@ -385,9 +406,30 @@ class Term:
         self.alive = True
         self.exit_code = None
         self.size = (120, 40)
+        self._size_known = False
+        self._screen_pending = bytearray()
+        self._screen_reset = False
         self._text_cache = None
         self._view_cache = None
         self._dialog_cache = None
+
+    def _queue_screen(self, payload):
+        """Buffer raw PTY bytes for lazy vtscreen parsing so _reader never stalls on multi-MB redraws."""
+        self._screen_pending += payload
+        if len(self._screen_pending) > SCREEN_MAX_PENDING:
+            self._screen_pending[:] = clean_tail(self._screen_pending, SCREEN_MAX_PENDING)
+            self._screen_reset = True
+
+    def _flush_screen(self):
+        """Drain buffered PTY bytes into vtscreen on demand (caller holds self.lock)."""
+        if not self._screen_pending:
+            return
+        data = bytes(self._screen_pending)
+        self._screen_pending.clear()
+        if self._screen_reset:
+            self.screen = Screen(*self.size)
+            self._screen_reset = False
+        self.screen.feed(data)
 
     def send(self, kind, payload):
         with self.lock:
@@ -401,7 +443,11 @@ class Term:
     def resize(self, cols, rows):
         cols, rows = max(20, min(int(cols), 500)), max(5, min(int(rows), 300))
         with self.lock:
+            if self._size_known and (cols, rows) == self.size:
+                return
+            self._flush_screen()
             self.size = (cols, rows)
+            self._size_known = True
             self.screen.resize(cols, rows)
         self.send(b"r", json.dumps({"cols": cols, "rows": rows}).encode())
 
@@ -411,6 +457,7 @@ class Term:
     # ---- screen reading ----
     def text(self):
         with self.lock:
+            self._flush_screen()
             key = (id(self.screen), self.screen.rev)
             c = self._text_cache
             if c is not None and c[0] == key:
@@ -439,6 +486,7 @@ class Term:
         """(ready, busy, composer text) from the mirrored screen. busy = a turn is running; background shells and
         monitors under an idle composer do not count (a message can be typed in), see background()."""
         with self.lock:
+            self._flush_screen()
             key = (id(self.screen), self.screen.rev, self.screen.title, self.provider)
             c = self._view_cache
             if c is not None and c[0] == key:
@@ -480,6 +528,7 @@ class Term:
         ("❯ 1. Yes, I trust this folder") or the footer says Enter to confirm / Esc to cancel. Only the lines around
         that choice name it, so old text in the scrollback never looks like a dialog."""
         with self.lock:
+            self._flush_screen()
             key = (id(self.screen), self.screen.rev, self.provider)
             c = self._dialog_cache
             if c is not None and c[0] == key:
@@ -662,6 +711,7 @@ class Terminals:
         size = cli_size(st.get("pid")) or (old.size if old else None)
         if size:
             t.size, t.screen = size, Screen(*size)
+            t._size_known = True
         with self.lock:
             old = self.terms.get(aid)
             if old:
@@ -674,7 +724,7 @@ class Terminals:
         fr = FrameReader()
         try:
             while True:
-                data = t.sock.recv(65536)
+                data = t.sock.recv(262144)
                 if not data:
                     break
                 for kind, payload in fr.feed(data):
@@ -683,12 +733,9 @@ class Terminals:
                             t.buf += payload
                             if len(t.buf) > KEEP:
                                 del t.buf[:len(t.buf) - KEEP]
-                            t.screen.feed(payload)
+                            t._queue_screen(payload)
                             t.last_output = time.time()
                             if getattr(t, "quiet", False):
-                                # the holder's scrollback is in our buffer now: only now are open browsers told to
-                                # reconnect. Under t.lock, as a browser reads the buffer and registers, so each one
-                                # either read it already or is told to reconnect and read it; none gets the empty one
                                 t.quiet = False
                                 for fn in list(t.listeners):
                                     fn("resync", None)

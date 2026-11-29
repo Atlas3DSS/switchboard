@@ -19,7 +19,7 @@ writing to it, which means the /new did not take.
 import re
 import time
 
-from . import memory
+from . import ledger, memory
 from .store import epoch
 
 DEFAULTS = {"fable": 382_000, "opus": 482_000, "haiku": 650_000, "codex": 125_000}
@@ -169,6 +169,39 @@ def holding(store, aid):
     return bool(st and st.get("phase") == "clearing")
 
 
+def rehydrate_block(store, agent, max_tokens=900, query=""):
+    """Build a deterministic Verified Ledger rehydration block + pinned attest/job receipts for fresh sessions.
+
+    Used after auto-clear and cross-account rollovers across Claude, Codex, and Antigravity/Gemini so
+    the fresh session boots from host-verified committed state instead of lossy narrative summaries.
+    """
+    if not agent:
+        return ""
+    proj = agent.get("project")
+    aid = agent.get("id")
+    parts = []
+    if proj:
+        rendered = ledger.render_verified_state(proj, max_tokens=max_tokens, query=query)
+        if rendered:
+            parts.append(rendered)
+    try:
+        since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 6 * 3600))
+        rows = store.q(
+            "SELECT id, claim, at FROM attests WHERE ok=1 AND at>=? AND (agent=? OR project=?) "
+            "ORDER BY at DESC LIMIT 6",
+            (since, aid, proj),
+        )
+        if rows:
+            parts.append("PINNED ATTEST RECEIPTS:\n" + "\n".join(
+                f"- {r['id']}: {(r['claim'] or '')[:140]}" for r in rows
+            ))
+    except Exception:
+        pass
+    if not parts:
+        return ""
+    return "\n\n".join(parts)
+
+
 def reminder(store, agent):
     """The one-time note for the start of the next message after an auto-clear, or ''. Consumed when read."""
     st = state(store, agent["id"])
@@ -181,6 +214,8 @@ def reminder(store, agent):
     where = (f"outlined as conversation #{n}: `sb memory {n}` (it may take a minute to be written; "
              f"`sb memory {n} --at <m>` shows its messages in full)") if n else \
         f"in the project memory: `sb memory`, and `sb context {agent['id']}` for its recent messages"
+    rehyd = rehydrate_block(store, agent, max_tokens=900)
+    extra = f"\n\n{rehyd}" if rehyd else ""
     return (f"[sb: a gentle heads-up. Your context reached {st['tokens'] // 1000}k tokens, past the "
             f"{st['limit'] // 1000}k mark for your model, so Switchboard cleared it at a quiet moment. Your previous "
-            f"conversation is {where}. If this message continues earlier work, look there first.]\n\n")
+            f"conversation is {where}. If this message continues earlier work, look there first.{extra}]\n\n")

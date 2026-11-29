@@ -1759,6 +1759,11 @@ function makePane(idx, pid, view) {
   function reconnect() { disconnect(); hideOverlay(); connect(); }
 
   function onStatus(m) {
+    if (m.t === 'resync') {
+      term.reset();
+      term._sbReplay = true;
+      return;
+    }
     if (m.t === 'status') {
       if (m.state && cur) { cur = { ...cur, state: m.state, running: m.running }; paintState(); }
       if (m.running && (ovKind === 'stopped' || ovKind === 'exit')) hideOverlay();

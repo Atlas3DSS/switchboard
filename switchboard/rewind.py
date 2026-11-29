@@ -19,7 +19,7 @@ import shutil
 import threading
 import time
 
-from . import antigravity, discovery, memory, transcript
+from . import antigravity, discovery, ledger, memory, transcript
 from .store import STATE, epoch, iso_from_epoch, now
 from .terminals import NeedsConfirm, memory_dir
 
@@ -146,6 +146,21 @@ def _cli_down(hub, a, what, work, confirm):
     return True
 
 
+def revoke_ledger_entries(scope, entry_ids, *, reason="rewound by owner", actor="owner"):
+    """Monotonically revoke specific Verified Ledger entries on rewind without deleting chain history."""
+    revoked = []
+    for eid in entry_ids or ():
+        eid = str(eid or "").strip()
+        if not eid:
+            continue
+        try:
+            rec = ledger.revoke_entry(scope, eid, reason=reason, actor=actor)
+            revoked.append(rec["id"])
+        except LookupError:
+            continue
+    return revoked
+
+
 def rewind(hub, aid, b):
     """Cut the agent's session just before the message at b['offset'] of session b['session'], and resume it."""
     a = hub.s.agent(aid)
@@ -168,6 +183,8 @@ def rewind(hub, aid, b):
     later = [x for x in order[:order.index(sid)]  # sessions the agent moved on to after this one
              if not hub.s.one("SELECT 1 n FROM agents WHERE session_id=? AND id<>?", (x, aid))]
     kept = []
+    revoked = []
+    revoke_ids = b.get("revoke_ledger_ids") or []
 
     def cut():
         keep = None
@@ -182,11 +199,16 @@ def rewind(hub, aid, b):
                     shutil.copy2(db, keep[:-6] + ".db")
                     os.chmod(keep[:-6] + ".db", 0o600)
         erase(hub, a, sid, path, off, hit["ts"], later, hit["byte"])
+        if revoke_ids and a.get("project"):
+            revoked.extend(revoke_ledger_entries(
+                a["project"], revoke_ids, reason=f"rewound {aid} to {hit['ts']}", actor="owner"
+            ))
         hub.s.event(aid, "system", f"rewound by the owner to {hit['ts']}" + (f"; a copy is at {keep}" if keep else ""))
         kept.append(keep)
 
     relaunch = _cli_down(hub, a, "rewind", cut, b.get("confirm"))
-    return {"ok": True, "message": hit["text"], "relaunch": relaunch, **({} if relaunch else {"backup": kept[0]})}
+    return {"ok": True, "message": hit["text"], "relaunch": relaunch,
+            **({} if relaunch else {"backup": kept[0], "revoked_ledger_ids": revoked})}
 
 
 def _rm(p):
