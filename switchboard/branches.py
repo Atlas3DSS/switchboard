@@ -166,6 +166,7 @@ def run_branch_search(
     actor="host",
     tags=None,
     timeout_s=60,
+    on_stage=None,
 ):
     """Execute a multi-stage counterfactual branch search (default 5->3->2->1) with host verification."""
     task = (task or "").strip()
@@ -287,6 +288,24 @@ def run_branch_search(
                 for r in ranked
             ],
         })
+        if on_stage is not None:
+            try:
+                on_stage({
+                    "id": search_id,
+                    "scope": scope,
+                    "task": task[:200],
+                    "stage": stage_idx + 1,
+                    "total_stages": len(stage_plan),
+                    "stages_plan": list(stage_plan),
+                    "width": width,
+                    "passing": sum(1 for r in ranked if r["ok"]),
+                    "best_score": best_passing["score"] if best_passing else None,
+                    "best_branch": best_passing["branch_id"] if best_passing else None,
+                    "prefix_sha256": prefix_sha256,
+                    "state": "running",
+                })
+            except Exception:
+                pass
         survivors = kept
 
     # Extract verifier-confirmed repairs when the winning candidate resolved observed failures

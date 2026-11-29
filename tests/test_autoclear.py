@@ -55,7 +55,7 @@ class AutoClear(unittest.TestCase):
 
     def agent(self, model="claude-opus-5-5", tokens=500_000, **kw):
         aid = f"a{time.time_ns()}"
-        self.s.add_agent({"id": aid, "project": "p", "title": aid, "provider": "claude", "account": "orwel",
+        self.s.add_agent({"id": aid, "project": "p", "title": aid, "provider": "claude", "account": "acct1",
                           "model": model, "mode": "terminal", "session_id": "old-sid", "context_tokens": tokens, **kw})
         return self.s.agent(aid)
 

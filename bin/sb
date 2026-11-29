@@ -1375,7 +1375,6 @@ def main():
     ch.add_argument("--cpu-only", action="store_true")
     ch.add_argument("--all", action="store_true")
     ch.add_argument("--json", action="store_true")
-    ch.add_argument("command", nargs=argparse.REMAINDER)
     ap_cmd = sub.add_parser("autopilot")
     ap_cmd.add_argument("action", nargs="?", default="status",
                         choices=["status", "on", "off", "auto", "credits-on", "credits-off", "credits-auto", "results", "log", "run"])
@@ -1468,12 +1467,12 @@ def main():
     st.add_argument("id")
     raw_argv = sys.argv[1:]
     queue_cmd_tail = []
-    if raw_argv and raw_argv[0] == "queue" and "--" in raw_argv[1:]:
+    if raw_argv and raw_argv[0] in ("queue", "chain") and "--" in raw_argv[1:]:
         sep = raw_argv.index("--", 1)
         queue_cmd_tail = raw_argv[sep + 1:]
         raw_argv = raw_argv[:sep]
     args = ap.parse_args(raw_argv)
-    if args.cmd == "queue":
+    if args.cmd in ("queue", "chain"):
         args.command = queue_cmd_tail
     if args.cmd == "setup":
         return setup()
@@ -1720,6 +1719,17 @@ def main():
                                            "idem": str(uuid.uuid4())})
         a = res["agent"]
         print(f"{a['id']} on {a['project']}{' (forked)' if res['forked'] else ''}; open: [[open:{a['project']}/{a['id']}]]")
+    elif args.cmd in ("broadcast", "wrapup"):
+        res = call("POST", "/api/broadcast", {
+            "body": args.text, "wrapup": args.cmd == "wrapup", "project": args.project, "from": me(),
+            "close": getattr(args, "close", False), "interrupt": args.now, "idem": str(uuid.uuid4()),
+            "agents": [x.strip() for x in (getattr(args, "agents", None) or "").split(",") if x.strip()] or None})
+        names = ", ".join(x["agent"] for x in res["agents"])
+        print(f"{res['id']}: {'wrap-up' if res['kind'] == 'wrapup' else 'message'} queued for {res['total']} "
+              f"agent(s): {names}. Each gets it once its current step ends; replies show in `sb brief`.")
+    elif args.cmd == "brief":
+        res = call("GET", f"/api/brief?hours={args.hours}")
+        print(json.dumps({k: v for k, v in res.items() if k != "text"}, indent=1) if args.json else res["text"])
     elif args.cmd == "work":
         return work(args)
     elif args.cmd == "queue":

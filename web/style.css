@@ -928,8 +928,8 @@ button.mk:hover { border-color: #86c232; opacity: 1; }
 .tb-omni kbd { font: 11px var(--mono); color: var(--atlas-muted); }
 .tb-omni:hover { border-color: var(--atlas-accent); color: var(--atlas-accent-hi); }
 
-body.omni-mode { background: var(--atlas-canvas); overflow: hidden; }
-body.omni-mode > :not(#omni-shell):not(#toasts) { display: none !important; }
+html.omni-mode, body.omni-mode { background: var(--atlas-canvas) !important; overflow: hidden; }
+body.omni-mode > :not(#omni-shell) { display: none !important; }
 
 .omni-shell {
   position: fixed;
@@ -1014,13 +1014,24 @@ body.omni-mode > :not(#omni-shell):not(#toasts) { display: none !important; }
 }
 .omni-ledger.revealed { opacity: 1; visibility: visible; pointer-events: auto; }
 .omni-ledger-head { color: var(--atlas-muted); text-transform: uppercase; letter-spacing: .06em; font-size: 11px; flex: none; }
+.omni-ledger-chain { font: 11px var(--mono); padding: 2px 7px; border-radius: 4px; background: var(--atlas-field); border: 1px solid var(--atlas-border); color: var(--atlas-secondary); flex: none; white-space: nowrap; }
+.omni-ledger-chain.ok { border-color: rgba(130, 194, 50, .45); color: var(--atlas-accent-hi); }
+.omni-ledger-chain.bad { border-color: var(--atlas-red); color: var(--atlas-red); }
+.omni-ledger-chain:empty { display: none; }
 .omni-ledger-list { display: flex; align-items: center; gap: 10px; overflow-x: auto; min-width: 0; flex: 1; }
 .omni-ledger-empty { color: var(--atlas-muted); }
 .omni-litem { display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px; border-radius: 4px; background: var(--atlas-field); border: 1px solid var(--atlas-border); white-space: nowrap; color: var(--atlas-body); }
 .omni-litem b { font-family: var(--mono); font-size: 11px; color: var(--atlas-primary); }
 .omni-litem small { color: var(--atlas-muted); font-size: 11px; }
+.omni-ltype { font: 10px var(--mono); text-transform: uppercase; color: var(--atlas-secondary); padding: 1px 4px; border-radius: 3px; background: var(--atlas-raised); }
+.omni-lrcpt { font: 10.5px var(--mono); color: var(--atlas-accent-hi); }
+.omni-who-rcpt { margin-left: 8px; font: 10.5px var(--mono); color: var(--atlas-accent-hi); text-transform: none; letter-spacing: 0; }
+.omni-branch-card { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 6px; background: var(--atlas-panel); border: 1px solid var(--atlas-border-strong); font-size: 12.5px; }
+.omni-branch-badge { font: 11.5px var(--mono); color: var(--atlas-accent-hi); flex: none; }
+.omni-branch-meta { color: var(--atlas-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .omni-lmark { width: 7px; height: 7px; border-radius: 2px; background: var(--atlas-muted); flex: none; }
 .omni-lmark.v-verified { background: var(--atlas-accent); }
+.omni-lmark.v-cited { background: var(--atlas-accent-hi); }
 .omni-lmark.v-failed { background: var(--atlas-red); }
 
 /* Canvas (oldest at top, newest above Omni Input) */
@@ -1142,6 +1153,12 @@ body.omni-mode > :not(#omni-shell):not(#toasts) { display: none !important; }
 .omni-who { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--atlas-muted); }
 .omni-piece { display: flex; flex-direction: column; gap: 6px; }
 .omni-prose { color: var(--atlas-body); white-space: pre-wrap; overflow-wrap: anywhere; }
+.omni-think { border-left: 2px solid var(--atlas-border); padding: 2px 0 2px 10px; color: var(--atlas-muted); font-size: 13px; }
+.omni-think summary { cursor: pointer; user-select: none; font: 11.5px var(--mono); color: var(--atlas-muted); list-style: none; }
+.omni-think summary::-webkit-details-marker { display: none; }
+.omni-think summary::before { content: '▸ '; }
+.omni-think[open] summary::before { content: '▾ '; }
+.omni-think-body { margin-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--atlas-secondary); font-size: 12.5px; line-height: 1.45; max-height: 220px; overflow-y: auto; }
 .omni-code { margin: 0; padding: 14px 16px; border-radius: 8px; background: var(--atlas-field); border: 1px solid var(--atlas-border); font: 13px/1.5 var(--mono); color: var(--atlas-primary); overflow: auto; }
 .omni-code b { display: block; font: 11px var(--sans); letter-spacing: .06em; text-transform: uppercase; color: var(--atlas-muted); margin-bottom: 8px; }
 .omni-media { border-radius: 8px; overflow: hidden; border: 1px solid var(--atlas-border); background: var(--atlas-panel); padding: 8px; }

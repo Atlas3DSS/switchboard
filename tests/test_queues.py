@@ -34,35 +34,35 @@ class QueuesTests(unittest.TestCase):
         a = queues.enqueue(self.store, "chemistry", {
             "title": "low prio eval", "pool": "colab_g4", "priority": 60, "key": "eval-1",
             "command": "python run.py --eval 1", "work_item": "#981",
-        }, actor="bechmarkian")
+        }, actor="bench-worker")
         self.assertFalse(a["deduped"])
         # Re-enqueueing the same active key returns existing item without duplicating
         a_dup = queues.enqueue(self.store, "chemistry", {
             "title": "low prio eval retry", "pool": "colab_g4", "priority": 60, "key": "eval-1",
-        }, actor="bechmarkian")
+        }, actor="bench-worker")
         self.assertTrue(a_dup["deduped"])
         self.assertEqual(a_dup["id"], a["id"])
 
         b = queues.enqueue(self.store, "chemistry", {
             "title": "urgent p10 benchmark", "pool": "colab_g4", "priority": 10, "key": "bench-urgent",
             "resources": {"gpu_gib": 32, "threads": 6}, "payload": {"slot_affinity": "G4-2"},
-        }, actor="inkling-agent")
+        }, actor="lead-1")
         self.assertFalse(b["deduped"])
 
-        # Isolated to chemistry: neuropedia queue stays empty
-        self.assertEqual(queues.list_queue(self.store, "neuropedia")["items"], [])
+        # Isolated to chemistry: demo-app queue stays empty
+        self.assertEqual(queues.list_queue(self.store, "demo-app")["items"], [])
 
         # Atomic claim picks highest priority (lowest number) first
-        c1 = queues.claim(self.store, "chemistry", actor="fleet-managr-2", pool="colab_g4")
+        c1 = queues.claim(self.store, "chemistry", actor="fleet-mgr-2", pool="colab_g4")
         self.assertEqual(c1["id"], b["id"])
         self.assertEqual(c1["state"], "claimed")
-        self.assertEqual(c1["claimed_by"], "fleet-managr-2")
+        self.assertEqual(c1["claimed_by"], "fleet-mgr-2")
         self.assertEqual(c1["attempts"], 1)
 
         # Second claim gets the remaining item; third returns None
-        c2 = queues.claim(self.store, "chemistry", actor="fleet-managr-2", pool="colab_g4")
+        c2 = queues.claim(self.store, "chemistry", actor="fleet-mgr-2", pool="colab_g4")
         self.assertEqual(c2["id"], a["id"])
-        self.assertIsNone(queues.claim(self.store, "chemistry", actor="fleet-managr-2", pool="colab_g4"))
+        self.assertIsNone(queues.claim(self.store, "chemistry", actor="fleet-mgr-2", pool="colab_g4"))
 
         # Snapshot file is written atomically under $STATE/queues/chemistry.json
         snap = queues.snapshot_path("chemistry")
@@ -73,9 +73,9 @@ class QueuesTests(unittest.TestCase):
         self.assertEqual(len(doc["items"]), 2)
 
     def test_dependency_blocks_until_done(self):
-        first = queues.enqueue(self.store, "chemistry", {"title": "stage 1", "pool": "quincy_v100", "priority": 20}, actor="a")
+        first = queues.enqueue(self.store, "chemistry", {"title": "stage 1", "pool": "gpu_v100", "priority": 20}, actor="a")
         second = queues.enqueue(self.store, "chemistry", {
-            "title": "stage 2", "pool": "quincy_v100", "priority": 10, "depends_on": first["id"],
+            "title": "stage 2", "pool": "gpu_v100", "priority": 10, "depends_on": first["id"],
         }, actor="a")
         view = queues.list_queue(self.store, "chemistry")
         by_id = {x["id"]: x for x in view["items"]}
@@ -83,19 +83,19 @@ class QueuesTests(unittest.TestCase):
         self.assertEqual(view["counts"]["blocked"], 1)
 
         # Claim skips higher-priority blocked item and picks stage 1
-        c1 = queues.claim(self.store, "chemistry", actor="mgr", pool="quincy_v100")
+        c1 = queues.claim(self.store, "chemistry", actor="mgr", pool="gpu_v100")
         self.assertEqual(c1["id"], first["id"])
-        self.assertIsNone(queues.claim(self.store, "chemistry", actor="mgr", pool="quincy_v100"))
+        self.assertIsNone(queues.claim(self.store, "chemistry", actor="mgr", pool="gpu_v100"))
 
         # Once stage 1 finishes, stage 2 becomes claimable
         queues.transition(self.store, "chemistry", first["id"], "done", {"summary": "ok"}, actor="mgr")
-        c2 = queues.claim(self.store, "chemistry", actor="mgr", pool="quincy_v100")
+        c2 = queues.claim(self.store, "chemistry", actor="mgr", pool="gpu_v100")
         self.assertEqual(c2["id"], second["id"])
 
     def test_tick_syncs_linked_job_and_releases_expired_lease(self):
         # 1. Linked sb job finishes (jobs.FINAL uses "finished") -> tick marks queue item done
-        it = queues.enqueue(self.store, "chemistry", {"title": "linked run", "pool": "quincy_v100"}, actor="a")
-        queues.claim(self.store, "chemistry", actor="mgr", pool="quincy_v100")
+        it = queues.enqueue(self.store, "chemistry", {"title": "linked run", "pool": "gpu_v100"}, actor="a")
+        queues.claim(self.store, "chemistry", actor="mgr", pool="gpu_v100")
         self.store.x(
             "INSERT INTO jobs(id,name,project,agent,state,exit_code,created_at,finished_at) VALUES(?,?,?,?,?,?,?,?)",
             ("job-test-1", "linked-run", "chemistry", "mgr", "finished", 0, now(), now()),
@@ -103,8 +103,8 @@ class QueuesTests(unittest.TestCase):
         queues.transition(self.store, "chemistry", it["id"], "start", {"job_id": "job-test-1"}, actor="mgr")
 
         # 2. Linked sb job preempted -> manual queue item (attempts < max_attempts) requeues
-        pre = queues.enqueue(self.store, "chemistry", {"title": "preemptable run", "pool": "quincy_v100"}, actor="a")
-        queues.claim(self.store, "chemistry", actor="mgr", pool="quincy_v100")
+        pre = queues.enqueue(self.store, "chemistry", {"title": "preemptable run", "pool": "gpu_v100"}, actor="a")
+        queues.claim(self.store, "chemistry", actor="mgr", pool="gpu_v100")
         self.store.x(
             "INSERT INTO jobs(id,name,project,agent,state,reason,created_at,finished_at) VALUES(?,?,?,?,?,?,?,?)",
             ("job-test-pre", "pre-run", "chemistry", "mgr", "preempted", "interactive turn", now(), now()),
@@ -112,8 +112,8 @@ class QueuesTests(unittest.TestCase):
         queues.transition(self.store, "chemistry", pre["id"], "start", {"job_id": "job-test-pre"}, actor="mgr")
 
         # 3. Linked sb job lost -> marks failed
-        lost = queues.enqueue(self.store, "chemistry", {"title": "lost run", "pool": "quincy_v100"}, actor="a")
-        queues.claim(self.store, "chemistry", actor="mgr", pool="quincy_v100")
+        lost = queues.enqueue(self.store, "chemistry", {"title": "lost run", "pool": "gpu_v100"}, actor="a")
+        queues.claim(self.store, "chemistry", actor="mgr", pool="gpu_v100")
         self.store.x(
             "INSERT INTO jobs(id,name,project,agent,state,reason,created_at,finished_at) VALUES(?,?,?,?,?,?,?,?)",
             ("job-test-lost", "lost-run", "chemistry", "mgr", "lost", "host reboot", now(), now()),
@@ -175,7 +175,7 @@ class QueuesTests(unittest.TestCase):
         self.store.x(
             "INSERT INTO jobs(id,name,project,agent,host,threads,mem_mib,gpu_mib,state,created_at,started_at) "
             "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            ("job-sync-1", "v100-bench", "chemistry", "bechmarkian", "quincy", 8, 24576, 30720, "running", now(), now()),
+            ("job-sync-1", "v100-bench", "chemistry", "bench-worker", "gpu-node", 8, 24576, 30720, "running", now(), now()),
         )
         touched = queues._sync_sb_jobs(self.store)
         self.assertIn("chemistry", touched)
@@ -199,7 +199,7 @@ class QueuesTests(unittest.TestCase):
         q = queues.list_queue(self.store, "chemistry")
         keys = {x["key"]: x for x in q["items"]}
         self.assertIn("sbjob:job-sync-1", keys)
-        self.assertEqual(keys["sbjob:job-sync-1"]["pool"], "quincy_gpu")
+        self.assertEqual(keys["sbjob:job-sync-1"]["pool"], "gpu-node_gpu")
         self.assertEqual(keys["sbjob:job-sync-1"]["state"], "running")
         self.assertIn("g4:g4-bench-1", keys)
         self.assertEqual(keys["g4:g4-bench-1"]["pool"], "colab_g4")

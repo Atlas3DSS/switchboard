@@ -1678,6 +1678,7 @@ function makePane(idx, pid, view) {
        CLI), Ctrl+Shift+C always copies; Ctrl+V / Ctrl+Shift+V / Shift+Insert paste through the browser's paste
        event (text goes to the CLI, images are uploaded). Returning false hands the key to the browser. */
     term.attachCustomKeyEventHandler((e) => {
+      if (window.AtlasOmni && window.AtlasOmni.matchesModeKey(e)) return false;
       if (e.type !== 'keydown' || e.altKey || e.metaKey) return true;
       if (e.ctrlKey && e.code === 'KeyC' && (e.shiftKey || term.hasSelection())) {
         copySelection();
@@ -1761,6 +1762,11 @@ function makePane(idx, pid, view) {
   function onStatus(m) {
     if (m.t === 'resync') {
       term.reset();
+      term._sbReplay = true;
+      return;
+    }
+    if (m.t === 'resync_atomic') {
+      // Atomic DEC 2026 synchronized reset+replay follows in one binary frame: no blank term.reset() flash.
       term._sbReplay = true;
       return;
     }

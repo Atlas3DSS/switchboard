@@ -20,8 +20,8 @@ from switchboard.hub import Hub  # noqa: E402
 from switchboard.store import Store, now  # noqa: E402
 
 
-def _seed_quincy(hub, free_count=2, busy_count=1):
-    """Put a fake Quincy host doc with free_count clean idle V100s and busy_count busy V100s into hub.s."""
+def _seed_gpu_node(hub, free_count=2, busy_count=1):
+    """Put a fake GPU node host doc with free_count clean idle V100s and busy_count busy V100s into hub.s."""
     gpus = []
     cards = []
     for i in range(free_count + busy_count):
@@ -36,7 +36,7 @@ def _seed_quincy(hub, free_count=2, busy_count=1):
             "total_mib": 32768, "used_mib": 18000 if busy else 300,
             "held_mib": 18000 if busy else 0, "free_mib": 14768 if busy else 32468,
         })
-    hub.s.x("INSERT OR REPLACE INTO hosts(name,cfg,doc,probed_at,ok) VALUES('quincy','{}',?,?,1)",
+    hub.s.x("INSERT OR REPLACE INTO hosts(name,cfg,doc,probed_at,ok) VALUES('gpu-node','{}',?,?,1)",
             (json.dumps({"gpus": gpus}), now()))
     return {"workboard": {"cards": cards}}
 
@@ -46,20 +46,21 @@ class ChainTests(unittest.TestCase):
         self.dir = tempfile.mkdtemp(dir=TMP)
         self.hosts_cfg = {
             "hosts": [
-                {"name": "quincy", "ssh": "v100", "desktop": False, "order": 1, "reserve": {"cores": 1, "ram_gib": 16}, "labels": []},
-                {"name": "devbox", "ssh": None, "desktop": True, "order": 2, "reserve": {"cores": 1, "ram_gib": 8}, "labels": []},
-                {"name": "monkeypc", "ssh": "monkeypc-wsl", "desktop": False, "order": 3, "reserve": {"cores": 1, "ram_gib": 16}, "labels": []},
+                {"name": "gpu-node", "ssh": "v100", "desktop": False, "order": 1, "reserve": {"cores": 1, "ram_gib": 16}, "labels": []},
+                {"name": "local-box", "ssh": None, "desktop": True, "order": 2, "reserve": {"cores": 1, "ram_gib": 8}, "labels": []},
+                {"name": "win-node", "ssh": "win-node-wsl", "desktop": False, "order": 3, "reserve": {"cores": 1, "ram_gib": 16}, "labels": []},
             ],
             "jobs": {"display_gpu": "avoid"},
             "budgets": {},
         }
         self.hub = Hub(Store(os.path.join(self.dir, "hub.db")))
-        chains.upsert_pool(self.hub, "quincy_v100", {
-            "host": "quincy", "gpu_required": 1, "min_queue": 3, "alert_cooldown_s": 900,
-            "notify_agents": ["agent-24", "fleet-managr-2", "inkling-agent"],
-        })
+        with mock.patch.object(hosts, "load_config", return_value=self.hosts_cfg):
+            chains.upsert_pool(self.hub, "gpu_v100", {
+                "host": "gpu-node", "gpu_required": 1, "min_queue": 3, "alert_cooldown_s": 900,
+                "notify_agents": ["worker-1", "fleet-mgr", "lead-1"],
+            })
         self.hub.s.upsert_project({"id": "chemistry", "name": "Chemistry"})
-        for aid in ("agent-24", "fleet-managr-2", "inkling-agent"):
+        for aid in ("worker-1", "fleet-mgr", "lead-1"):
             self.hub.s.add_agent({"id": aid, "project": "chemistry", "title": aid, "provider": "antigravity",
                                   "account": "antigravity", "mode": "terminal", "session_id": None,
                                   "cwd": self.dir, "state": "idle"})
@@ -80,14 +81,14 @@ class ChainTests(unittest.TestCase):
         self.fake_submit = fake_submit
 
     def test_dependency_chain_runs_step2_only_after_step1_finishes(self):
-        wb = _seed_quincy(self.hub, free_count=2, busy_count=0)
+        wb = _seed_gpu_node(self.hub, free_count=2, busy_count=0)
         with mock.patch.object(hosts, "load_config", return_value=self.hosts_cfg), \
                 mock.patch.object(jobs, "placers_view", return_value=wb), \
                 mock.patch.object(jobs, "submit", side_effect=self.fake_submit):
-            t1 = chains.add(self.hub, {"pool": "quincy_v100", "name": "step1", "project": "chemistry",
-                                       "agent": "agent-24", "cwd": self.dir, "argv": ["python3", "s1.py"]})
-            t2 = chains.add(self.hub, {"pool": "quincy_v100", "name": "step2", "project": "chemistry",
-                                       "agent": "agent-24", "cwd": self.dir, "argv": ["python3", "s2.py"],
+            t1 = chains.add(self.hub, {"pool": "gpu_v100", "name": "step1", "project": "chemistry",
+                                       "agent": "worker-1", "cwd": self.dir, "argv": ["python3", "s1.py"]})
+            t2 = chains.add(self.hub, {"pool": "gpu_v100", "name": "step2", "project": "chemistry",
+                                       "agent": "worker-1", "cwd": self.dir, "argv": ["python3", "s2.py"],
                                        "after_id": t1["id"]})
             self.assertEqual(t1["state"], "running")
             self.assertEqual(t2["state"], "queued")
@@ -100,17 +101,17 @@ class ChainTests(unittest.TestCase):
             self.assertEqual(len(res["launched"]), 1)
             self.assertEqual(chains.show(self.hub, t1["id"])["state"], "done")
             self.assertEqual(chains.show(self.hub, t2["id"])["state"], "running")
-            msgs = [r["body"] for r in self.hub.s.q("SELECT body FROM messages WHERE to_agent='agent-24'")]
+            msgs = [r["body"] for r in self.hub.s.q("SELECT body FROM messages WHERE to_agent='worker-1'")]
             self.assertTrue(any("[CHAIN DONE]" in m and "step1" in m for m in msgs), msgs)
             self.assertTrue(any("[CHAIN RUNNING TASK]" in m and "step2" in m for m in msgs), msgs)
 
     def test_soak_auto_requeues_on_finish_and_preemption_without_burning_attempts(self):
-        wb = _seed_quincy(self.hub, free_count=1, busy_count=0)
+        wb = _seed_gpu_node(self.hub, free_count=1, busy_count=0)
         with mock.patch.object(hosts, "load_config", return_value=self.hosts_cfg), \
                 mock.patch.object(jobs, "placers_view", return_value=wb), \
                 mock.patch.object(jobs, "submit", side_effect=self.fake_submit):
-            soak = chains.add(self.hub, {"pool": "quincy_v100", "name": "soak-v100", "project": "chemistry",
-                                         "agent": "inkling-agent", "cwd": self.dir, "argv": ["python3", "soak.py"],
+            soak = chains.add(self.hub, {"pool": "gpu_v100", "name": "soak-v100", "project": "chemistry",
+                                         "agent": "lead-1", "cwd": self.dir, "argv": ["python3", "soak.py"],
                                          "soak": True, "max_runs": 2})
             self.assertEqual(soak["state"], "running")
             self.assertEqual(soak["priority"], chains.SOAK_PRIORITY)
@@ -142,22 +143,22 @@ class ChainTests(unittest.TestCase):
             self.assertEqual(chains.show(self.hub, soak["id"])["runs_done"], 2)
 
     def test_idle_pool_alert_and_halt_guard(self):
-        wb = _seed_quincy(self.hub, free_count=3, busy_count=0)
+        wb = _seed_gpu_node(self.hub, free_count=3, busy_count=0)
         with mock.patch.object(hosts, "load_config", return_value=self.hosts_cfg), \
                 mock.patch.object(jobs, "placers_view", return_value=wb), \
                 mock.patch.object(jobs, "submit", side_effect=self.fake_submit):
             alerts = chains.check_alerts(self.hub)
             self.assertEqual(len(alerts), 1)
-            self.assertEqual(alerts[0]["pool"], "quincy_v100")
+            self.assertEqual(alerts[0]["pool"], "gpu_v100")
             self.assertEqual(alerts[0]["kind"], "IDLE_POOL_ALERT")
-            self.assertIn("agent-24", alerts[0]["sent"])
+            self.assertIn("worker-1", alerts[0]["sent"])
             # Debounced immediately on next tick
             self.assertEqual(chains.check_alerts(self.hub), [])
 
-            # Raise HALT on quincy -> nothing dispatches
-            self.hub.s.set_setting("halt", {"active": True, "by": "owner", "at": now(), "reason": "test", "hosts": ["quincy"]})
-            t = chains.add(self.hub, {"pool": "quincy_v100", "name": "blocked-by-halt", "project": "chemistry",
-                                      "agent": "agent-24", "cwd": self.dir, "argv": ["true"]})
+            # Raise HALT on gpu-node -> nothing dispatches
+            self.hub.s.set_setting("halt", {"active": True, "by": "owner", "at": now(), "reason": "test", "hosts": ["gpu-node"]})
+            t = chains.add(self.hub, {"pool": "gpu_v100", "name": "blocked-by-halt", "project": "chemistry",
+                                      "agent": "worker-1", "cwd": self.dir, "argv": ["true"]})
             self.assertEqual(t["state"], "queued")
             self.assertEqual(len(self.submitted), 0)
 
@@ -165,7 +166,7 @@ class ChainTests(unittest.TestCase):
         for method, path in (("GET", "/api/chains"), ("GET", "/api/chains/12"),
                              ("POST", "/api/chains"), ("POST", "/api/chains/12/pause"),
                              ("POST", "/api/chains/12/resume"), ("POST", "/api/chains/12/cancel"),
-                             ("POST", "/api/chains/12/retry"), ("POST", "/api/chains/pools/quincy_v100")):
+                             ("POST", "/api/chains/12/retry"), ("POST", "/api/chains/pools/gpu_v100")):
             self.assertTrue(barrier.agent_may(method, path), f"{method} {path}")
 
 

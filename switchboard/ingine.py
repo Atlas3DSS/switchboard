@@ -222,10 +222,31 @@ def _parse_sse_chunk(obj):
     return delta_text, emerging, items, usage, model
 
 
+def _parse_sse_reasoning(obj):
+    """Extract incremental reasoning/thinking text (delta.reasoning_content / delta.reasoning) from an SSE chunk."""
+    out = []
+    for ch in obj.get("choices") or ():
+        if not isinstance(ch, dict):
+            continue
+        d = ch.get("delta") or ch.get("message") or {}
+        if not isinstance(d, dict):
+            continue
+        rc = d.get("reasoning_content")
+        if rc is None:
+            rc = d.get("reasoning")
+        if isinstance(rc, str) and rc:
+            out.append(rc)
+        elif isinstance(rc, list):
+            for part in rc:
+                if isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"]:
+                    out.append(part["text"])
+    return "".join(out)
+
+
 def stream_chat(url, scope, messages, model=None, persona=None, cancel_event=None,
-                on_delta=None, on_emerging=None, on_item=None, timeout=300):
+                on_delta=None, on_reasoning=None, on_emerging=None, on_item=None, timeout=300):
     """Stream POST /v1/chat/completions from local ingine-serve. Closes socket promptly when cancel_event is set
-    (ingine-serve cancels within 50ms on socket close). Returns {text, model, usage, items, elapsed_s, cancelled}."""
+    (ingine-serve cancels within 50ms on socket close). Returns {text, reasoning, model, usage, items, elapsed_s, cancelled}."""
     body = {"messages": messages, "stream": True}
     if model:
         body["model"] = model
@@ -240,6 +261,7 @@ def stream_chat(url, scope, messages, model=None, persona=None, cancel_event=Non
     t0 = time.monotonic()
     conn, base = _conn_for(url, timeout=timeout)
     full_text = []
+    full_reasoning = []
     collected_items = []
     usage = None
     used_model = model
@@ -274,6 +296,11 @@ def stream_chat(url, scope, messages, model=None, persona=None, cancel_event=Non
         if "text/event-stream" not in ctype:
             raw = resp.read().decode("utf-8", "replace")
             obj = json.loads(raw) if raw.strip() else {}
+            rt = _parse_sse_reasoning(obj)
+            if rt:
+                full_reasoning.append(rt)
+                if on_reasoning:
+                    on_reasoning(rt)
             dt, em, its, usg, mod = _parse_sse_chunk(obj)
             if dt:
                 full_text.append(dt)
@@ -307,6 +334,11 @@ def stream_chat(url, scope, messages, model=None, persona=None, cancel_event=Non
                     obj = json.loads(data)
                 except ValueError:
                     continue
+                rt = _parse_sse_reasoning(obj)
+                if rt:
+                    full_reasoning.append(rt)
+                    if on_reasoning:
+                        on_reasoning(rt)
                 dt, em, its, usg, mod = _parse_sse_chunk(obj)
                 if dt:
                     full_text.append(dt)
@@ -335,6 +367,7 @@ def stream_chat(url, scope, messages, model=None, persona=None, cancel_event=Non
 
     return {
         "text": "".join(full_text),
+        "reasoning": "".join(full_reasoning),
         "model": used_model,
         "usage": usage,
         "items": collected_items,

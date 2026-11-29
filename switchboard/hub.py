@@ -82,7 +82,7 @@ def _shallow_find(root, rel, max_depth=4, max_dirs=400):
         return None
     real_root = os.path.realpath(root)
     home = os.path.realpath(os.path.expanduser("~"))
-    if real_root in ("/", home, "/mnt", "/mnt/storage") or real_root.startswith("/mnt/storage/Box"):
+    if real_root in ("/", home, "/mnt"):
         return None
     want = rel.strip("/")
     if not want:
@@ -1517,9 +1517,11 @@ class Hub:
             if m and self.s.agent(m["to_agent"]):
                 return {"agent": self.agent_view(self.s.agent(m["to_agent"])), "duplicate": True}
         acct = b.get("account") or (self.router_account() or {}).get("name")
+        verified_ctx = memory.verified_state(pid, max_tokens=700, query=task)
+        prompt = f"{verified_ctx}\n\n{task}" if verified_ctx else task
         a = self.create_agent({"project": pid, "cwd": b.get("cwd"), "title": b.get("title") or f"task-{pid}",
                                "model": b.get("model"), "account": acct,
-                               "permission_mode": "auto", "prompt": task, "idem": b.get("idem"),
+                               "permission_mode": "auto", "prompt": prompt, "idem": b.get("idem"),
                                "from": b.get("from") or "owner"})
         self.s.event(a["id"], "system", f"dispatched by {b.get('from') or 'owner'}")
         self.notify(a["id"], f"agent dispatched on {pid} by {b.get('from') or 'owner'}: {task[:160]}",
@@ -1628,32 +1630,51 @@ class Hub:
                 exit_event = (True, payload)
                 cond.notify()
 
-        def send_replay(buf_bytes):
-            replay = terminals.clean_tail(buf_bytes, terminals.BROWSER_REPLAY_MAX)
-            for i in range(0, len(replay), 128 * 1024):
-                sock.send(replay[i:i + 128 * 1024])
+        def send_replay(buf_bytes, max_bytes=terminals.BROWSER_REPLAY_MAX, atomic=False):
+            if not buf_bytes:
+                return
+            if atomic:
+                sock.send(terminals.atomic_replay(buf_bytes, max_bytes))
+                return
+            replay = terminals.clean_tail(buf_bytes, max_bytes)
+            if len(replay) > 4096:
+                sock.send(terminals.SYNC_BEGIN + terminals.strip_sync(replay) + terminals.SYNC_END)
+            else:
+                sock.send(replay)
+
+        stream_filter = terminals.BrowserStreamFilter()
+        RESYNC_COALESCE_S = 0.25
 
         def writer():
             nonlocal pending_chunks, want_resync, exit_event, t
+            wait_s = None
+            last_resync = 0.0
             while not sock.closed:
                 if behind.is_set():
                     sock.abort()
                     return
                 with cond:
-                    if not want_resync and not pending and exit_event is None and not behind.is_set() and not sock.closed:
-                        cond.wait(timeout=1.0)
+                    resync_due = want_resync and (time.monotonic() - last_resync >= RESYNC_COALESCE_S)
+                    if not resync_due and not pending and exit_event is None and not behind.is_set() and not sock.closed:
+                        if want_resync:
+                            rem = max(0.01, RESYNC_COALESCE_S - (time.monotonic() - last_resync))
+                            timeout = min(rem, wait_s) if wait_s is not None else rem
+                        else:
+                            timeout = wait_s if wait_s is not None else 1.0
+                        cond.wait(timeout=timeout)
                     if behind.is_set() or sock.closed:
                         if behind.is_set():
                             sock.abort()
                         return
-                    do_resync = want_resync
+                    now_m = time.monotonic()
+                    do_resync = want_resync and (now_m - last_resync >= RESYNC_COALESCE_S)
                     if do_resync:
                         want_resync = False
                         pending.clear()
                         pending_chunks = 0
                         chunk = None
                         ex = None
-                    elif pending:
+                    elif not want_resync and pending:
                         n = min(len(pending), WS_CHUNK)
                         chunk = bytes(pending[:n])
                         del pending[:n]
@@ -1665,9 +1686,13 @@ class Hub:
                         exit_event = None
                         chunk = None
                     else:
-                        continue
+                        chunk = None
+                        ex = None
                 try:
                     if do_resync:
+                        last_resync = time.monotonic()
+                        stream_filter.reset()
+                        wait_s = None
                         cur_t = self.t.term(aid) or t
                         if cur_t:
                             t = cur_t
@@ -1675,13 +1700,22 @@ class Hub:
                                 snap = bytes(cur_t.buf)
                         else:
                             snap = b""
-                        sock.send(json.dumps({"t": "resync"}))
-                        send_replay(snap)
+                        sock.send(json.dumps({"t": "resync_atomic"}))
+                        send_replay(snap, max_bytes=terminals.RESYNC_REPLAY_MAX, atomic=True)
                         sock.send(status())
                     elif chunk is not None:
-                        sock.send(chunk)
+                        frames, wait_s = stream_filter.feed(chunk, time.monotonic())
+                        for fr in frames:
+                            sock.send(fr)
                     elif ex is not None:
+                        for fr in stream_filter.flush():
+                            sock.send(fr)
+                        wait_s = None
                         sock.send(json.dumps({"t": "exit", "code": ex[1]}))
+                    elif wait_s is not None:
+                        frames, wait_s = stream_filter.poll(time.monotonic())
+                        for fr in frames:
+                            sock.send(fr)
                 except (OSError, ConnectionError):
                     return
 
@@ -1875,10 +1909,10 @@ def make_handler(hub):
                     rem -= len(chunk)
             return None
 
-        def _omni_sse(self, scope):
+        def _omni_sse(self, scope, project=None):
             """Stream live Omni SSE events (delta, emerging, item, status, error, done) to the browser."""
             import queue as _q
-            q = hub.omni.subscribe(scope)
+            q = hub.omni.subscribe(scope, project=project)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
@@ -2224,10 +2258,12 @@ def make_handler(hub):
                 if path == "/api/omni/health":
                     return 200, ingine.health(hub.s, force=bool(qs.get("refresh")))
                 if path == "/api/omni/state":
-                    return 200, hub.omni.state(qs.get("agent") or omni.GLOBAL_SCOPE,
-                                               limit=min(int(qs.get("limit", 60)), 200))
+                    return 200, hub.omni.state(qs.get("scope") or qs.get("agent") or omni.GLOBAL_SCOPE,
+                                               limit=min(int(qs.get("limit", 60)), 200),
+                                               project=qs.get("project") or None)
                 if path == "/api/omni/stream":
-                    return self._omni_sse(qs.get("agent") or omni.GLOBAL_SCOPE)
+                    return self._omni_sse(qs.get("scope") or qs.get("agent") or omni.GLOBAL_SCOPE,
+                                          project=qs.get("project") or None)
                 m = re.fullmatch(r"/api/ledger/([\w.-]+)", path)
                 if m:
                     scope = m.group(1)
@@ -2608,8 +2644,11 @@ def make_handler(hub):
                         if me_ag and not barrier.unlimited(me_ag["project"]) and scope not in (me_ag["project"], me_ag["id"]):
                             raise PermissionError(f"agent {me_ag['id']} may only propose to ledger scope {me_ag['project']!r}")
                     allow_assert = bool(b.get("allow_host_assert")) and self.owner_at_keys and not self.viewer
-                    return 200, claims.verify_proposal(hub, scope, b, actor=actor or caller_id,
-                                                       allow_host_assert=allow_assert)
+                    res = claims.verify_proposal(hub, scope, b, actor=actor or caller_id,
+                                                 allow_host_assert=allow_assert)
+                    if res.get("ok"):
+                        hub.omni.emit_ledger_update(scope)
+                    return 200, res
                 m = re.fullmatch(r"/api/ledger/([\w.-]+)/revoke", path)  # owner-only: monotonic revoke
                 if m:
                     scope = m.group(1)
@@ -2618,6 +2657,7 @@ def make_handler(hub):
                         raise ValueError("entry_id is required")
                     rec = ledger.revoke_entry(scope, tid, reason=b.get("reason") or "",
                                               actor=self.viewer or b.get("from") or "owner")
+                    hub.omni.emit_ledger_update(scope, entry=rec)
                     return 200, {"ok": True, "entry": rec, "chain": ledger.verify_chain(scope)}
                 if path == "/api/branches":
                     caller_id = self.viewer or b.get("from") or "owner"
@@ -2625,7 +2665,7 @@ def make_handler(hub):
                     scope = (b.get("scope") or (me_ag["project"] if me_ag else None) or omni.GLOBAL_SCOPE).strip()
                     if self.viewer and me_ag and not barrier.unlimited(me_ag["project"]) and scope not in (me_ag["project"], me_ag["id"]):
                         raise PermissionError(f"agent {me_ag['id']} may only run branches in project {me_ag['project']!r}")
-                    return 200, branches.run_branch_search(
+                    res = branches.run_branch_search(
                         hub,
                         scope,
                         b.get("task") or "",
@@ -2638,7 +2678,12 @@ def make_handler(hub):
                         actor=caller_id,
                         tags=b.get("tags") or [],
                         timeout_s=int(b.get("timeout_s") or 60),
+                        on_stage=lambda info: hub.omni.emit_branch_update(scope, info),
                     )
+                    hub.omni.emit_branch_update(scope, {**res, "state": "done" if res.get("ok") else "failed"})
+                    if (res.get("commit") or {}).get("ok"):
+                        hub.omni.emit_ledger_update(scope)
+                    return 200, res
                 if path == "/api/trust/require":  # owner: tick or untick an agent's attest box
                     a = hub.s.agent(b.get("agent") or "")
                     if not a or a.get("gone"):

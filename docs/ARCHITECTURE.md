@@ -32,11 +32,14 @@ browser ──HTTP/WebSocket──▶ hub (hub.py) ──unix socket──▶ pt
 | `fleet.py` | broadcast and wrap-up to every running agent, the executive brief, the master work queue |
 | `inbox.py` | the owner's inbox: open decisions and needs per project |
 | `hosts.py`, `probe.py`, `jobs.py`, `placers.py` | the fleet: host inventory, HALT, `sb run` jobs and placement (see [FLEET.md](FLEET.md)) |
+| `queues.py`, `chains.py`, `vast.py` | per-project durable work queue (`sb queue`), sequential/soak pool chaining (`sb chain`), and cloud GPU rental slots (`sb vast`) |
+| `autopilot.py` | autonomous fleet supervisor: deterministic result ledger, runaway guards, and optional local-model escalation |
+| `omni.py`, `ingine.py` | Zero-Chrome Prompt Mode (`Ctrl+F10`), SSE turn streaming across local `atlas-ingine` and API agents, and media storage |
 | `boardwatch.py`, `leasedecay.py` | optional, with a GPU workboard: page when a host's cards go stale, and release leases that sit idle |
 | `memory.py` | project memory: an outline per ended conversation and a short running record, each line citing its source |
 | `retention.py` | what the hub keeps and for how long; one sweep at start and every few hours |
-| `autoclear.py` | clears a Claude, Codex or Antigravity agent's context at a natural pause once it passes its model's limit, instead of compacting |
-| `handoff.py`, `accounts.py` | moves a Claude agent to another account before (or when) its account runs out; limits come from an optional usage cache |
+| `autoclear.py` | clears a Claude or Codex agent's context at a natural pause once it passes its model's limit, rehydrating from the Verified Ledger |
+| `handoff.py`, `accounts.py` | moves a Claude or Antigravity agent to another account before (or when) its account runs out, carrying over Verified Ledger state on fresh sessions |
 | `helpers.py` | temporary helpers: one narrow task on a smaller model, with a deadline |
 | `nodes.py` | the same seats on every project (lead, architect, tasker, janitor), the lead / illustrator / architect marks the owner pins on agents, and the project wiki |
 | `insights.py`, `trace.py`, `team.py` | the Insights page, one agent's context view, a project's team view |

@@ -16,7 +16,7 @@ import shutil
 import threading
 import time
 
-from . import hosts, inbox, ingine, ledger, shared
+from . import branches, claims, discovery, hosts, inbox, ingine, ledger, shared, transcript
 from .store import epoch, new_id, now, upload_path
 
 GLOBAL_SCOPE = "omni"
@@ -36,8 +36,9 @@ def installed_apps():
     global _installed_cache
     if _installed_cache is not None:
         return dict(_installed_cache)
+    ws_root = os.path.expanduser(os.environ.get("SB_WORKSPACE", "~/workspace"))
     out = {
-        "blender": bool(shutil.which("blender") or os.path.exists(os.path.expanduser("~/dev_genius/blender"))),
+        "blender": bool(shutil.which("blender") or os.path.exists(os.path.join(ws_root, "blender"))),
         "godot": bool(shutil.which("godot") or shutil.which("godot4")),
         "dragonfruit": bool(shutil.which("dragonfruit")),
     }
@@ -207,15 +208,17 @@ class OmniBus:
         self.hub = hub
         self.lock = threading.Lock()
         self.subs = {}  # scope -> set of Queue
+        self.sub_projects = {}  # Queue -> project filter (or None)
         self.active = {}  # scope -> {"cancel": Event, "word": str, "started_at": float, "item_id": str}
         self.watches = {}  # msg_id -> {"scope": str, "agent": str, "item_id": str, "channel": str, "label": str}
         ingine.ingine_dir()
         ingine.media_root()
 
-    def subscribe(self, scope=GLOBAL_SCOPE):
+    def subscribe(self, scope=GLOBAL_SCOPE, project=None):
         q = queue.Queue(maxsize=256)
         with self.lock:
             self.subs.setdefault(scope, set()).add(q)
+            self.sub_projects[q] = project or None
         return q
 
     def unsubscribe(self, scope, q):
@@ -223,11 +226,16 @@ class OmniBus:
             s = self.subs.get(scope)
             if s:
                 s.discard(q)
+            self.sub_projects.pop(q, None)
 
-    def emit(self, scope, event, data):
+    def emit(self, scope, event, data, project=None):
         payload = {"event": event, "data": data, "ts": now()}
         with self.lock:
-            targets = list(self.subs.get(scope) or ())
+            raw_targets = list(self.subs.get(scope) or ())
+            if project:
+                targets = [q for q in raw_targets if self.sub_projects.get(q) in (None, project)]
+            else:
+                targets = raw_targets
         for q in targets:
             try:
                 q.put_nowait(payload)
@@ -235,7 +243,7 @@ class OmniBus:
                 try:
                     q.get_nowait()
                     q.put_nowait(payload)
-                except queue.Empty:
+                except (queue.Empty, queue.Full):
                     pass
 
     def status_of(self, scope=GLOBAL_SCOPE):
@@ -248,18 +256,50 @@ class OmniBus:
         return {"state": "ready" if h["ok"] else "offline", "word": "ready" if h["ok"] else "not connected",
                 "elapsed_s": 0, "item_id": None}
 
-    def state(self, scope=GLOBAL_SCOPE, limit=60):
+    def state(self, scope=GLOBAL_SCOPE, limit=60, project=None):
         sid = _scope_session_id(self.hub, scope)
         path = ingine.path_for(sid)
         chat = ingine.read_chat(path, limit=limit) if path else {"entries": [], "before": None, "latest": None}
         h = ingine.health(self.hub.s)
         st = self.status_of(scope)
         halt = self.hub.s.setting("halt") or None
+        # Merge host control plane ledger state (preferring active project scope when it has verified entries).
+        # Verify every scope that contributes entries to the strip so a broken chain in either scope is flagged.
+        ledger_scope = scope
+        if project and project != scope and ledger.read_entries(project, limit=1):
+            ledger_scope = project
+        entries = ledger.read_entries(ledger_scope, limit=80)
+        chain = ledger.verify_chain(ledger_scope)
+        if ledger_scope != scope:
+            own = ledger.read_entries(scope, limit=40)
+            if own:
+                entries = sorted(entries + own, key=lambda r: r.get("created_at") or "")[-80:]
+                own_chain = ledger.verify_chain(scope)
+                chain = {
+                    "ok": bool(chain["ok"] and own_chain["ok"]),
+                    "count": int(chain["count"]) + int(own_chain["count"]),
+                    "head_seq": chain["head_seq"],
+                    "head_hash": chain["head_hash"],
+                    "errors": list(chain.get("errors") or []) + list(own_chain.get("errors") or []),
+                }
+        mstate = ledger.materialized_state(ledger_scope)
+        branch_scope = project if (project and project != GLOBAL_SCOPE) else None
+        recent_branches = branches.list_searches(limit=6, scope=branch_scope)
         return {
             "scope": scope,
             "session_id": sid,
             "entries": chat["entries"],
-            "ledger": read_ledger(scope),
+            "ledger": entries,
+            "ledger_scope": ledger_scope,
+            "ledger_chain": {
+                "ok": chain["ok"],
+                "count": chain["count"],
+                "head_seq": chain["head_seq"],
+                "head_hash": chain["head_hash"],
+            },
+            "ledger_counts": {k: len(mstate[k]) for k in ("facts", "constraints", "artifacts", "verdicts",
+                                                          "blockers", "winners", "repairs", "observations")},
+            "branches": recent_branches,
             "engine": h,
             "status": st,
             "needs_you": _needs_you(self.hub) if scope == GLOBAL_SCOPE else None,
@@ -267,6 +307,33 @@ class OmniBus:
             "jobs": _active_jobs(self.hub) if scope == GLOBAL_SCOPE else [],
             "installed_apps": installed_apps(),
         }
+
+    def emit_ledger_update(self, scope, entry=None):
+        """Broadcast Verified Ledger chain head + new entry to matching scope/project subscribers only."""
+        chain = ledger.verify_chain(scope)
+        mstate = ledger.materialized_state(scope)
+        payload = {
+            "scope": scope,
+            "entry": entry,
+            "chain": {
+                "ok": chain["ok"],
+                "count": chain["count"],
+                "head_seq": chain["head_seq"],
+                "head_hash": chain["head_hash"],
+            },
+            "counts": {k: len(mstate[k]) for k in ("facts", "constraints", "artifacts", "verdicts",
+                                                   "blockers", "winners", "repairs", "observations")},
+            "entries": ledger.read_entries(scope, limit=40),
+        }
+        self.emit(scope, "ledger", payload)
+        if scope != GLOBAL_SCOPE:
+            self.emit(GLOBAL_SCOPE, "ledger", payload, project=scope)
+
+    def emit_branch_update(self, scope, info):
+        """Broadcast live fractal 5->3->2->1 branch progress or completion to matching scope/project subscribers."""
+        self.emit(scope, "branch", info)
+        if scope != GLOBAL_SCOPE:
+            self.emit(GLOBAL_SCOPE, "branch", info, project=scope)
 
     def cancel(self, scope=GLOBAL_SCOPE):
         with self.lock:
@@ -352,8 +419,13 @@ class OmniBus:
             self.watches[mid] = {
                 "scope": scope, "sid": sid, "agent": target_aid, "item_id": item_id,
                 "channel": channel, "label": label[:120], "started_at": time.time(),
+                "last_stream_text": "", "last_state": "queued",
+                "baseline_text": ((self.hub.s.agent(target_aid) or {}).get("last_text") or "").strip(),
             }
-        self.emit(scope, "status", {"state": "working", "word": "routing", "agent": target_aid, "item_id": item_id})
+        ag = self.hub.s.agent(target_aid) or {}
+        prov = ag.get("provider") or "agent"
+        self.emit(scope, "status", {"state": "working", "word": f"{target_aid} ({prov})", "agent": target_aid,
+                                    "provider": prov, "item_id": item_id})
         return {"ok": True, "routed_to": target_aid, "message_id": mid, "item_id": item_id, "scope": scope}
 
     def poll_watches(self):
@@ -387,7 +459,7 @@ class OmniBus:
             else:
                 self.hub.s.x("UPDATE messages SET state='done', finished_at=? WHERE id=?", (now(), m["id"]))
 
-        # 2. Mirror replies from Switchboard project leads back onto Prompt Mode canvas
+        # 2. Stream live progress and mirror replies from API/CLI Switchboard agents back onto Prompt Mode canvas
         with self.lock:
             items = list(self.watches.items())
         if not items:
@@ -398,13 +470,51 @@ class OmniBus:
                 with self.lock:
                     self.watches.pop(mid, None)
                 continue
+            ag = self.hub.s.agent(w["agent"]) or {}
+            prov = ag.get("provider") or "agent"
+            if m["state"] in ("queued", "delivering", "delivered"):
+                # Live incremental streaming for API agents (Claude, Codex, Antigravity/Gemini, built-in API)
+                live_text = ""
+                if m["state"] == "delivered":
+                    try:
+                        p = discovery.transcript_path(prov, ag.get("session_id"), ag.get("account"))
+                        if p and os.path.exists(p):
+                            t_txt, t_ts = transcript.last_reply(p, prov)
+                            if t_txt and (not t_ts or epoch(t_ts) >= w["started_at"] - 2):
+                                live_text = t_txt.strip()
+                    except Exception:
+                        live_text = ""
+                    if not live_text:
+                        cand = (ag.get("last_text") or "").strip()
+                        if cand and cand != w.get("baseline_text"):
+                            live_text = cand
+                prev = w.get("last_stream_text") or ""
+                if live_text and live_text != prev:
+                    chunk = live_text[len(prev):] if live_text.startswith(prev) else live_text
+                    if chunk:
+                        w["last_stream_text"] = live_text
+                        self.emit(w["scope"], "delta", {
+                            "item_id": w["item_id"],
+                            "agent": w["agent"],
+                            "provider": prov,
+                            "text": chunk,
+                            "replace": not live_text.startswith(prev),
+                        })
+                if m["state"] != w.get("last_state"):
+                    w["last_state"] = m["state"]
+                    word = {"queued": f"queued · {w['agent']}", "delivering": f"delivering · {w['agent']}",
+                            "delivered": f"writing · {w['agent']}"}[m["state"]]
+                    self.emit(w["scope"], "status", {
+                        "state": "working", "word": word, "agent": w["agent"], "provider": prov,
+                        "elapsed_s": round(time.time() - w["started_at"], 1), "item_id": w["item_id"],
+                    })
+                continue
             if m["state"] in ("done", "failed", "interrupted"):
                 with self.lock:
                     self.watches.pop(mid, None)
                 reply = (m.get("reply") or "").strip()
                 if not reply and m["state"] == "done":
-                    a = self.hub.s.agent(w["agent"])
-                    reply = (a.get("last_text") or "").strip() if a else ""
+                    reply = (ag.get("last_text") or "").strip()
                 if not reply and m["state"] != "done":
                     self.emit(w["scope"], "error", {"item_id": w["item_id"],
                                                     "error": m.get("error") or f"{w['agent']} did not complete the request."})
@@ -412,17 +522,44 @@ class OmniBus:
                     continue
                 canvas_items = _extract_code_or_text_items(reply or f"({w['agent']} finished with no text reply)")
                 elapsed = round(time.time() - w["started_at"], 2)
+                # Detect active (non-revoked) host-issued vl-* or att-* receipts cited in the agent's reply.
+                # Marks 'cited' (a receipt was cited), never 'verified' (the hub did not verify the prose itself).
+                receipt_id = None
+                verification = "unverified"
+                proj = ag.get("project") or w["scope"]
+                vl_hits = claims.VL_RECEIPT.findall(reply)
+                if vl_hits:
+                    rows = ledger.read_entries(proj)
+                    revoked_ids = {e.get("revokes") for e in rows if e.get("revokes")}
+                    known = {
+                        (e.get("receipt_id") or e.get("id"))
+                        for e in rows
+                        if e.get("id") not in revoked_ids
+                        and (e.get("entry_type") or "").lower() != "revoke"
+                        and str(e.get("verification") or "").lower() in ledger.VERIFIED_STATES
+                    }
+                    receipt_id = next((r for r in vl_hits if r in known), None)
+                    if receipt_id:
+                        verification = "cited"
+                if not receipt_id and ag:
+                    att = claims.receipt(self.hub.s, ag, reply)
+                    if att:
+                        receipt_id = att
+                        verification = "cited"
                 cp = append_ledger(w["scope"], w["label"], w["item_id"], item_type="text",
-                                   agent=w["agent"], channel=w["channel"], verification="unverified",
-                                   metrics={"elapsed_s": elapsed})
+                                   agent=w["agent"], channel=w["channel"], verification=verification,
+                                   metrics={"elapsed_s": elapsed, "provider": prov}, receipt_id=receipt_id)
                 rec = ingine.append_record(w["sid"], {
-                    "role": "assistant", "agent": w["agent"], "text": reply, "items": canvas_items,
-                    "metrics": {"elapsed_s": elapsed}, "checkpoint": cp,
+                    "role": "assistant", "agent": w["agent"], "provider": prov, "text": reply, "items": canvas_items,
+                    "metrics": {"elapsed_s": elapsed, "provider": prov}, "checkpoint": cp,
+                    "receipt_id": receipt_id, "verification": verification,
                 })
                 self.emit(w["scope"], "item", {
-                    "item_id": w["item_id"], "agent": w["agent"], "text": reply, "items": canvas_items,
-                    "metrics": {"elapsed_s": elapsed}, "checkpoint": cp, "ts": rec["ts"],
+                    "item_id": w["item_id"], "agent": w["agent"], "provider": prov, "text": reply, "items": canvas_items,
+                    "metrics": {"elapsed_s": elapsed, "provider": prov}, "checkpoint": cp,
+                    "receipt_id": receipt_id, "verification": verification, "ts": rec["ts"],
                 })
+                self.emit_ledger_update(w["scope"], entry=cp)
                 self.emit(w["scope"], "done", {"item_id": w["item_id"], "agent": w["agent"]})
                 self.emit(w["scope"], "status", self.status_of(w["scope"]))
 
@@ -472,8 +609,8 @@ class OmniBus:
         h = ingine.health(self.hub.s)
         if not h["ok"]:
             if scope == GLOBAL_SCOPE:
-                # Owner Decision #3: 1-line notice if local media generation requested while offline;
-                # otherwise seamlessly route coding/ops prompts to Switchboard lead!
+                # 1-line notice if local media generation is requested while offline;
+                # otherwise route coding/ops prompts to the Switchboard project lead.
                 if MEDIA_REQUEST_RE.search(text):
                     msg = f"Local media generation is offline right now (ingine-serve at {h['url']} is not running; GPUs may be busy)."
                     rec = ingine.append_record(sid, {"role": "assistant", "agent": "atlas-ingine", "text": msg,
@@ -512,15 +649,43 @@ class OmniBus:
 
         def run():
             try:
+                phase = {"word": word}
+
+                def _set_word(next_word):
+                    if phase["word"] == next_word:
+                        return
+                    phase["word"] = next_word
+                    with self.lock:
+                        act = self.active.get(scope)
+                        if act:
+                            act["word"] = next_word
+                            el = round(time.time() - act["started_at"], 1)
+                        else:
+                            el = 0
+                    self.emit(scope, "status", {"state": "working", "word": next_word, "elapsed_s": el, "item_id": item_id})
+
+                def on_reasoning(chunk):
+                    _set_word("thinking")
+                    self.emit(scope, "reasoning", {
+                        "item_id": item_id,
+                        "agent": (scope if scope != GLOBAL_SCOPE else "atlas-ingine"),
+                        "text": chunk,
+                    })
+
                 def on_delta(chunk):
-                    self.emit(scope, "delta", {"item_id": item_id, "text": chunk})
+                    _set_word("writing")
+                    self.emit(scope, "delta", {
+                        "item_id": item_id,
+                        "agent": (scope if scope != GLOBAL_SCOPE else "atlas-ingine"),
+                        "text": chunk,
+                    })
 
                 def on_emerging(em):
                     self.emit(scope, "emerging", em)
 
                 res = ingine.stream_chat(
                     url, scope, msgs, model=use_model, persona=persona, cancel_event=cancel_ev,
-                    on_delta=on_delta, on_emerging=on_emerging,
+                    on_delta=on_delta, on_reasoning=on_reasoning, on_emerging=on_emerging,
                 )
                 if res["cancelled"]:
                     self.emit(scope, "error", {"item_id": item_id, "error": "Cancelled."})
@@ -533,11 +698,13 @@ class OmniBus:
                 cp = append_ledger(scope, text[:120] or "multimodal reply", item_id, item_type=primary_type,
                                    agent=(scope if scope != GLOBAL_SCOPE else "atlas-ingine"),
                                    channel=channel, verification="unverified", metrics=metrics)
+                reasoning_txt = (res.get("reasoning") or "").strip()
                 rec = ingine.append_record(sid, {
                     "role": "assistant",
                     "agent": (scope if scope != GLOBAL_SCOPE else "atlas-ingine"),
                     "model": res["model"],
                     "text": res["text"],
+                    "reasoning": reasoning_txt or None,
                     "items": canvas_items,
                     "metrics": metrics,
                     "checkpoint": cp,
@@ -558,6 +725,7 @@ class OmniBus:
                     "agent": (scope if scope != GLOBAL_SCOPE else "atlas-ingine"),
                     "model": res["model"],
                     "text": res["text"],
+                    "reasoning": reasoning_txt or None,
                     "items": canvas_items,
                     "metrics": metrics,
                     "checkpoint": cp,

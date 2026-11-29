@@ -1,6 +1,6 @@
 /* Atlas Omni Prompt Mode (Ctrl+F10) & native atlas-ingine multimodal panes for Switchboard.
  * Plain vanilla JS, no build step, zero innerHTML on untrusted text, zero window.alert/confirm/prompt.
- * Aligns with /mnt/storage/atlas_creative_ui/atlas_ui_schema.json (atlas-creative-ui/v1.1):
+ * Aligns with atlas_ui_schema.json (atlas-creative-ui/v1.1):
  *   - Zero chrome at rest in Prompt Mode: pure #0A0B0C canvas + Omni Input bar only.
  *   - Reveal corner (top-right, 56px, 300ms dwell / 900ms linger) for "all tools" toggle.
  *   - Reveal edge (bottom, 6px, 300ms dwell / 900ms linger) or L key for Verified Ledger strip.
@@ -51,11 +51,13 @@
 
   function matchesModeKey(ev) {
     const spec = parseKeySpec(lsGet(LS_KEY) || DEFAULT_KEY);
+    const key = String(ev.key || '').toLowerCase();
+    const code = String(ev.code || '').toLowerCase();
     return !!ev.ctrlKey === spec.ctrl
       && !!ev.altKey === spec.alt
       && !!ev.shiftKey === spec.shift
       && !!ev.metaKey === spec.meta
-      && String(ev.key || '').toLowerCase() === spec.key;
+      && (key === spec.key || code === spec.key);
   }
 
   function safeContentType(raw) {
@@ -188,6 +190,7 @@
     let mounted = false;
     let activeStream = null; // { item_id, el, textEl, text }
     const emergingNodes = new Map(); // item_id -> { wrap, img, label }
+    const branchNodes = new Map(); // search_id -> { wrap, meta, badge }
     const refs = []; // staged attachments: { id, url, name, media_type }
     let currentNeeds = null;
     let currentHalt = null;
@@ -444,25 +447,93 @@
       canvas.append(node);
     }
 
+    function makeReasoningNode(text, isOpen, summaryText) {
+      const sum = el('summary', { text: summaryText || (isOpen ? 'Thinking…' : 'Thought') });
+      const body = el('div', { class: 'omni-think-body', text: text || '' });
+      const det = el('details', { class: 'omni-think', open: !!isOpen }, sum, body);
+      return { det, sum, body };
+    }
+
     function appendAssistantTurn(entry) {
       const items = Array.isArray(entry.items) && entry.items.length
         ? entry.items
         : (entry.text ? [{ type: 'text', text: entry.text }] : []);
-      if (!items.length) return;
-      const who = entry.agent ? el('div', { class: 'omni-who', text: entry.agent }) : null;
-      const wrap = el('div', { class: 'omni-turn' }, who, ...items.map(renderCanvasItem));
+      if (!items.length && !entry.reasoning) return;
+      const rcpt = entry.receipt_id || (entry.checkpoint && entry.checkpoint.receipt_id) || '';
+      const who = entry.agent
+        ? el('div', { class: 'omni-who' },
+          el('span', { text: entry.agent }),
+          rcpt ? el('code', { class: 'omni-who-rcpt', text: 'cites ' + rcpt, title: 'Reply cites host receipt ' + rcpt }) : null,
+        )
+        : null;
+      const thinkEl = entry.reasoning ? makeReasoningNode(entry.reasoning, false, 'Thought').det : null;
+      const wrap = el('div', { class: 'omni-turn' }, who, thinkEl, ...items.map(renderCanvasItem));
       canvas.append(wrap);
     }
 
-    function handleDelta(d) {
-      if (!activeStream || activeStream.item_id !== d.item_id) {
+    function ensureActiveStream(itemId, whoLabel) {
+      if (!activeStream || activeStream.item_id !== itemId) {
         const textEl = el('div', { class: 'omni-prose omni-streaming' });
-        const wrap = el('div', { class: 'omni-turn' }, el('div', { class: 'omni-who', text: scope === 'omni' ? 'atlas-ingine' : scope }), textEl);
+        const wrap = el('div', { class: 'omni-turn' }, el('div', { class: 'omni-who', text: whoLabel }), textEl);
         canvas.append(wrap);
-        activeStream = { item_id: d.item_id, el: wrap, textEl, text: '' };
+        activeStream = { item_id: itemId, el: wrap, textEl, text: '', think: null, reasoning: '' };
       }
-      activeStream.text += d.text || '';
-      activeStream.textEl.textContent = activeStream.text;
+      return activeStream;
+    }
+
+    function handleReasoning(d) {
+      const whoLabel = d.agent || (scope === 'omni' ? 'atlas-ingine' : scope);
+      const st = ensureActiveStream(d.item_id, whoLabel);
+      if (!st.think) {
+        st.think = makeReasoningNode('', true, 'Thinking…');
+        st.el.insertBefore(st.think.det, st.textEl);
+      }
+      st.reasoning = d.replace ? (d.text || '') : (st.reasoning + (d.text || ''));
+      st.think.body.textContent = st.reasoning;
+      scrollBottom();
+    }
+
+    function handleDelta(d) {
+      const whoLabel = d.agent || (scope === 'omni' ? 'atlas-ingine' : scope);
+      const st = ensureActiveStream(d.item_id, whoLabel);
+      if (st.think && st.think.det.open) {
+        st.think.det.open = false;
+        st.think.sum.textContent = 'Thought';
+      }
+      st.text = d.replace ? (d.text || '') : (st.text + (d.text || ''));
+      st.textEl.textContent = st.text;
+      scrollBottom();
+    }
+
+    function handleBranch(b) {
+      if (!b || !b.id) return;
+      const proj = getProject();
+      if (proj && b.scope && b.scope !== proj && b.scope !== scope) return;
+      let rec = branchNodes.get(b.id);
+      if (!rec) {
+        const badge = el('b', { class: 'omni-branch-badge' });
+        const meta = el('span', { class: 'omni-branch-meta' });
+        const card = el('div', { class: 'omni-branch-card' }, badge, meta);
+        const wrap = el('div', { class: 'omni-turn' },
+          el('div', { class: 'omni-who', text: `branch search · ${b.scope || scope}` }),
+          card,
+        );
+        canvas.append(wrap);
+        rec = { wrap, badge, meta };
+        branchNodes.set(b.id, rec);
+      }
+      const plan = Array.isArray(b.stages_plan) ? b.stages_plan.join('->') : '5->3->2->1';
+      if (b.state === 'running') {
+        rec.badge.textContent = `${plan} · stage ${b.stage}/${b.total_stages}`;
+        const best = b.best_score != null ? ` · best ${Number(b.best_score).toFixed(2)}` : '';
+        rec.meta.textContent = `${b.passing || 0}/${b.width} passing${best} · prefix ${(b.prefix_sha256 || '').slice(0, 8)}`;
+      } else {
+        const rcpt = b.commit && b.commit.receipt ? ` · ${b.commit.receipt}` : '';
+        const win = b.winner ? `winner ${b.winner.branch_id} (score ${Number(b.winner.score).toFixed(2)})` : 'no passing branch';
+        rec.badge.textContent = `${plan} · ${b.ok ? 'COMMITTED' : 'FAILED'}${rcpt}`;
+        rec.meta.textContent = `${win} · ${b.task || ''}`;
+      }
+      if (opts.onBranchUpdate) opts.onBranchUpdate(b);
       scrollBottom();
     }
 
@@ -499,6 +570,7 @@
       if (!st) return;
       canvas.replaceChildren();
       activeStream = null;
+      branchNodes.clear();
       clearEmerging();
       for (const e of st.entries || []) {
         if (e.role === 'user') appendUserTurn(e);
@@ -509,13 +581,15 @@
       currentStatus = st.status || { state: 'ready', word: 'ready', elapsed_s: 0 };
       setWorkingTick(currentStatus.state === 'working', currentStatus.word, currentStatus.elapsed_s);
       syncBarState();
-      if (opts.onLedger) opts.onLedger(st.ledger || []);
+      if (opts.onLedger) opts.onLedger(st.ledger || [], st.ledger_chain || null, st.branches || [], st.ledger_scope || scope);
       scrollBottom();
     }
 
     async function refreshState() {
       try {
-        const st = await omniFetch('GET', `/omni/state?scope=${encodeURIComponent(scope)}`);
+        const proj = getProject();
+        const qs = `scope=${encodeURIComponent(scope)}` + (proj ? `&project=${encodeURIComponent(proj)}` : '');
+        const st = await omniFetch('GET', `/omni/state?${qs}`);
         applyState(st);
       } catch (err) {
         if (mounted) showNotice('Could not reach Switchboard hub: ' + err.message, true);
@@ -525,7 +599,9 @@
     function connectStream() {
       disconnectStream();
       if (!mounted) return;
-      es = new EventSource(`/api/omni/stream?scope=${encodeURIComponent(scope)}`);
+      const proj = getProject();
+      const qs = `scope=${encodeURIComponent(scope)}` + (proj ? `&project=${encodeURIComponent(proj)}` : '');
+      es = new EventSource(`/api/omni/stream?${qs}`);
       const onEv = (name, fn) => es.addEventListener(name, (ev) => {
         let d = null;
         try { d = JSON.parse(ev.data); } catch (e) { return; }
@@ -535,8 +611,16 @@
         appendUserTurn(d);
         scrollBottom();
       });
+      onEv('reasoning', handleReasoning);
       onEv('delta', handleDelta);
       onEv('emerging', handleEmerging);
+      onEv('branch', handleBranch);
+      onEv('ledger', (d) => {
+        if (!opts.onLedger || !d) return;
+        const curProj = getProject();
+        if (curProj && d.scope && d.scope !== curProj && d.scope !== scope) return;
+        opts.onLedger(d.entries || null, d.chain || null, null, d.scope || null);
+      });
       onEv('item', (d) => {
         if (activeStream && (!d.item_id || activeStream.item_id === d.item_id)) {
           activeStream.el.remove();
@@ -745,7 +829,11 @@
 
     let mode = 'power_user';
     let ledgerItems = [];
+    let ledgerChain = null;
+    let ledgerScope = 'omni';
+    let branchItems = [];
     let ledgerPinned = false;
+    let prevFocus = null;
     let cornerDwell = null, cornerLinger = null;
     let edgeDwell = null, edgeLinger = null;
 
@@ -764,25 +852,52 @@
     const cornerZone = el('div', { class: 'omni-corner', id: 'omni-corner', 'aria-hidden': 'true' });
 
     // Bottom 6px reveal edge -> slides up monotonic Verified Ledger strip (also toggled by L or "show my history")
+    const ledgerChainBadge = el('span', { class: 'omni-ledger-chain', id: 'omni-ledger-chain' });
     const ledgerList = el('div', { class: 'omni-ledger-list' });
     const ledgerStrip = el('div', { class: 'omni-ledger', id: 'omni-ledger', role: 'region', 'aria-label': 'Verified Ledger' },
-      el('span', { class: 'omni-ledger-head', text: 'Ledger' }),
+      el('span', { class: 'omni-ledger-head', text: 'Verified Ledger' }),
+      ledgerChainBadge,
       ledgerList,
     );
     const edgeZone = el('div', { class: 'omni-edge', id: 'omni-edge', 'aria-hidden': 'true' });
 
     function renderLedger() {
       ledgerList.replaceChildren();
-      if (!ledgerItems.length) {
-        ledgerList.append(el('span', { class: 'omni-ledger-empty', text: 'No checkpoints yet.' }));
+      if (ledgerChain) {
+        const ok = ledgerChain.ok !== false;
+        const head = String(ledgerChain.head_hash || '').slice(0, 8);
+        ledgerChainBadge.textContent = `${ledgerScope} · SHA-256 ${ok ? 'OK' : 'TAMPERED'} #${ledgerChain.head_seq || 0}${head ? ' ' + head : ''}`;
+        ledgerChainBadge.className = 'omni-ledger-chain ' + (ok ? 'ok' : 'bad');
+      } else {
+        ledgerChainBadge.textContent = '';
+      }
+      if (!ledgerItems.length && !branchItems.length) {
+        ledgerList.append(el('span', { class: 'omni-ledger-empty', text: 'No verified entries yet.' }));
         return;
       }
+      for (const b of branchItems.slice(0, 4)) {
+        const plan = Array.isArray(b.stages_plan) ? b.stages_plan.join('->') : '5->3->2->1';
+        const win = b.winner ? `${Number(b.winner.score).toFixed(2)}` : (b.state === 'running' ? `s${b.stage}/${b.total_stages}` : 'fail');
+        const mark = el('span', { class: 'omni-lmark ' + (b.ok ? 'v-verified' : (b.state === 'running' ? 'v-unverified' : 'v-failed')) });
+        ledgerList.append(el('span', { class: 'omni-litem omni-lbranch', title: `${b.id}: ${b.task || ''}` },
+          mark,
+          el('b', { text: plan }),
+          el('span', { text: win }),
+          el('small', { text: (b.id || '').slice(0, 12) }),
+        ));
+      }
       for (const cp of ledgerItems.slice(-24)) {
-        const mark = el('span', { class: 'omni-lmark v-' + (cp.verification || 'unverified') });
-        ledgerList.append(el('span', { class: 'omni-litem', title: `${cp.label} (${cp.created_at || ''})` },
+        const ver = cp.verification || 'unverified';
+        const verLabel = ver === 'cited' ? 'cites a receipt' : ver;
+        const mark = el('span', { class: 'omni-lmark v-' + ver, title: verLabel });
+        const typ = cp.entry_type && cp.entry_type !== 'checkpoint' ? cp.entry_type : '';
+        const rcpt = cp.receipt_id || '';
+        ledgerList.append(el('span', { class: 'omni-litem', title: `${cp.label || cp.key || ''} · ${verLabel} (${cp.created_at || ''})` },
           mark,
           el('b', { text: '#' + cp.sequence }),
-          el('span', { text: cp.label || 'checkpoint' }),
+          typ ? el('span', { class: 'omni-ltype', text: typ }) : null,
+          el('span', { text: cp.label || cp.key || 'checkpoint' }),
+          rcpt ? el('code', { class: 'omni-lrcpt', text: ver === 'cited' ? 'cites ' + rcpt : rcpt }) : null,
           el('small', { text: fmtTimeShort(cp.created_at) }),
         ));
       }
@@ -846,8 +961,29 @@
       isShell: true,
       getProject: opts.getProject || (() => 'switchboard'),
       onStatusChange: updateStatusPill,
-      onLedger: (rows) => { ledgerItems = rows || []; renderLedger(); },
+      onLedger: (rows, chain, brs, lscope) => {
+        const curProj = (opts.getProject ? opts.getProject() : 'switchboard') || '';
+        if (brs === null && lscope === 'omni' && curProj && ledgerScope === curProj) {
+          // A live omni checkpoint arrived while displaying the page's project ledger: keep project rows/scope
+          // and merge the worst-case chain verdict.
+          if (chain && ledgerChain) ledgerChain = { ...ledgerChain, ok: ledgerChain.ok !== false && chain.ok !== false };
+          renderLedger();
+          return;
+        }
+        if (Array.isArray(rows)) ledgerItems = rows;
+        if (chain) ledgerChain = chain;
+        if (Array.isArray(brs)) branchItems = brs;
+        if (lscope) ledgerScope = lscope;
+        renderLedger();
+      },
       onLedgerAppend: (cp) => { ledgerItems.push(cp); renderLedger(); },
+      onBranchUpdate: (b) => {
+        const idx = branchItems.findIndex((x) => x.id === b.id);
+        if (idx >= 0) branchItems[idx] = { ...branchItems[idx], ...b };
+        else branchItems.unshift(b);
+        branchItems = branchItems.slice(0, 8);
+        renderLedger();
+      },
       onRequestMode: (m) => setMode(m),
       onRequestLedger: (on) => { ledgerPinned = !!on; setLedgerRevealed(on); },
     });
@@ -869,6 +1005,9 @@
     function setMode(next, persist) {
       next = next === 'prompt' ? 'prompt' : 'power_user';
       const changed = next !== mode;
+      if (next === 'prompt' && mode !== 'prompt') {
+        prevFocus = document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
+      }
       mode = next;
       if (persist !== false) lsSet(LS_MODE, mode);
       clearTimeout(cornerDwell); clearTimeout(cornerLinger);
@@ -879,12 +1018,21 @@
       statusPill.hidden = true;
       const isPrompt = mode === 'prompt';
       document.body.classList.toggle('omni-mode', isPrompt);
+      document.documentElement.classList.toggle('omni-mode', isPrompt);
       shell.hidden = !isPrompt;
+      document.title = isPrompt ? 'Switchboard · Prompt' : 'Switchboard';
       if (isPrompt) {
         surface.mount();
         requestAnimationFrame(() => surface.focus());
       } else {
         surface.unmount();
+        requestAnimationFrame(() => {
+          window.dispatchEvent(new Event('resize'));
+          if (prevFocus && document.contains(prevFocus) && typeof prevFocus.focus === 'function') {
+            try { prevFocus.focus(); } catch (e) { /* ignore */ }
+          }
+          prevFocus = null;
+        });
       }
       if (changed && opts.onModeChange) opts.onModeChange(mode);
     }
@@ -917,8 +1065,7 @@
       }
     }, true);
 
-    // Initial landing mode: ?mode=prompt|power_user overrides; else remember localStorage;
-    // default during Phase 2 validation is 'power_user' (Owner Decision #2).
+    // Initial landing mode: ?mode=prompt|power_user overrides; else remember localStorage (defaults to power_user).
     const qMode = new URLSearchParams(location.search).get('mode');
     const saved = lsGet(LS_MODE);
     const initial = (qMode === 'prompt' || qMode === 'power_user')

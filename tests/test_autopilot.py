@@ -55,7 +55,7 @@ class AutopilotTests(unittest.TestCase):
         self.hub.s.upsert_project({"id": "chemistry", "name": "Chemistry"})
         self.hub.s.upsert_project({"id": "atlas", "name": "Atlas"})
         self.hub.s.add_agent({
-            "id": "neon-lead", "project": "switchboard", "title": "Lead",
+            "id": "sb-lead", "project": "switchboard", "title": "Lead",
             "provider": "antigravity", "account": "antigravity", "mode": "terminal",
             "session_id": None, "cwd": self.dir, "state": "idle",
         })
@@ -65,8 +65,8 @@ class AutopilotTests(unittest.TestCase):
             "session_id": None, "cwd": self.dir, "state": "idle",
         })
         self.hub.s.add_agent({
-            "id": "agent-24", "project": "chemistry", "title": "Chem",
-            "provider": "antigravity", "account": "antigravity-william", "mode": "terminal",
+            "id": "worker-1", "project": "chemistry", "title": "Chem",
+            "provider": "antigravity", "account": "antigravity-two", "mode": "terminal",
             "session_id": None, "cwd": self.dir, "state": "idle",
         })
         self.hub.s.add_agent({
@@ -81,8 +81,8 @@ class AutopilotTests(unittest.TestCase):
         })
         self.hosts_cfg = {
             "hosts": [
-                {"name": "quincy", "ssh": "v100", "desktop": False, "order": 1, "reserve": {"cores": 1, "ram_gib": 16}, "labels": []},
-                {"name": "devbox", "ssh": None, "desktop": True, "order": 2, "reserve": {"cores": 1, "ram_gib": 8}, "labels": []},
+                {"name": "gpu-node", "ssh": "v100", "desktop": False, "order": 1, "reserve": {"cores": 1, "ram_gib": 16}, "labels": []},
+                {"name": "local-box", "ssh": None, "desktop": True, "order": 2, "reserve": {"cores": 1, "ram_gib": 8}, "labels": []},
             ],
             "jobs": {"display_gpu": "avoid"},
             "budgets": {},
@@ -100,7 +100,7 @@ class AutopilotTests(unittest.TestCase):
             "INSERT INTO jobs(id,name,project,agent,host,unit,cwd,argv,threads,mem_mib,gpu_mib,gpu_uuid,"
             "hours,state,exit_code,lane,adopted,created_at,started_at,finished_at) "
             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?)",
-            ("job-arch-1", "eval-run", "chemistry", "agent-24", "quincy", "sb-job-job-arch-1.service",
+            ("job-arch-1", "eval-run", "chemistry", "worker-1", "gpu-node", "sb-job-job-arch-1.service",
              self.dir, json.dumps(["python3", "eval.py", "--out", art]), 2, 4096, 8000, None,
              2.0, "finished", 0, "work", now(), now(), now()),
         )
@@ -119,7 +119,7 @@ class AutopilotTests(unittest.TestCase):
         conn.commit()
         conn.close()
 
-        log_output = f"2026-11-27T19:00:00Z wrote {art}\n2026-11-27T19:00:01Z skipped /mnt/storage/Box/never_touch.json\n"
+        log_output = f"2026-11-27T19:00:00Z wrote {art}\n2026-11-27T19:00:01Z skipped /data/archive/Box/never_touch.json\n"
         tmp_re = re.compile(r"(/(?:tmp|mnt|home)/[A-Za-z0-9_./-]+\.(?:json|log))\b")
         with mock.patch.object(hosts, "load_config", return_value=self.hosts_cfg), \
                 mock.patch.object(hosts, "run_on", return_value=(0, log_output, "")), \
@@ -150,7 +150,7 @@ class AutopilotTests(unittest.TestCase):
         for bad in (
             '{"action": "run_command", "target_id": "rm -rf /", "reason": "cleanup"}',
             '{"action": "edit_file", "target_id": "train.py", "reason": "fix bug"}',
-            '{"action": "delete_file", "target_id": "/mnt/storage/a.pt", "reason": "space"}',
+            '{"action": "delete_file", "target_id": "/data/archive/a.pt", "reason": "space"}',
             'not json at all',
             '',
         ):
@@ -182,76 +182,76 @@ class AutopilotTests(unittest.TestCase):
 
         v_retry = autopilot.validate_decision(
             '{"action":"retry_chain","target_id":7,"reason":"transient ssh timeout"}',
-            allowed_chain_id=7, log_text="ssh: connect to host quincy port 22: Connection timed out",
+            allowed_chain_id=7, log_text="ssh: connect to host gpu-node port 22: Connection timed out",
         )
         self.assertEqual(v_retry["action"], "retry_chain")
         self.assertFalse(v_retry["rejected"])
 
     def test_credit_guard_darkens_all_except_neon_lead_and_restores_cleanly(self):
-        fake_t = FakeTerminals(running_ids={"neon-lead", "other-sb-agy", "agent-24", "claude-worker"})
+        fake_t = FakeTerminals(running_ids={"sb-lead", "other-sb-agy", "worker-1", "claude-worker"})
         self.hub.t = fake_t
 
         # Initially inactive: nobody blocked
-        for aid in ("neon-lead", "other-sb-agy", "agent-24", "claude-worker"):
+        for aid in ("sb-lead", "other-sb-agy", "worker-1", "claude-worker"):
             self.assertFalse(autopilot.credit_blocked(self.hub.s, self.hub.s.agent(aid)), aid)
 
         # Engage via credit_guard='on' with explicit allowed agent
-        autopilot.set_settings(self.hub.s, {"credit_guard": "on", "credit_allowed_agents": ["neon-lead"]})
+        autopilot.set_settings(self.hub.s, {"credit_guard": "on", "credit_allowed_agents": ["sb-lead"]})
         st = autopilot.sync_credit_guard(self.hub)
         time.sleep(0.05)  # allow daemon exit_cli thread to record
 
         self.assertTrue(st["active"])
-        # ONLY neon-lead (Antigravity) and claude-worker (non-Antigravity) remain unblocked
-        self.assertFalse(autopilot.credit_blocked(self.hub.s, self.hub.s.agent("neon-lead")))
+        # ONLY sb-lead (Antigravity) and claude-worker (non-Antigravity) remain unblocked
+        self.assertFalse(autopilot.credit_blocked(self.hub.s, self.hub.s.agent("sb-lead")))
         self.assertFalse(autopilot.credit_blocked(self.hub.s, self.hub.s.agent("claude-worker")))
         # ALL other Antigravity agents (even another switchboard agent & chemistry agent) are blocked & paused
-        self.assertTrue(autopilot.credit_blocked(self.hub.s, self.hub.s.agent("agent-24")))
+        self.assertTrue(autopilot.credit_blocked(self.hub.s, self.hub.s.agent("worker-1")))
         self.assertTrue(autopilot.credit_blocked(self.hub.s, self.hub.s.agent("other-sb-agy")))
         self.assertTrue(autopilot.credit_blocked(self.hub.s, self.hub.s.agent("already-paused-agy")))
-        self.assertEqual(self.hub.s.agent("neon-lead")["paused"], 0)
+        self.assertEqual(self.hub.s.agent("sb-lead")["paused"], 0)
         self.assertEqual(self.hub.s.agent("claude-worker")["paused"], 0)
-        self.assertEqual(self.hub.s.agent("agent-24")["paused"], 1)
+        self.assertEqual(self.hub.s.agent("worker-1")["paused"], 1)
         self.assertEqual(self.hub.s.agent("other-sb-agy")["paused"], 1)
-        # Running darkened agents were held and exited; neon-lead & claude-worker were untouched
-        self.assertEqual(fake_t.held, {"agent-24", "other-sb-agy"})
-        self.assertEqual({aid for aid, _ in fake_t.exited}, {"agent-24", "other-sb-agy"})
+        # Running darkened agents were held and exited; sb-lead & claude-worker were untouched
+        self.assertEqual(fake_t.held, {"worker-1", "other-sb-agy"})
+        self.assertEqual({aid for aid, _ in fake_t.exited}, {"worker-1", "other-sb-agy"})
         # already-paused-agy was already paused before Credit Guard -> not in paused_agents list
-        self.assertEqual(set(st["paused_agents"]), {"agent-24", "other-sb-agy"})
+        self.assertEqual(set(st["paused_agents"]), {"worker-1", "other-sb-agy"})
 
         # Release via credit_guard='off' -> restores ONLY agents Credit Guard paused
         autopilot.set_settings(self.hub.s, {"credit_guard": "off"})
         rel = autopilot.sync_credit_guard(self.hub)
         self.assertFalse(rel["active"])
-        self.assertEqual(set(rel["restored"]), {"agent-24", "other-sb-agy"})
-        self.assertEqual(self.hub.s.agent("agent-24")["paused"], 0)
+        self.assertEqual(set(rel["restored"]), {"worker-1", "other-sb-agy"})
+        self.assertEqual(self.hub.s.agent("worker-1")["paused"], 0)
         self.assertEqual(self.hub.s.agent("other-sb-agy")["paused"], 0)
         self.assertEqual(self.hub.s.agent("already-paused-agy")["paused"], 1)
         self.assertEqual(fake_t.held, set())
-        self.assertFalse(autopilot.credit_blocked(self.hub.s, self.hub.s.agent("agent-24")))
+        self.assertFalse(autopilot.credit_blocked(self.hub.s, self.hub.s.agent("worker-1")))
 
     def test_auto_credit_guard_engages_on_google_exhaustion_and_never_auto_releases(self):
-        fake_t = FakeTerminals(running_ids={"neon-lead", "agent-24"})
+        fake_t = FakeTerminals(running_ids={"sb-lead", "worker-1"})
         self.hub.t = fake_t
         fake_accts = [
             {"name": "antigravity", "kind": "antigravity"},
-            {"name": "antigravity-william", "kind": "antigravity"},
+            {"name": "antigravity-two", "kind": "antigravity"},
         ]
         # Room available (87% < 98%) -> stays off
         use_ok = {
             "antigravity": {"limits": [{"key": "week", "used": 95}]},
-            "antigravity-william": {"limits": [{"key": "week", "used": 87}]},
+            "antigravity-two": {"limits": [{"key": "week", "used": 87}]},
         }
         # Exhausted (both >= 98%) -> auto-engages
         use_exhausted = {
             "antigravity": {"limits": [{"key": "week", "used": 100}]},
-            "antigravity-william": {"limits": [{"key": "week", "used": 99}]},
+            "antigravity-two": {"limits": [{"key": "week", "used": 99}]},
         }
         with mock.patch.object(discovery, "accounts", return_value=fake_accts):
             st1 = autopilot.sync_credit_guard(self.hub, use=use_ok)
             self.assertFalse(st1.get("active"))
             st2 = autopilot.sync_credit_guard(self.hub, use=use_exhausted)
             self.assertTrue(st2.get("active"))
-            self.assertEqual(self.hub.s.agent("agent-24")["paused"], 1)
+            self.assertEqual(self.hub.s.agent("worker-1")["paused"], 1)
             # Even if quota later reads ok again, auto mode NEVER auto-releases without owner credits-off
             st3 = autopilot.sync_credit_guard(self.hub, use=use_ok)
             self.assertTrue(st3.get("active"))
@@ -268,7 +268,7 @@ class AutopilotTests(unittest.TestCase):
                 "INSERT INTO jobs(id,name,project,agent,host,unit,cwd,argv,threads,mem_mib,gpu_mib,gpu_uuid,"
                 "hours,state,lane,adopted,protected,created_at,started_at) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'running','work',?,?,?,?)",
-                (jid, name, "chemistry", "agent-24", "quincy", f"sb-job-{jid}.service",
+                (jid, name, "chemistry", "worker-1", "gpu-node", f"sb-job-{jid}.service",
                  self.dir, '["python3","x.py"]', 1, 2048, 0, None, 1.0, adopted, protected, old_start, old_start),
             )
 
@@ -297,16 +297,16 @@ class AutopilotTests(unittest.TestCase):
     def test_terminals_launch_block_honors_credit_guard(self):
         from switchboard.terminals import Terminals
         t = Terminals(self.hub.s)
-        agent_chem = self.hub.s.agent("agent-24")
-        agent_lead = self.hub.s.agent("neon-lead")
+        agent_chem = self.hub.s.agent("worker-1")
+        agent_lead = self.hub.s.agent("sb-lead")
         self.assertIsNone(t.launch_block(agent_chem))
         self.assertIsNone(t.launch_block(agent_lead))
-        # Engage Credit Guard -> agent-24 is blocked from launching; neon-lead is allowed
+        # Engage Credit Guard -> worker-1 is blocked from launching; sb-lead is allowed
         autopilot.set_settings(self.hub.s, {"credit_guard": "on"})
         autopilot.sync_credit_guard(self.hub)
         # Re-read agent records after Credit Guard engaged
-        self.assertIn("Credit Guard", t.launch_block(self.hub.s.agent("agent-24")) or "")
-        self.assertIsNone(t.launch_block(self.hub.s.agent("neon-lead")))
+        self.assertIn("Credit Guard", t.launch_block(self.hub.s.agent("worker-1")) or "")
+        self.assertIsNone(t.launch_block(self.hub.s.agent("sb-lead")))
 
 
 if __name__ == "__main__":

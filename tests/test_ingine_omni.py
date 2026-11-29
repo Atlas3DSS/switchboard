@@ -57,11 +57,11 @@ class _MockIngineServer:
 
             def do_GET(self):
                 if self.path == "/health":
-                    return self._send_json(200, {"status": "ok", "model": "inkling-local-1", "queue_depth": 0})
+                    return self._send_json(200, {"status": "ok", "model": "local-model-1", "queue_depth": 0})
                 if self.path == "/v1/models":
-                    return self._send_json(200, {"data": [{"id": "inkling-local-1"}, {"id": "atlas-qwen-27b"}]})
+                    return self._send_json(200, {"data": [{"id": "local-model-1"}, {"id": "local-qwen-27b"}]})
                 if self.path == "/v1/personas":
-                    return self._send_json(200, {"personas": [{"id": "plato-craft", "name": "Plato Craft"}]})
+                    return self._send_json(200, {"personas": [{"id": "default-craft", "name": "Default Craft"}]})
                 return self._send_json(404, {"error": "not found"})
 
             def do_POST(self):
@@ -104,7 +104,8 @@ class _MockIngineServer:
                             }
                         }
                         send_ev("data: " + json.dumps(em))
-                        send_ev("data: " + json.dumps({"model": "inkling-local-1", "choices": [{"delta": {"content": "Hello "}}]}))
+                        send_ev("data: " + json.dumps({"model": "local-model-1", "choices": [{"delta": {"reasoning_content": "Planning lantern lighting... "}}]}))
+                        send_ev("data: " + json.dumps({"model": "local-model-1", "choices": [{"delta": {"content": "Hello "}}]}))
                         send_ev("data: " + json.dumps({"choices": [{"delta": {"content": "from local!\n```python\nprint(42)\n```"}}]}))
                         send_ev("data: " + json.dumps({
                             "items": [{
@@ -165,9 +166,9 @@ class IngineOmniTests(unittest.TestCase):
     def test_health_and_loopback_guard(self):
         h = ingine.health(self.hub.s, force=True)
         self.assertTrue(h["ok"], h)
-        self.assertEqual(h["model"], "inkling-local-1")
-        self.assertIn("inkling-local-1", [m["id"] for m in h["models"]])
-        self.assertEqual(h["personas"][0]["id"], "plato-craft")
+        self.assertEqual(h["model"], "local-model-1")
+        self.assertIn("local-model-1", [m["id"] for m in h["models"]])
+        self.assertEqual(h["personas"][0]["id"], "default-craft")
 
         # Loopback-only guard when ATLAS_INGINE_URL is not overriding
         os.environ.pop("ATLAS_INGINE_URL", None)
@@ -179,7 +180,7 @@ class IngineOmniTests(unittest.TestCase):
         self.assertIn("atlas-ingine", discovery.AGENT_CLIS)
         accts = [a for a in discovery.accounts() if a["kind"] == "atlas-ingine"]
         self.assertEqual(len(accts), 1)
-        a = self.hub.create_agent({"project": "switchboard", "provider": "atlas-ingine", "title": "Local Inkling"})
+        a = self.hub.create_agent({"project": "switchboard", "provider": "atlas-ingine", "title": "Local Model"})
         self.assertEqual(a["provider"], "atlas-ingine")
         self.assertEqual(a["mode"], "omni")
         self.assertEqual(a["account"], "atlas-ingine")
@@ -239,11 +240,13 @@ class IngineOmniTests(unittest.TestCase):
             kinds = [e["event"] for e in events]
             self.assertIn("request", kinds)
             self.assertIn("emerging", kinds)
+            self.assertIn("reasoning", kinds)
             self.assertIn("delta", kinds)
             self.assertIn("item", kinds)
             self.assertIn("done", kinds)
 
             item_ev = [e["data"] for e in events if e["event"] == "item"][0]
+            self.assertIn("Planning lantern lighting", item_ev.get("reasoning") or "")
             types = [it["type"] for it in item_ev["items"]]
             self.assertEqual(types, ["text", "code", "image"])
             self.assertTrue(item_ev["items"][2]["media_id"])
@@ -254,7 +257,7 @@ class IngineOmniTests(unittest.TestCase):
             path = discovery.transcript_path("atlas-ingine", st["session_id"], "atlas-ingine")
             self.assertTrue(path and os.path.isfile(path))
             self.assertIn("Hello from local!", transcript.last_reply(path, "atlas-ingine")[0])
-            self.assertEqual(discovery.last_model(path, "atlas-ingine"), "inkling-local-1")
+            self.assertEqual(discovery.last_model(path, "atlas-ingine"), "local-model-1")
             self.assertTrue(discovery.transcript_has_user_text(path, "atlas-ingine", "draw a lantern", time.time() - 60))
         finally:
             self.hub.omni.unsubscribe("omni", q)
@@ -266,7 +269,7 @@ class IngineOmniTests(unittest.TestCase):
         r2 = self.hub.omni.submit({"scope": "omni", "text": "show my history"})
         self.assertEqual(r2, {"ok": True, "action": "ledger", "open": True})
 
-        # Point ingine-serve at a closed port to test Owner Decision #3 offline fallback
+        # Point ingine-serve at a closed port to test offline media notice + coding lead routing
         os.environ["ATLAS_INGINE_URL"] = "http://127.0.0.1:1"
         ingine._health_cache.clear()
 
@@ -360,6 +363,94 @@ class IngineOmniTests(unittest.TestCase):
             hub_mod.ALLOWED_HOSTS.discard(host_entry)
             srv.shutdown()
             srv.server_close()
+
+    def test_host_control_omni_isolation_revoked_and_chain(self):
+        from switchboard import branches, ledger
+        self.hub.s.upsert_project({"id": "proj_a", "name": "Proj A", "cwd": self.proj_dir, "lead": "lead-a"})
+        self.hub.s.upsert_project({"id": "proj_b", "name": "Proj B", "cwd": self.proj_dir, "lead": "lead-b"})
+        self.hub.s.add_agent({"id": "lead-a", "project": "proj_a", "title": "Lead A", "provider": "claude",
+                              "account": "one", "mode": "terminal", "session_id": None, "cwd": self.proj_dir, "state": "idle"})
+
+        # 1. Project-scoped SSE filtering: proj_a subscriber receives proj_a updates, never proj_b updates
+        qa = self.hub.omni.subscribe("omni", project="proj_a")
+        qb = self.hub.omni.subscribe("omni", project="proj_b")
+        try:
+            self.hub.omni.emit_ledger_update("proj_b", entry={"id": "le-b"})
+            self.hub.omni.emit_branch_update("proj_b", {"id": "br-b", "scope": "proj_b", "state": "running"})
+            self.hub.omni.emit_ledger_update("proj_a", entry={"id": "le-a"})
+            self.hub.omni.emit_branch_update("proj_a", {"id": "br-a", "scope": "proj_a", "state": "running"})
+            a_evs, b_evs = [], []
+            while not qa.empty():
+                a_evs.append(qa.get_nowait())
+            while not qb.empty():
+                b_evs.append(qb.get_nowait())
+            self.assertEqual([e["data"].get("scope") for e in a_evs], ["proj_a", "proj_a"])
+            self.assertEqual([e["data"].get("scope") for e in b_evs], ["proj_b", "proj_b"])
+        finally:
+            self.hub.omni.unsubscribe("omni", qa)
+            self.hub.omni.unsubscribe("omni", qb)
+
+        # 2. Branch search on_stage callback fires and proj_a state does not leak proj_b branches
+        stages_seen = []
+        br = branches.run_branch_search(
+            self.hub, "proj_b", "verify stage cb",
+            stages=(2, 1),
+            runner=lambda ctx: {"summary": f"try {ctx['branch_id']}"},
+            verifier=lambda ctx, out: {"ok": True, "score": 1.0},
+            base_cwd=self.proj_dir,
+            on_stage=stages_seen.append,
+        )
+        self.assertTrue(br["ok"])
+        self.assertEqual([s["stage"] for s in stages_seen], [1, 2])
+        st_a = self.hub.omni.state("omni", project="proj_a")
+        self.assertEqual(st_a["branches"], [])
+
+        # 3. poll_watches() excludes revoked vl-* receipts and marks active vl-* receipts as 'cited' (not 'verified')
+        e_active = ledger.append_entry("proj_a", "fact", "f_ok", {"v": 1}, verification="verified", receipt_id="vl-1111aaaa")
+        e_revoked = ledger.append_entry("proj_a", "fact", "f_bad", {"v": 2}, verification="verified", receipt_id="vl-2222bbbb")
+        ledger.revoke_entry("proj_a", e_revoked["id"], reason="stale")
+        self.assertTrue(e_active["id"])
+        os.environ["ATLAS_INGINE_URL"] = "http://127.0.0.1:1"
+        ingine._health_cache.clear()
+        for reply_txt, expect_ver, expect_rcpt in (
+            ("Done per vl-2222bbbb", "unverified", None),
+            ("Done per vl-1111aaaa", "cited", "vl-1111aaaa"),
+        ):
+            r = self.hub.omni.submit({"scope": "omni", "text": "@lead-a check build"})
+            mid = r["message_id"]
+            self.hub.s.x("UPDATE messages SET state='done', reply=?, finished_at=? WHERE id=?", (reply_txt, now(), mid))
+            q = self.hub.omni.subscribe("omni", project="proj_a")
+            try:
+                self.hub.omni.poll_watches()
+                items = []
+                while not q.empty():
+                    ev = q.get_nowait()
+                    if ev["event"] == "item":
+                        items.append(ev["data"])
+                self.assertEqual(len(items), 1)
+                self.assertEqual(items[0]["verification"], expect_ver)
+                self.assertEqual(items[0]["receipt_id"], expect_rcpt)
+            finally:
+                self.hub.omni.unsubscribe("omni", q)
+
+        # 4. Dual-scope chain verification: tampering 'omni' flags ledger_chain.ok == False even on project='proj_a'
+        st_ok = self.hub.omni.state("omni", project="proj_a")
+        self.assertEqual(st_ok["ledger_scope"], "proj_a")
+        self.assertTrue(st_ok["ledger_chain"]["ok"])
+        omni_path = ledger.ledger_path("omni")
+        with open(omni_path, "r", encoding="utf-8") as f:
+            orig_omni = f.read()
+        try:
+            self.assertIn("check build", orig_omni)
+            with open(omni_path, "w", encoding="utf-8") as f:
+                f.write(orig_omni.replace("check build", "TAMPERED build", 1))
+            st_bad = self.hub.omni.state("omni", project="proj_a")
+            self.assertFalse(st_bad["ledger_chain"]["ok"])
+        finally:
+            try:
+                os.unlink(omni_path)
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

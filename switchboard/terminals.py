@@ -39,26 +39,150 @@ ACCEPTED_WAIT = "waiting: typed; the agent reads it at its next step"
 AGY_QUEUED_RX = re.compile(r"Sending to agent\.\.\.|Press up to edit queued messages|\(alt\+m to send immediately\)", re.I)
 BATCH_KEEP_S = 7 * 86400
 SCREEN_MAX_PENDING = 512 * 1024  # cap unparsed VT mirror bytes during multi-MB TUI redraw bursts
-BROWSER_REPLAY_MAX = 512 * 1024  # cap initial/resync browser replay so xterm.js never stalls on 2 MB redraws
+BROWSER_REPLAY_MAX = 256 * 1024  # cap initial browser replay (~900 lines, <30ms in xterm.js)
+RESYNC_REPLAY_MAX = 128 * 1024   # cap in-band atomic resync (~450 lines, <15ms in xterm.js)
+SYNC_TRIM_MAX = 128 * 1024       # trim single oversized TUI repaint frames to the last ~450 lines
+SYNC_HOLD_MAX_S = 0.45           # never hold an unclosed DEC 2026 frame longer than 450ms
+CLEAR_COALESCE_S = 0.05          # hold bare \x1b[2J up to 50ms so immediate redraws coalesce atomically
+SYNC_BEGIN = b"\x1b[?2026h"
+SYNC_END = b"\x1b[?2026l"
+CURSOR_HIDE = b"\x1b[?25l"
+CURSOR_SHOW = b"\x1b[?25h"
+CLEAR_SCREEN = b"\x1b[2J"
+CLEAR_FULL = b"\x1b[0m\x1b[?25h\x1b[r\x1b[2J\x1b[3J\x1b[H"
 
 
 def clean_tail(data, max_bytes):
-    """Return at most the last max_bytes of data, snapped forward to a clean ANSI frame/line/UTF-8 boundary."""
+    """Return at most the last max_bytes of data, snapped forward to a clean line/frame/UTF-8 boundary."""
     if not data or len(data) <= max_bytes:
         return bytes(data) if not isinstance(data, bytes) else data
     tail = bytes(data[-max_bytes:])
     head = tail[:65536]
-    cut = head.find(b"\x1b[?2026h")
-    if cut < 0:
-        nl = head.find(b"\n")
-        if nl >= 0:
-            cut = nl + 1
+    # Prefer a newline near the start so a giant repaint followed by tiny spinner frames keeps the full viewport
+    # content instead of skipping tens of KB forward to the first spinner tick.
+    nl = head.find(b"\n")
+    bsu = head.find(SYNC_BEGIN)
+    if nl >= 0 and (bsu < 0 or nl < bsu):
+        cut = nl + 1
+    elif bsu >= 0:
+        cut = bsu
+    else:
+        cut = -1
     if cut > 0:
         return tail[cut:]
     i = 0
     while i < min(8, len(tail)) and 0x80 <= tail[i] <= 0xBF:
         i += 1
     return tail[i:]
+
+
+def strip_sync(data):
+    """Remove inner DEC 2026 begin/end markers so an outer atomic sync frame never closes prematurely."""
+    if not data:
+        return b""
+    return data.replace(SYNC_BEGIN, b"").replace(SYNC_END, b"")
+
+
+def atomic_replay(data, max_bytes=RESYNC_REPLAY_MAX):
+    """Wrap a bounded screen replay in one DEC 2026 synchronized reset+paint frame (zero flash in xterm.js)."""
+    tail = strip_sync(clean_tail(data, max_bytes))
+    return SYNC_BEGIN + CLEAR_FULL + tail + SYNC_END
+
+
+class BrowserStreamFilter:
+    """Coalesce DEC 2026 synchronized frames and clear-screen repaints, and trim multi-MB TUI full-history
+    redraws to one bounded tear-free atomic frame before sending to xterm.js.
+    Normal small/non-TUI output passes straight through with zero added latency."""
+
+    def __init__(self, trim_max=SYNC_TRIM_MAX, hold_max_s=SYNC_HOLD_MAX_S, clear_coalesce_s=CLEAR_COALESCE_S):
+        self.trim_max = trim_max
+        self.hold_max_s = hold_max_s
+        self.clear_coalesce_s = clear_coalesce_s
+        self.buf = bytearray()
+        self.in_sync = False
+        self.has_clear = False
+        self.in_clear_hide = False
+        self.trimmed = False
+        self.hold_since = 0.0
+
+    def reset(self):
+        self.buf.clear()
+        self.in_sync = False
+        self.has_clear = False
+        self.in_clear_hide = False
+        self.trimmed = False
+        self.hold_since = 0.0
+
+    def _emit(self):
+        raw = bytes(self.buf)
+        trimmed = self.trimmed
+        has_clear = self.has_clear
+        self.reset()
+        if not raw:
+            return []
+        if trimmed or len(raw) > self.trim_max:
+            return [atomic_replay(raw, self.trim_max)]
+        if has_clear and len(raw) > 256:
+            return [SYNC_BEGIN + strip_sync(raw) + SYNC_END]
+        return [raw]
+
+    def flush(self):
+        return self._emit()
+
+    def feed(self, chunk, now=None):
+        """Process incoming PTY bytes; returns (frames_to_send, next_wait_timeout_s_or_None)."""
+        if now is None:
+            now = time.monotonic()
+        if not chunk:
+            return self.poll(now)
+        # Fast path: plain non-sync/non-clear output (typing, streaming, cat) passes through with 0ms delay.
+        if not self.buf and SYNC_BEGIN not in chunk and CLEAR_SCREEN not in chunk:
+            return [chunk], None
+        if not self.hold_since:
+            self.hold_since = now
+        if CLEAR_SCREEN in chunk:
+            self.has_clear = True
+        self.buf += chunk
+        # Update frame-boundary state BEFORE trimming so markers near the front are never lost mid-burst.
+        last_h = self.buf.rfind(SYNC_BEGIN)
+        last_l = self.buf.rfind(SYNC_END)
+        if last_h > last_l:
+            self.in_sync = True
+        elif last_l > last_h:
+            self.in_sync = False
+        if self.has_clear:
+            lh = self.buf.rfind(CURSOR_HIDE)
+            ls = self.buf.rfind(CURSOR_SHOW)
+            if lh > ls:
+                self.in_clear_hide = True
+            elif ls > lh:
+                self.in_clear_hide = False
+        # Keep memory bounded while draining a multi-MB full-history TUI repaint frame.
+        if len(self.buf) > 2 * self.trim_max:
+            self.buf[:] = clean_tail(self.buf, self.trim_max)
+            self.trimmed = True
+        return self.poll(now)
+
+    def poll(self, now=None):
+        """Check whether buffered bytes can flush now or should wait for the frame end / coalesce window."""
+        if not self.buf:
+            return [], None
+        if now is None:
+            now = time.monotonic()
+        elapsed = now - self.hold_since
+        if self.in_sync:
+            rem = self.hold_max_s - elapsed
+            if rem > 0:
+                return [], rem
+            return self._emit(), None
+        if self.has_clear:
+            # Coalesce \x1b[2J with an immediate follow-up repaint (e.g. agy's 2J + footer + history redraw)
+            # so xterm.js never flashes blank between the clear and the repaint.
+            if self.in_clear_hide and elapsed < self.hold_max_s:
+                return [], self.hold_max_s - elapsed
+            if len(self.buf) < 4096 and elapsed < self.clear_coalesce_s:
+                return [], self.clear_coalesce_s - elapsed
+        return self._emit(), None
 
 
 def delivery_settings(store):
@@ -399,6 +523,7 @@ class Term:
         self._sig, self._since = None, time.time()  # what view() last said and since when
         self.sock = None
         self.lock = threading.RLock()
+        self._screen_lock = threading.RLock()
         self.screen = Screen(120, 40)
         self.buf = bytearray()
         self.listeners = set()
@@ -421,14 +546,17 @@ class Term:
             self._screen_reset = True
 
     def _flush_screen(self):
-        """Drain buffered PTY bytes into vtscreen on demand (caller holds self.lock)."""
-        if not self._screen_pending:
-            return
-        data = bytes(self._screen_pending)
-        self._screen_pending.clear()
-        if self._screen_reset:
-            self.screen = Screen(*self.size)
+        """Drain buffered PTY bytes into vtscreen under _screen_lock without holding self.lock during feed()."""
+        with self.lock:
+            if not self._screen_pending:
+                return
+            data = bytes(self._screen_pending)
+            self._screen_pending.clear()
+            reset = self._screen_reset
             self._screen_reset = False
+            size = self.size
+        if reset:
+            self.screen = Screen(*size)
         self.screen.feed(data)
 
     def send(self, kind, payload):
@@ -442,12 +570,13 @@ class Term:
 
     def resize(self, cols, rows):
         cols, rows = max(20, min(int(cols), 500)), max(5, min(int(rows), 300))
-        with self.lock:
-            if self._size_known and (cols, rows) == self.size:
-                return
+        with self._screen_lock:
+            with self.lock:
+                if self._size_known and (cols, rows) == self.size:
+                    return
+                self.size = (cols, rows)
+                self._size_known = True
             self._flush_screen()
-            self.size = (cols, rows)
-            self._size_known = True
             self.screen.resize(cols, rows)
         self.send(b"r", json.dumps({"cols": cols, "rows": rows}).encode())
 
@@ -456,7 +585,7 @@ class Term:
 
     # ---- screen reading ----
     def text(self):
-        with self.lock:
+        with self._screen_lock:
             self._flush_screen()
             key = (id(self.screen), self.screen.rev)
             c = self._text_cache
@@ -485,7 +614,7 @@ class Term:
     def view(self):
         """(ready, busy, composer text) from the mirrored screen. busy = a turn is running; background shells and
         monitors under an idle composer do not count (a message can be typed in), see background()."""
-        with self.lock:
+        with self._screen_lock:
             self._flush_screen()
             key = (id(self.screen), self.screen.rev, self.screen.title, self.provider)
             c = self._view_cache
@@ -527,7 +656,7 @@ class Term:
         """What the CLI is asking, if a choice is open right now: the selected line is a numbered option
         ("❯ 1. Yes, I trust this folder") or the footer says Enter to confirm / Esc to cancel. Only the lines around
         that choice name it, so old text in the scrollback never looks like a dialog."""
-        with self.lock:
+        with self._screen_lock:
             self._flush_screen()
             key = (id(self.screen), self.screen.rev, self.provider)
             c = self._dialog_cache
@@ -700,10 +829,14 @@ class Terminals:
         with open(p["state"]) as f:
             st = json.load(f)
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+        except OSError:
+            pass
         sock.connect(p["sock"])
         t = Term(aid, st)
         t.sock = sock
-        t.quiet = quiet  # a reattach: the scrollback rebuilds our screen but is not sent to open browsers again
+        t.quiet = quiet  # a reattach: the scrollback rebuilds our screen; listeners with overlap only get the delta
         t.provider = (self.s.agent(aid) or {}).get("provider")
         # mirror at the CLI's real size: a relaunch keeps the old size and a reattached CLI has whatever the browser
         # set; a 120x40 mirror of a 227x71 screen wraps every line and hides both the footer and the composer
@@ -715,7 +848,13 @@ class Terminals:
         with self.lock:
             old = self.terms.get(aid)
             if old:
-                t.listeners = old.listeners
+                with old.lock:
+                    t.listeners = old.listeners
+                    t._pre_reattach_listeners = set(old.listeners) if quiet else set()
+                    t._reattach_tail = bytes(old.buf[-2048:]) if (quiet and len(old.buf) >= 64) else b""
+            else:
+                t._pre_reattach_listeners = set()
+                t._reattach_tail = b""
             self.terms[aid] = t
         threading.Thread(target=self._reader, args=(t,), daemon=True).start()
         return t
@@ -737,8 +876,22 @@ class Terminals:
                             t.last_output = time.time()
                             if getattr(t, "quiet", False):
                                 t.quiet = False
-                                for fn in list(t.listeners):
-                                    fn("resync", None)
+                                tail = getattr(t, "_reattach_tail", b"")
+                                pre = getattr(t, "_pre_reattach_listeners", set())
+                                t._reattach_tail = b""
+                                t._pre_reattach_listeners = set()
+                                pos = payload.rfind(tail) if tail else -1
+                                if pos >= 0:
+                                    delta = payload[pos + len(tail):]
+                                    for fn in list(t.listeners):
+                                        if fn in pre:
+                                            if delta:
+                                                fn("o", delta)
+                                        else:
+                                            fn("resync", None)
+                                else:
+                                    for fn in list(t.listeners):
+                                        fn("resync", None)
                                 continue
                             for fn in list(t.listeners):
                                 fn("o", payload)

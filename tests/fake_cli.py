@@ -79,7 +79,7 @@ signal.signal(signal.SIGWINCH, on_winch)
 old = termios.tcgetattr(0)
 tty.setraw(0)
 w("\x1b[?2004h")
-w(f"\x1b[1;38;2;134;194;50mFAKE CLI\x1b[0m {' '.join(args)}\r\nsession {sid} size {size()}\r\n")
+w(f"\x1b[1;38;2;134;194;50mFAKE CLI\x1b[0m {' '.join(args)[:200]}\r\nsession {sid} size {size()}\r\n")
 composer()
 paste = False
 painted = time.time()
