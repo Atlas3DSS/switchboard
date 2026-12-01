@@ -265,6 +265,13 @@ class Handoff:
             self._use = (time.time(), u)
         return u
 
+    def cached_usage(self):
+        """Return the last cached account usage map immediately without ever running a subprocess."""
+        return self._use[1]
+
+    def set_usage(self, u):
+        self._use = (time.time(), u or {})
+
     def cooling(self, aid):
         return time.time() - self.moved_at.get(aid, 0) < COOLDOWN_S
 
@@ -312,10 +319,10 @@ class Handoff:
 
     # ---------- loop ----------
     def tick(self):
+        use = self.usage()  # keep cached_usage() warm for all providers (including Codex) on the background thread
         cfg = settings(self.hub.s)
         if not cfg["enabled"]:
             return
-        use = None
         proactive = 0
         for a in self.hub.s.agents():
             aid = a["id"]
@@ -351,12 +358,16 @@ class Handoff:
             ready, busy, comp = term.view()
             if not ready or busy or comp:
                 return None
-            from . import stuck
+            from . import exhausted, stuck
             turn = stuck.last_turn(term.text())
-            tail = "\n".join([l for l in turn.splitlines() if l.strip()][-3:])
+            tail = "\n".join([l for l in turn.splitlines() if l.strip()][-5:])
             m = stuck.ERROR.search(tail)
             if m and m.group(2) == "429":
                 return {"kind": "quota", "text": m.group(1)[:200], "uuid": f"agy429-{int(term.last_output or 0)}",
+                        "ts": iso_from_epoch(term.last_output or time.time())}
+            qm = exhausted.AGY_QUOTA_RE.search(tail)
+            if qm:
+                return {"kind": "quota", "text": qm.group(1).strip()[:200], "uuid": f"agy429-{int(term.last_output or 0)}",
                         "ts": iso_from_epoch(term.last_output or time.time())}
             return None
         path = discovery.claude_transcript(agent["session_id"]) if agent.get("session_id") else None

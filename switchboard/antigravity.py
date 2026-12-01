@@ -30,10 +30,10 @@ def context_window_for(model):
     return NEON_CONTEXT_WINDOW if "neon" in (model or "").lower() else CONTEXT_WINDOW
 
 
-def session_settings(outside_access=False):
+def session_settings(outside_access=False, use_credits=False):
     """Per-session agy --settings JSON: keep panes quiet and aligned with Switchboard's workspace policy."""
     s = {"artifactReviewPolicy": "always-proceed", "showTips": False, "showFeedbackSurvey": False,
-         "queuedMessages": "send-immediately"}
+         "queuedMessages": "send-immediately", "useG1Credits": bool(use_credits)}
     if outside_access:
         s["allowNonWorkspaceAccess"] = True
     return s

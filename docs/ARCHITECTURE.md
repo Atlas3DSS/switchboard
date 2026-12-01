@@ -16,7 +16,7 @@ browser ──HTTP/WebSocket──▶ hub (hub.py) ──unix socket──▶ pt
 |---|---|
 | `hub.py` | HTTP API, the page, background loops (delivery, screen polling, reply refresh, session indexing) |
 | `config.py` | your accounts (`~/.config/switchboard/accounts.json`): kinds, presets, detection, endpoint tests |
-| `terminals.py` | launches each agent's CLI in a detached `ptyholder`, mirrors its screen, types `sb send` messages |
+| `terminals.py` | launches each agent's CLI in a detached `ptyholder`, mirrors its screen, coalesces DEC 2026 frames, handles `redraw`, and types `sb send` messages |
 | `ptyholder.py` | tiny process that owns one pty and its scrollback; the hub reconnects to it after a restart |
 | `vtscreen.py` | a small VT100 screen model: is the agent busy, is its input box empty, what is the window title |
 | `agent.py` | the built-in agent for OpenAI-compatible endpoints (Claude-format transcripts, Claude-style stream-json) |
@@ -35,17 +35,19 @@ browser ──HTTP/WebSocket──▶ hub (hub.py) ──unix socket──▶ pt
 | `queues.py`, `chains.py`, `vast.py` | per-project durable work queue (`sb queue`), sequential/soak pool chaining (`sb chain`), and cloud GPU rental slots (`sb vast`) |
 | `autopilot.py` | autonomous fleet supervisor: deterministic result ledger, runaway guards, and optional local-model escalation |
 | `omni.py`, `ingine.py` | Zero-Chrome Prompt Mode (`Ctrl+F10`), SSE turn streaming across local `atlas-ingine` and API agents, and media storage |
-| `boardwatch.py`, `leasedecay.py` | optional, with a GPU workboard: page when a host's cards go stale, and release leases that sit idle |
+| `boardwatch.py`, `leasedecay.py` | optional, with a GPU workboard: page when a host's cards go stale, and release idle leases while keeping paired multi-GPU peers alive |
 | `memory.py` | project memory: an outline per ended conversation and a short running record, each line citing its source |
 | `retention.py` | what the hub keeps and for how long; one sweep at start and every few hours |
 | `autoclear.py` | clears a Claude or Codex agent's context at a natural pause once it passes its model's limit, rehydrating from the Verified Ledger |
 | `handoff.py`, `accounts.py` | moves a Claude or Antigravity agent to another account before (or when) its account runs out, carrying over Verified Ledger state on fresh sessions |
+| `exhausted.py` | unified out-of-tokens and out-of-context detection across Claude, Codex and Antigravity: blocks wasted agent pings, holds queued delivery, and clears on recovery |
+| `credits.py` | polls Antigravity extra usage credits (`agy -p "/credits"`), maintains the spend/top-up ledger, correlates turns/tokens, and backs per-agent `useG1Credits` toggles |
 | `helpers.py` | temporary helpers: one narrow task on a smaller model, with a deadline |
 | `nodes.py` | the same seats on every project (lead, architect, tasker, janitor), the lead / illustrator / architect marks the owner pins on agents, and the project wiki |
 | `insights.py`, `trace.py`, `team.py` | the Insights page, one agent's context view, a project's team view |
 | `rewind.py` | owner tools on one agent's history: memory files and rewinding to before a message |
 | `antigravity.py` | Google Antigravity CLI sessions, read as transcripts; its usage and quota readings |
-| `stuck.py` | an Antigravity terminal at rest on a compact request or an API error: typed past, relaunched, or reported |
+| `stuck.py` | an Antigravity terminal at rest on a `/compact` request, XHigh refusal, transient 404/5xx API error (auto-poked up to 3×/30m), or other API error |
 | `claims.py` | `sb attest`, claim checks, and the Zero-Trust Subagent Commit Gate (`verify_proposal`, `vl-*`/`rej-*` receipts) |
 | `ledger.py` | SHA-256 hash-chained typed Verified Ledger, deterministic state renderer, and continual-learning retrieval (see [HOST-CONTROL.md](HOST-CONTROL.md)) |
 | `branches.py` | counterfactual fractal `5->3->2->1` branch search from one frozen Verified Ledger prefix (see [HOST-CONTROL.md](HOST-CONTROL.md)) |
@@ -96,10 +98,12 @@ POST /api/agents {project, account, model?, cwd?, title?, session_id?, prompt?}
 PATCH /api/agents/<id> {project?, title?, model?, ...}       DELETE /api/agents/<id>
 POST /api/agents/<id>/start|stop|account|interrupt|clear
 POST /api/agents/<id>/relaunch {model?, effort?, confirm?}   exit the CLI, start it again on the same session
+POST /api/agents/<id>/credits {on, relaunch?, confirm?}      owner-only: toggle Antigravity extra usage credits (useG1Credits)
+GET  /api/credits[?refresh=1&n=20]     POST /api/credits/config {usd_per_1k?, refresh?}   Antigravity credit balances and spend log
 GET  /api/agents/<id>/chat?limit=N     conversation read from the transcript; user turns carry `from` (which agent wrote it)
 GET  /api/subagents?model=&hours=&agent=   recent Claude subagents and the agent or session that spawned each
 GET  /api/phone   POST /api/phone/pair {origin?} | /api/phone/unpair      (never through the gate)
-WS   /ws/agents/<id>                   the terminal: output bytes out; {"t":"i","d":keys} / {"t":"r",cols,rows} in
+WS   /ws/agents/<id>                   the terminal: output bytes out; {"t":"i","d":keys} / {"t":"r",cols,rows} / {"t":"redraw",cols,rows} in
 POST /api/messages {to, body, from?, idem?, wait?}            GET /api/messages?agent=&state=&limit=
 POST /api/decisions {project, agent, question, options}       POST /api/decisions/<id>/answer {answer}
 GET  /api/notifications                POST /api/notifications {agent, text, level}   POST …/<id>/ack, …/ack-all

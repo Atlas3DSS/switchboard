@@ -159,6 +159,8 @@ def _send_agents(hub, targets, body, idem_prefix):
         ag = hub.s.agent(aid)
         if not ag or ag.get("gone") or ag.get("paused") or ag.get("provider") == "shell":
             continue
+        if hasattr(hub, "agent_exhausted") and hub.agent_exhausted(ag):
+            continue
         try:
             hub.s.enqueue(aid, body, frm="system", idem=f"{idem_prefix}:{aid}")
             sent.append(aid)

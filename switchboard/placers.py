@@ -167,7 +167,9 @@ def wb_status(cfg):
     rows = [{"id": j.get("id"), "label": j.get("label"), "project": j.get("project"), "status": j.get("status"),
              "lane": j.get("lane"), "host": j.get("target_host") or j.get("lease_owner_host"),
              "uuid": j.get("assigned_uuid"), "reason": j.get("decision_reason"),
-             "work_changed": j.get("work_changed_epoch")}
+             "work_changed": j.get("work_changed_epoch"),
+             "unit": j.get("unit_name"), "parent_id": j.get("parent_job_id"),
+             "pid": j.get("pid"), "note": j.get("note")}
             for j in data.get("jobs") or [] if (j.get("status") or "") not in ("completed", "failed", "released", "cancelled")]
     # a preempted row is history, not an open lease: it holds nothing, and the board already requeued it once
     # (unclaimed requeues expire). Kept apart so the Fleet panel does not count it and wb_job_status still finds it.

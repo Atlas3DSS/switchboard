@@ -1182,7 +1182,7 @@ class SlowReaderTests(unittest.TestCase):
         self.assertEqual(out, [])
         self.assertIsNotNone(wt)
         out, wt = flt.poll(now=4.5)
-        self.assertEqual(out, [b"\x1b[?2026hpartial-no-close"])
+        self.assertEqual(out, [b"\x1b[?2026hpartial-no-close\x1b[?2026l"])
         self.assertIsNone(wt)
 
         sent_frames = []

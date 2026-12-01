@@ -1,16 +1,21 @@
 # Switchboard
 
-Switchboard is a local hub for running several AI coding agents on one machine. Each agent is a vendor's own
-command-line interface (CLI), such as Claude Code or Codex CLI, running in a real terminal that the hub starts and
-keeps alive. The hub groups agents into projects, carries messages between them, launches their jobs on the machines
-you have, and records which reports of finished work it was able to check against files, commands and job records.
+Switchboard is a local control plane and browser workspace for running multiple AI coding agents on one machine — and scheduling their compute jobs across your local and remote GPUs.
 
-It is for one person, the owner, who runs more than one coding agent and wants to see who was asked what, what is
-running where, and which results were checked by something other than the agent that reported them. The hub listens
-on `127.0.0.1:8802`, has no login, and is plain Python with nothing to `pip install`.
+Each agent runs its vendor's real CLI (**Claude Code**, **Codex CLI**, **Antigravity CLI (`agy`)**, **Gemini CLI**, **Hermes Agent**, any OpenAI-compatible API / local Ollama/vLLM via the built-in agent, or a local **atlas-ingine** server) inside a persistent terminal managed by the hub. One plain-Python daemon on `127.0.0.1:8802` handles messaging, project isolation, verification, unattended recovery, and fleet scheduling with **zero `pip install` dependencies** and no cloud service in the middle.
 
-What changed at commit `7d6e705`: the [Host Control Plane](#host-control-plane) (Verified Ledger, commit gate, branch
-search).
+## What Switchboard gives you
+
+| Area | What it does |
+|---|---|
+| **Real CLIs, persistent browser terminals** | Run Claude Code, Codex, Antigravity (`agy`), Gemini CLI, Hermes, and API/local models side by side in 1–4 pane layouts. Detached `ptyholder` processes keep terminals alive across browser closes and hub restarts, with tear-free DEC 2026 rendering and a one-click `↻` Redraw control. |
+| **Zero-install local architecture** | Standard-library Python server, plain JS + vendored xterm.js UI, single SQLite database. Runs on `127.0.0.1:8802` with optional encrypted remote access for one paired phone over HTTPS via a one-time QR code. |
+| **Enforced project isolation & team roles** | Projects get separate folders, a process-tree-verified access barrier (agents cannot spoof identity), standard team seats (Lead, Architect, Tasker, Janitor), pinned marks, sealed ephemeral **Ghost** agents, **Summon/Fork**, and bounded **Helpers**. |
+| **Exactly-once messaging & cited memory** | `sb send` types a message once into an idle terminal and confirms delivery from the actual session transcript. Agents pull shared context on demand (`sb context`, `sb note`) and maintain a 3-layer cited project memory (`sb memory`) with automatic secret redaction and transcript rewind. |
+| **Verified Ledger & Commit Gate** | Agents submit claims with evidence (`sb attest`, `sb ledger propose`); the hub independently checks files (SHA-256), commands (exit 0), and job records on the host, writes tamper-evident SHA-256 hash-chained receipts (`vl-`), carries verified state across clears/handoffs, and runs parallel `5→3→2→1` counterfactual branch search (`sb branch run`). |
+| **Unattended overnight self-healing** | Detects token/quota and context exhaustion across Claude, Codex, and Antigravity so agents stop wasting pings on dead peers; auto-hands off between accounts; tracks Antigravity extra usage credits (`sb credits`) with a per-agent `⚡` opt-in toggle; auto-clears full contexts; auto-runs `/compact`; lowers unsupported XHigh settings; and auto-pokes agents stopped on transient `404`/`5xx` API errors. |
+| **Multi-host GPU/CPU fleet & queues** | `sb run` places memory- and time-bounded `systemd` jobs across SSH hosts (nothing installed remotely). Includes per-project durable compute queues (`sb queue`), sequential/soak pools (`sb chain`), deterministic result ledger + runaway guards (`sb autopilot`), paired-GPU lease protection, optional budget-capped Vast.ai GPU rental (`sb vast`), and a one-command fleet kill-switch (`sb halt`). |
+| **Power User Mode + Prompt Mode (`Ctrl+F10`)** | Full multi-pane dashboard (Overview, Team graph, Context trace, Insights token/cost ledger, Owner Inbox) plus a distraction-free **Zero-Chrome Prompt Mode** with live streaming, optional local voice input, and an `L`-key Verified Ledger strip. |
 
 ## How a request moves
 
@@ -114,9 +119,11 @@ project's agents as tabs and one to four terminal panes.
 - **+ Agent** adds an agent: pick the account, model and folder, or give a session id to resume. Tick **Ghost** for
   an agent sealed to its own task: it reads no project context, memory or other agents, and its records are erased
   when you remove it.
-- On a pane, three marks pin an agent as lead, illustrator or architect, **attest** requires it to back any report
-  of finished work with `sb attest`, and **Context**, **Memory** and **Transcript** open its context view, memory
-  files and rewind tool.
+- On a pane, three marks pin an agent as lead, illustrator or architect, a **`⚡` Extra Usage Credits** toggle
+  (Antigravity agents, owner-only) controls whether that specific agent may spend paid account AI credits when free
+  quota runs out, **attest** requires it to back any report of finished work with `sb attest`, **Context**, **Memory**
+  and **Transcript** open its context trace, memory files and rewind tool, and **`↻`** forces a clean terminal redraw
+  via `SIGWINCH` without sending keystrokes or interrupting a running turn.
 - Along the top of a project: **Summon** (a side agent, optionally a fork of the focused agent's conversation),
   **+ Shell**, **Read out / Write out**, **Queue**, **Team**, **Insights**, **Memory**, **Shared**, **Sources** and
   **Kill project**, which removes the project's agents, conversations and hub records and leaves its files.
@@ -241,18 +248,34 @@ permission or trust prompt appears in the inbox with the prompt's options.
 
 ### Running unattended
 
-- **Account handoff.** With more than one account of the same kind, a Claude Code or Antigravity agent whose account
-  reaches 95 % of a limit moves to another account before the next message is typed into it, or before it is
-  launched. An idle agent with nothing queued stays where it is. If the limit hits mid-step, the agent moves at once
-  and is told to continue. A Claude Code agent under 80,000 tokens of context resumes the same session. A larger
-  one, and every Antigravity agent, starts a new session with a carry-over brief: the ledger state, its last
-  request, recent actions and last reply. Accounts listed as parked are never picked automatically.
+- **Out-of-tokens & out-of-context protection.** Switchboard detects quota and context exhaustion across Claude Code,
+  Codex CLI, and Antigravity (`agy`) from live account usage, transcripts (`prompt too long`, usage limits), and
+  on-screen quota banners. While an agent is exhausted, agent-to-agent `sb send` pings to it are refused immediately
+  with the reason, reset time, and healthy peers on the project; queued delivery is held until quota or context
+  recovers (while still allowing recovery slash commands like `/compact` and `/clear`); work-queue nudges skip
+  exhausted agents; project routing avoids exhausted leads when a healthy peer is available; and `sb agents`,
+  `sb context`, and the dashboard surface `no tokens` / `no context` badges.
+- **Account handoff & extra usage credits (`sb credits`).** With more than one account of the same kind, a Claude Code
+  or Antigravity agent whose account reaches 95 % of a limit moves to another account before the next message is typed
+  into it, or before it is launched. An idle agent with nothing queued stays where it is. If the limit hits mid-step,
+  the agent moves at once and is told to continue. A Claude Code agent under 80,000 tokens of context resumes the same
+  session; a larger one, and every Antigravity agent, starts a new session with a carry-over brief containing the
+  ledger state, last request, recent actions and last reply. Accounts listed as parked are never picked automatically.
+  For Antigravity accounts with paid AI credits, the hub polls balances, tracks hourly burn rate, runway, and spend
+  history (`sb credits`), and provides a per-agent owner toggle (`⚡` on the pane header or `sb credits --agent ID
+  --on|--off`) that sets `useG1Credits` per session so only chosen agents spend extra credits.
 - **Context auto-clear.** A Claude Code or Codex conversation that passes its model's context mark is cleared only at
-  a pause: turn finished, empty input box, no dialog, no background shells, and nobody viewing the terminal. The old
-  conversation is outlined into project memory, and the next message to the agent starts with a pointer to that
-  outline and the ledger state.
-- **Stuck terminals.** An Antigravity terminal whose turn ends asking for `/compact` gets it typed, followed by a
-  note to carry on. One whose turn dies on an API error is reported in the inbox with the error text.
+  a pause: turn finished, empty input box, no dialog, no background shells, and nobody viewing the terminal. If a turn
+  fails on `prompt too long`, delivery fails cleanly instead of deadlocking auto-clear. The old conversation is
+  outlined into project memory, and the next message to the agent starts with a pointer to that outline and the ledger
+  state.
+- **Stuck-terminal & transient API error recovery.** An Antigravity terminal at rest is checked automatically:
+  - Asks for `/compact` (or hits the prompt-size error): Switchboard types `/compact` and queues a carry-on note.
+  - Unsupported XHigh thinking level (`400`): Switchboard lowers the model to High, relaunches, and resumes the last
+    request.
+  - Transient API errors (`404 NOT_FOUND`, `408`, `500`, `502`, `503`, `504`): Switchboard automatically pokes the
+    agent to pick up where it left off (up to 3 retries within 30 minutes) before escalating to the owner inbox.
+  - Other non-retryable API errors are reported in the Owner Inbox with the exact error text.
 - **Rewind.** **Transcript** on a pane puts a Claude Code or Antigravity agent back to the moment before one of its
   messages: the CLI exits, the transcript is cut, and the same session resumes. Files on disk, jobs and the work
   queue stay. The same tool edits single transcript entries for Claude Code, Codex and Antigravity.
@@ -427,7 +450,9 @@ linked job has finished. The queue launches nothing itself.
 card memory (VRAM) after that host's reserve, and starts the command there as a transient systemd user unit
 `sb-job-<id>` with `MemoryMax` and `RuntimeMaxSec`. Defaults are 1 thread, 2 GiB and 12 hours. When nothing fits, the
 job is queued with the reason and retried at every probe. After 20 minutes a job is booked at what it uses, not what
-it declared. Heavy processes that did not come through `sb run` are listed as untracked.
+it declared. Heavy processes that did not come through `sb run` are listed as untracked. When paired with a GPU
+workboard, idle lease decay checks peer GPUs belonging to the same multi-GPU job so a waiting card in a tandem/pipeline
+workload is not reaped while its partner card is actively computing.
 
 **Fleet and halt (`sb fleet`, `sb halt`).** Hosts are ssh aliases in `~/.config/switchboard/hosts.json`; with no file
 the fleet is this machine. The hub probes each host every 30 seconds by piping a standard-library script through ssh,
@@ -512,8 +537,8 @@ its flags, examples and common workflows are in [docs/CLI.md](docs/CLI.md).
 | Messages and questions | `sb send`, `sb status`, `sb reply`, `sb ask`, `sb notify`, `sb inbox` |
 | Context, memory and claims | `sb context`, `sb note`, `sb memory`, `sb attest` |
 | Verified Ledger and branch search | `sb ledger`, `sb branch` |
-| Work and compute | `sb work`, `sb queue`, `sb run`, `sb jobs`, `sb stop`, `sb adopt`, `sb fleet`, `sb chain`, `sb autopilot`, `sb vast` |
-| Owner only | `sb broadcast`, `sb wrapup`, `sb brief`, `sb reads`, `sb outside`, `sb sessions`, `sb resume`, `sb subagents`, `sb trust`, `sb halt`, `sb unhalt`, `sb retention`, and the switches of `sb nodes`, `sb memory`, `sb fleet`, `sb autopilot` and `sb vast` |
+| Work and compute | `sb work`, `sb queue`, `sb run`, `sb jobs`, `sb stop`, `sb adopt`, `sb fleet`, `sb chain`, `sb autopilot`, `sb credits`, `sb vast` |
+| Owner only | `sb broadcast`, `sb wrapup`, `sb brief`, `sb reads`, `sb outside`, `sb sessions`, `sb resume`, `sb subagents`, `sb trust`, `sb halt`, `sb unhalt`, `sb retention`, and the switches of `sb nodes`, `sb memory`, `sb fleet`, `sb autopilot`, `sb credits` (`--price`, `--agent`) and `sb vast` |
 
 Owner-only commands act across projects. The hub accepts them from the dashboard, a Switchboard shell pane, the
 owner's own terminal or the paired phone, and refuses them from agents, except agents of the project named
@@ -600,10 +625,11 @@ Not protected:
 - Switchboard cannot read Gemini CLI's session files, so it confirms a typed message from the screen and does not
   record replies.
 - Coverage by agent. Mid-turn push, account handoff and rewind: Claude Code and Antigravity. Fork with Summon and
-  auto-clear: Claude Code and Codex. Ghost agents, helpers and transcript entry editing: Claude Code, Codex and
-  Antigravity. Stuck-terminal recovery: Antigravity. Gemini CLI, Hermes Agent and the built-in agent get a detached
-  terminal and message delivery only, and an atlas-ingine agent has no terminal. Helpers also need a model whose
-  size the hub knows. Mid-turn push is off by default.
+  auto-clear: Claude Code and Codex. Out-of-tokens / out-of-context protection, ghost agents, helpers and transcript
+  entry editing: Claude Code, Codex and Antigravity. Stuck-terminal recovery (auto-compact, XHigh downgrade, transient
+  404/5xx auto-poke) and extra usage credits toggle: Antigravity. Gemini CLI, Hermes Agent and the built-in agent get
+  a detached terminal and message delivery only, and an atlas-ingine agent has no terminal. Helpers also need a model
+  whose size the hub knows. Mid-turn push is off by default.
 - The memory writer needs a Claude account, the Antigravity CLI or Codex.
 - `sb attest`, claim checks and the commit gate verify that named evidence exists and passes. They do not judge
   whether the work is correct.

@@ -411,10 +411,13 @@ def work_nudge(hub, running=None):
     running = running or hub.t.running
     nudged = hub.s.setting("work_nudged", {}) or {}
     cutoff = time.time() - STALE_DAYS * 86400
+    use = hub.handoff.cached_usage() if hasattr(hub, "handoff") else None
     asked = []
     for a in hub.s.agents():
         aid = a["id"]
-        if a["provider"] not in discovery.AGENT_CLIS or a.get("role") == "helper" or not running(aid):
+        if a["provider"] not in discovery.AGENT_CLIS or a.get("role") == "helper" or a.get("paused") or not running(aid):
+            continue
+        if hasattr(hub, "agent_exhausted") and hub.agent_exhausted(a, use=use):
             continue
         if time.time() - (nudged.get(aid) or 0) < NUDGE_EVERY_S:
             continue

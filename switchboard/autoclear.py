@@ -75,8 +75,16 @@ def check(terms, agent, t):
         return
     lim = limit_for(s, agent.get("model"), agent["provider"])
     tokens = agent.get("context_tokens") or 0
+    ctx_err = None
     if not lim or tokens < lim:
-        return
+        from . import discovery, exhausted
+        path = discovery.transcript_path(agent["provider"], agent.get("session_id"), agent.get("account"))
+        tx = exhausted.transcript_exhaustion(path, agent["provider"])
+        if tx and tx.get("kind") == "out_of_context":
+            ctx_err = tx["reason"]
+            lim = lim or (agent.get("context_window") or tokens)
+        else:
+            return
     if aid in terms.switching or not t.alive:
         return
     if getattr(t, "listeners", None):
@@ -97,8 +105,9 @@ def check(terms, agent, t):
             "limit": lim}
     if not deferred:
         s.set_setting(_key(aid), mark)
-    s.event(aid, "system", f"auto-clear: context at {tokens // 1000}k, past the {lim // 1000}k limit for its model, "
-                           "and the agent is at rest; clearing (the conversation goes to the project memory)")
+    why_clear = (f"context overflow ({ctx_err})" if ctx_err
+                 else f"context at {tokens // 1000}k, past the {lim // 1000}k limit for its model")
+    s.event(aid, "system", f"auto-clear: {why_clear}, and the agent is at rest; clearing (the conversation goes to the project memory)")
     t.write("/new" if codex else "/clear")
     time.sleep(0.6)
     t.write("\r")

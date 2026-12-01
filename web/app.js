@@ -197,8 +197,12 @@ function lsJSON(k) { try { return JSON.parse(lsGet(k) || 'null'); } catch (e) { 
 
 /* ---------- small shared pieces ---------- */
 function stateDot() { return h('span', { class: 'dot' }); }
-const agentState = (a) => a.paused ? 'paused' : (STATE_WORD[a.state] || a.state || '');
-function setDot(dot, a) { setCls(dot, 'dot s-' + (a.paused ? 'paused' : a.state || 'stopped')); setAttr(dot, 'title', agentState(a)); }
+const exhaustedWord = (a) => !a.exhausted ? '' : (a.exhausted.kind === 'out_of_context' ? 'out of context' : 'out of tokens');
+const agentState = (a) => a.paused ? 'paused' : (a.exhausted ? exhaustedWord(a) : (STATE_WORD[a.state] || a.state || ''));
+function setDot(dot, a) {
+  setCls(dot, 'dot s-' + (a.paused ? 'paused' : a.exhausted ? 'exhausted' : a.state || 'stopped'));
+  setAttr(dot, 'title', a.exhausted ? `${exhaustedWord(a)}: ${a.exhausted.reason || ''}` : agentState(a));
+}
 function modelTag() { return h('span', { class: 'mtag' }); }
 function setModelTag(el, a) {
   if (a.provider === 'shell') { setCls(el, 'mtag'); setText(el, 'shell'); setAttr(el, 'title', 'Plain shell (' + (a.cwd || '~') + ')'); return; }
@@ -272,6 +276,8 @@ function poolPanel() {
   const lims = keyedList(limBox, (l) => l.key, limitRow);
   const cu = h('div', { class: 'pool-cu' });           // Colab compute units (Antigravity account only)
   const cuAt = h('div', { class: 'pool-cu-at' });     // when that balance last moved
+  const cr = h('div', { class: 'pool-cr' });           // Antigravity extra usage credits
+  const crAt = h('div', { class: 'pool-cr-at' });      // when credit balance last moved
   const agBox = h('div', { class: 'pool-ags' });
   const ags = keyedList(agBox, (id) => id, agentLink);
   const none = h('span', { class: 'muted small', text: 'no agents' });
@@ -283,7 +289,7 @@ function poolPanel() {
     const r = await api('POST', `/accounts/${enc(cur.name)}/gather`, {});
     toast(`${cur.name}: ${r.moved.length} moved` + (r.waiting.length ? `, ${r.waiting.length} moving as they go idle` : ''));
   });
-  const el = h('section', { class: 'pool' }, h('div', { class: 'pool-h' }, name, kind, email, note, gather), limBox, cu, cuAt, h('div', { class: 'pool-ag' }, agBox, none));
+  const el = h('section', { class: 'pool' }, h('div', { class: 'pool-h' }, name, kind, email, note, gather), limBox, cr, crAt, cu, cuAt, h('div', { class: 'pool-ag' }, agBox, none));
   return {
     el,
     update(acc) {
@@ -294,6 +300,29 @@ function poolPanel() {
       const how = [{ key: 'API key', none: 'no key' }[acc.auth] || 'login', acc.model].filter(Boolean).join(' · ');
       setText(email, how); setAttr(email, 'title', acc.label || how);
       lims.sync((acc.limits || []).map(normLimit));
+      const g = acc.credits;
+      const showCr = !!(g && ((g.remaining || 0) > 0 || (g.spent_total || 0) > 0));
+      cr.hidden = !showCr;
+      crAt.hidden = !(showCr && g.changed_at);
+      if (showCr) {
+        const fmtI = (x) => Number(x || 0).toLocaleString(undefined, { maximumFractionDigits: 1 });
+        const usd = (x) => x == null ? '' : ` ($${Number(x).toFixed(2)})`;
+        const run = g.runway_h == null ? '' : g.runway_h >= 48 ? ` · ${(g.runway_h / 24).toFixed(1)}d left` : ` · ${g.runway_h}h left`;
+        const burn = g.rate_per_h > 0 ? ` · burning ${fmtI(g.rate_per_h)}/h${usd(g.usd_per_h)}${run}` : '';
+        const s24 = ` · 24h: ${fmtI(g.spent_24h)} spent${usd(g.usd_spent_24h)}`;
+        setText(cr, `Usage credits: ${fmtI(g.remaining)} left${usd(g.usd_remaining)}${burn}${s24}`);
+        const tip = [
+          `1h spent: ${fmtI(g.spent_1h)}${usd(g.usd_spent_1h)} · 24h: ${fmtI(g.spent_24h)}${usd(g.usd_spent_24h)} · 7d: ${fmtI(g.spent_7d)} · total: ${fmtI(g.spent_total)}${usd(g.usd_spent_total)}`,
+          g.credits_per_turn_24h != null ? `24h efficiency: ${g.credits_per_turn_24h} credits/turn` + (g.usd_per_turn_24h != null ? ` ($${Number(g.usd_per_turn_24h).toFixed(4)}/turn)` : '') + (g.credits_per_100k_tokens_24h != null ? ` · ${g.credits_per_100k_tokens_24h}/100k non-cache tok` : '') : 'Run `sb credits` for full breakdown (--price USD_PER_1K for $ cost)',
+          g.read_at ? `read ${ago(g.read_at)}` : '',
+        ].filter(Boolean).join('\n');
+        setAttr(cr, 'title', tip);
+      }
+      if (showCr && g.changed_at) {
+        const d = new Date(g.changed_at);
+        const day = d.toDateString() === new Date().toDateString() ? '' : d.toLocaleDateString(undefined, { weekday: 'short' }) + ' ';
+        setText(crAt, `credits last changed ${day}${d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })} (${ago(g.changed_at)})`);
+      }
       const c = acc.colab;
       cu.hidden = !c;
       cuAt.hidden = !(c && c.changed_at);
@@ -743,13 +772,14 @@ function openQueue(aid) {
   document.body.append(dialog); dialog.showModal(); refresh();
 }
 
-/* ---------- marks: who is the project's lead, illustrator, architect ---------- */
+/* ---------- marks: who is the project's lead, illustrator, architect (+ per-agent extra usage credits) ---------- */
 const MARKS = [
   ['lead', 'Lead', 'messages written to this project land on this agent', '<path d="M2 13h12M2.6 10.5 1.6 4.5 5 7.5l3-5 3 5 3.4-3-1 6z"/>'],
   ['illustrator', 'Illustration', 'this agent makes the project\'s illustrations; it keeps out of the other seats and a fold leaves it', '<path d="M14 2 7.5 8.5M9.5 4.5l2 2M6.5 9c-1.6 0-2.6 1-2.6 2.4 0 1-.8 1.6-2 1.6 1 .9 2 1 3 1 1.9 0 3.1-1.2 3.1-3z"/>'],
   ['architect', 'Architect', 'the project\'s general architect: design questions and reviews go here', '<circle cx="8" cy="3" r="1.4"/><path d="M7.4 4.3 4.2 14M8.6 4.3 11.8 14M5.4 10.4h5.2"/>'],
 ];
-/* toggle=true: three buttons that pin or unpin each mark on the agent; false: only the marks it carries, read-only */
+const CREDIT_SVG = '<path d="M9.5 1.5 3.5 9h4.5l-1.5 5.5L12.5 7H8z"/>';
+/* toggle=true: buttons that pin/unpin each mark + Extra Usage Credits on Antigravity; false: only active marks, read-only */
 function markSet(toggle) {
   const el = h('span', { class: 'mks' });
   const btns = {};
@@ -767,6 +797,20 @@ function markSet(toggle) {
     });
     btns[role] = b; el.append(b);
   }
+  const credBtn = h(toggle ? 'button' : 'span', { class: 'mk cred off', type: toggle ? 'button' : null, hidden: true });
+  credBtn.innerHTML = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${CREDIT_SVG}</svg>`;
+  if (toggle) credBtn.addEventListener('click', async (e) => {
+    e.preventDefault(); e.stopPropagation();
+    if (!cur || cur.provider !== 'antigravity') return;
+    const on = !cur.use_credits;
+    try {
+      const r = await api('POST', `/agents/${enc(cur.id)}/credits`, { on });
+      const how = r.relaunched ? ' (relaunching)' : (r.busy_deferred ? ' (takes effect after current turn / next relaunch)' : '');
+      toast(`Extra usage credits ${on ? 'ON' : 'OFF'} for ${agentName(cur)}${how}`);
+    } catch (err) { toast(err.message, 'err'); }
+    tick();
+  });
+  el.append(credBtn);
   return {
     el,
     update(a) {
@@ -779,7 +823,14 @@ function markSet(toggle) {
         setAttr(b, 'title', `${label}: ${what}. ` + (m === 'on' ? 'Pinned by you.' : m === 'auto' ? 'Chosen by Switchboard because nobody is pinned.' : 'Not this agent.')
           + (toggle ? (m === 'on' ? ' Click to unpin.' : ' Click to pin it here.') : ''));
       }
-      el.hidden = !cur || (!toggle && !Object.keys(cur.marks || {}).length);
+      const isAgy = !!(cur && cur.provider === 'antigravity');
+      const credOn = isAgy && !!cur.use_credits;
+      setCls(credBtn, 'mk cred ' + (credOn ? 'on' : 'off'));
+      credBtn.hidden = !isAgy || (!toggle && !credOn);
+      if (toggle) setAttr(credBtn, 'aria-pressed', credOn ? 'true' : 'false');
+      setAttr(credBtn, 'title', 'Extra usage credits (useG1Credits): ' + (credOn ? 'ON — this agent may spend account AI credits when free quota runs out.' : 'OFF — free subscription quota only.')
+        + (toggle ? (credOn ? ' Click to turn off.' : ' Click to turn on.') : ''));
+      el.hidden = !cur || (!toggle && !Object.keys(cur.marks || {}).length && !credOn);
     },
   };
 }
@@ -816,8 +867,9 @@ function agentRow() {
   q.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); openQueue(aid); });
   q.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); openQueue(aid); } });
   const blk = h('span', { class: 'badge warn', text: 'blocked' });
+  const exh = h('span', { class: 'badge fail' });
   const mks = markSet(false);
-  const el = h('a', { class: 'arow' }, dot, title, mks.el, id, h('span', { class: 'spacer' }), q, blk, acct, mt, st);
+  const el = h('a', { class: 'arow' }, dot, title, mks.el, id, h('span', { class: 'spacer' }), q, exh, blk, acct, mt, st);
   el.addEventListener('click', (e) => e.stopPropagation());
   return {
     el,
@@ -832,6 +884,11 @@ function agentRow() {
       setText(q, a.queued ? a.queued + (a.paused ? ' paused' : ' queued') : ''); q.hidden = !a.queued;
       setAttr(q, 'title', a.queued ? 'View pending messages: ' + queueWhy(a) : '');
       setAttr(q, 'aria-label', `View ${a.queued || 0} pending messages for ${agentName(a)}`);
+      exh.hidden = !a.exhausted;
+      if (a.exhausted) {
+        setText(exh, a.exhausted.kind === 'out_of_context' ? 'no context' : 'no tokens');
+        setAttr(exh, 'title', a.exhausted.reason || exhaustedWord(a));
+      }
       blk.hidden = !a.launch_block; setAttr(blk, 'title', a.launch_block || '');
     },
   };
@@ -1544,6 +1601,8 @@ function makePane(idx, pid, view) {
   memBtn.onclick = () => { const a = id && S.agents.get(id); if (a) openMemFiles(a.project, id); };
   const rewBtn = h('button', { class: 'pbtn', type: 'button', text: 'Transcript', title: 'Rewind this agent to the moment before one of its messages, or edit any entry of its transcript', hidden: true });
   rewBtn.onclick = () => { if (id) openRewind(id); };
+  const rdrBtn = h('button', { class: 'pbtn', type: 'button', text: '↻', title: 'Force-redraw this terminal (clears display glitches without interrupting the agent)', hidden: true });
+  rdrBtn.onclick = () => redrawPane();
   // the attest box: this agent must back any "done" with sb attest, and every request it gets says so (claims.py)
   const attBox = h('input', { type: 'checkbox' });
   const attLbl = h('label', { class: 'pn-attest', hidden: true, title: 'Attest: this agent must run sb attest (the hub checks its evidence and asks "are you sure?") before it reports work as done. Every request it gets says so, and a report with no receipt is sent back.' }, attBox, h('span', { text: 'attest' }));
@@ -1558,7 +1617,7 @@ function makePane(idx, pid, view) {
   const mks = markSet(true);
   const renBtn = h('button', { class: 'pbtn rn-btn', type: 'button', text: '✎', title: 'Rename this panel (no relaunch; the id other agents write to stays the same)', hidden: true });
   renBtn.onclick = () => renameInline(picker.el, cur);
-  const hdr = h('div', { class: 'pn-h' }, num, dot, picker.el, renBtn, mks.el, st, conn, queueBtn, note, h('span', { class: 'spacer' }), meta, attLbl, ctxBtn, memBtn, rewBtn);
+  const hdr = h('div', { class: 'pn-h' }, num, dot, picker.el, renBtn, mks.el, st, conn, queueBtn, note, h('span', { class: 'spacer' }), meta, attLbl, ctxBtn, memBtn, rewBtn, rdrBtn);
   const rcHead = h('span', { class: 'rc-head' });
   const rcBody = h('div', { class: 'rc-body', hidden: true });
   const rcMore = h('button', { class: 'pbtn', type: 'button', text: 'Details' });
@@ -1623,6 +1682,16 @@ function makePane(idx, pid, view) {
     if (!term || !visible || box.clientWidth < 20 || box.clientHeight < 20) return;
     try { fit.fit(); } catch (e) { /* not measurable yet */ }
     sendSize(force);
+    if (force && term.rows > 0) {
+      try { term.refresh(0, term.rows - 1); } catch (e) { /* ignore */ }
+    }
+  }
+  function redrawPane() {
+    if (!term || !id || isOmniAgent(cur)) return;
+    term.reset();
+    fitNow(true);
+    sendJ({ t: 'redraw', cols: term.cols, rows: term.rows });
+    term.focus();
   }
   function scheduleFit() { clearTimeout(fitTimer); fitTimer = setTimeout(() => fitNow(false), 60); }
 
@@ -1702,7 +1771,7 @@ function makePane(idx, pid, view) {
       return true;
     });
     box.addEventListener('paste', onPaste, true);
-    box.addEventListener('contextmenu', (e) => { e.preventDefault(); termMenu(e.clientX, e.clientY, term); });
+    box.addEventListener('contextmenu', (e) => { e.preventDefault(); termMenu(e.clientX, e.clientY, term, redrawPane); });
     ro = new ResizeObserver(scheduleFit);
     ro.observe(box);
     if (id) window.__sbTerms[id] = term;
@@ -1788,11 +1857,13 @@ function makePane(idx, pid, view) {
     setDot(dot, a);
     setText(st, !id ? '' : a.switching ? `switching to ${a.switching.to}…` : agentState(a));
     const bits = [];
+    if (a.exhausted) bits.push(`${exhaustedWord(a)}: ${a.exhausted.reason || ''}`);
     if (a.launch_block) bits.push('blocked: ' + a.launch_block);
     queueBtn.hidden = !a.queued;
     renBtn.hidden = !id; mks.update(id && AGENT_CLIS.includes(a.provider) ? a : null);
     ctxBtn.hidden = !id || !['claude', 'codex'].includes(a.provider);
     memBtn.hidden = rewBtn.hidden = !id || !AGENT_CLIS.includes(a.provider);
+    rdrBtn.hidden = !id || isOmniAgent(a);
     attLbl.hidden = !id || !AGENT_CLIS.includes(a.provider);
     if (document.activeElement !== attBox) attBox.checked = !!a.attest;
     setText(queueBtn, `${a.queued || 0} pending · View messages`);
@@ -1835,7 +1906,12 @@ function makePane(idx, pid, view) {
       visible = true;
       ensureTerm();
       if (!was) { if (id) connect(); else showOverlay('empty', 'Pick an agent for this pane.', '', null); }
-      requestAnimationFrame(() => fitNow(false));
+      requestAnimationFrame(() => {
+        fitNow(false);
+        if (term && term.rows > 0) {
+          try { term.refresh(0, term.rows - 1); } catch (e) { /* ignore */ }
+        }
+      });
     },
     hide() { el.hidden = true; visible = false; disconnect(); },
     focus() { if (term) term.focus(); },
@@ -1851,7 +1927,7 @@ function makePane(idx, pid, view) {
 
 /* right-click menu on a terminal: Copy / Paste / Select all (the desktop window has no menu of its own) */
 let TMENU = null;
-function termMenu(x, y, term) {
+function termMenu(x, y, term, onRedraw) {
   if (!TMENU) {
     TMENU = h('div', { class: 'tmenu', role: 'menu', hidden: true });
     document.body.append(TMENU);
@@ -1861,7 +1937,7 @@ function termMenu(x, y, term) {
   const close = () => { TMENU.hidden = true; term.focus(); };
   const item = (label, key, enabled, fn) => h('button', { type: 'button', role: 'menuitem', disabled: !enabled,
     onclick: () => { close(); fn(); } }, h('span', { text: label }), h('kbd', { text: key }));
-  TMENU.replaceChildren(
+  const items = [
     item('Copy', 'Ctrl+C', term.hasSelection(), () => {
       const sel = term.getSelection();
       (navigator.clipboard ? navigator.clipboard.writeText(sel) : Promise.reject(new Error('no clipboard')))
@@ -1871,7 +1947,10 @@ function termMenu(x, y, term) {
       (navigator.clipboard && navigator.clipboard.readText ? navigator.clipboard.readText() : Promise.reject(new Error('no clipboard')))
         .then((t) => { if (t) term.paste(t); }, () => toast('This window does not let a menu read the clipboard; press Ctrl+V', 'err'));
     }),
-    item('Select all', '', true, () => term.selectAll()));
+    item('Select all', '', true, () => term.selectAll()),
+  ];
+  if (onRedraw) items.push(item('Redraw terminal', '', true, onRedraw));
+  TMENU.replaceChildren(...items);
   TMENU.hidden = false;
   const r = TMENU.getBoundingClientRect();
   TMENU.style.left = Math.min(x, innerWidth - r.width - 4) + 'px';

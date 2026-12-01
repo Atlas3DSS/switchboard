@@ -40,6 +40,18 @@ Error ID: 6dab2dc0-48f4-4a5f-b084-94c958626eeb-1726
 
 >
 """
+ERR_404 = """> [from lead-agent via sb] finish the build
+
+● Bash(sb jobs show job-1201005026-091f9f --log 400) (ctrl+o to expand)
+
+⚠ NOT_FOUND (code 404): Requested entity was not found.
+Error ID: d148005d-38a0-4999-bcba-9b734a6420e2-244
+────────────────────────────────────────────────────────────
+───────────────────────────────────────────────
+>
+"""
+ERR_503 = ERR_404.replace("NOT_FOUND (code 404): Requested entity was not found.",
+                          "UNAVAILABLE (code 503): Service temporarily unavailable.")
 TOO_BIG = ERR.replace("Thinking level is unsupported: THINKING_LEVEL_XHIGH",
                       "The request could not be processed by the model. Please retry; if the error persists, "
                       "reduce the size of the prompt or conversation history.")
@@ -96,6 +108,8 @@ class Stuck(unittest.TestCase):
         self.assertEqual(stuck.read(TOO_BIG)[0], "compact")
         self.assertEqual(stuck.read(ERR), ("error", "INVALID_ARGUMENT (code 400): Thinking level is unsupported: "
                                                     "THINKING_LEVEL_XHIGH"))
+        self.assertEqual(stuck.read(ERR_404), ("retry", "NOT_FOUND (code 404): Requested entity was not found."))
+        self.assertEqual(stuck.read(ERR_503), ("retry", "UNAVAILABLE (code 503): Service temporarily unavailable."))
         quoted = ERR.replace("\n>\n", "\n\n  That error in your paste came from the model setting.\n  It is fixed now.\n  Carrying on.\n\n>\n")
         for screen in (QUOTA, DONE, TALK, quoted, "", "no composer here"):
             self.assertIsNone(stuck.read(screen))
@@ -155,6 +169,27 @@ class Stuck(unittest.TestCase):
         self.assertEqual(self.terms.pages, [])
         ms = self.s.q("SELECT body FROM messages WHERE to_agent=?", (a["id"],))
         self.assertIn("XHigh", ms[0]["body"])
+
+    def test_transient_404_auto_pokes_then_pages_after_limit(self):
+        orig_cd = stuck.TRANSIENT_COOLDOWN_S
+        stuck.TRANSIENT_COOLDOWN_S = 0
+        try:
+            a, t = self.agent(), FakeTerm(ERR_404)
+            for i in range(stuck.TRANSIENT_MAX):
+                t.last_output = time.time() - 60 - i
+                stuck.check(self.terms, a, t)
+            ms = self.s.q("SELECT body, from_agent FROM messages WHERE to_agent=?", (a["id"],))
+            self.assertEqual(len(ms), stuck.TRANSIENT_MAX)
+            self.assertEqual(ms[0]["from_agent"], "system")
+            self.assertIn("NOT_FOUND (code 404)", ms[0]["body"])
+            self.assertEqual(self.terms.pages, [])
+            # One more 404 inside the window stops poking and pages the owner
+            t.last_output = time.time() - 120
+            stuck.check(self.terms, a, t)
+            self.assertEqual(len(self.terms.pages), 1)
+            self.assertIn("auto-pokes failed", self.terms.pages[0][1])
+        finally:
+            stuck.TRANSIENT_COOLDOWN_S = orig_cd
 
 
 if __name__ == "__main__":

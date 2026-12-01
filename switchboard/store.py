@@ -173,7 +173,7 @@ class Store:
                           ("migrate_since", "TEXT"), ("last_reply_at", "TEXT"), ("context_tokens", "INTEGER"),
                           ("context_window", "INTEGER"), ("tokens_24h", "INTEGER"), ("last_turn", "TEXT"),
                           ("role", "TEXT"), ("default_mode", "TEXT"), ("fork_from", "TEXT"),
-                          ("ghost", "INTEGER DEFAULT 0")):
+                          ("ghost", "INTEGER DEFAULT 0"), ("use_credits", "INTEGER DEFAULT 0")):
             if col not in acols:
                 self.db.execute(f"ALTER TABLE agents ADD COLUMN {col} {decl}")
 
@@ -294,8 +294,8 @@ class Store:
     def agent(self, aid):
         r = self.one("SELECT * FROM agents WHERE id=?", (aid,))
         if r:
-            for k in ("paused", "project_pinned", "attached", "gone"):
-                r[k] = bool(r[k])
+            for k in ("paused", "project_pinned", "attached", "gone", "use_credits"):
+                r[k] = bool(r.get(k))
         return r
 
     def agents(self, include_gone=False):

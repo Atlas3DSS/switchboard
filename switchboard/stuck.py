@@ -10,9 +10,12 @@ composer), and only once the terminal has been at rest for QUIET_S:
                       the prompt or conversation history". The hub types /compact itself, then queues a note telling
                       the agent it was done and to carry on. At most once per RETRY_S per agent; an agent that asks
                       again sooner is paged to the owner instead.
-  API error           the turn ended on "⚠ NAME (code N): ..." (a model or setting the API refuses, for example).
-                      Nothing safe to type for the owner, so the owner is paged with the error text. 429 is left to
-                      hub.quota_tick, which already pages it with the reset time.
+  transient error     the turn ended on a retryable API error (404 NOT_FOUND, 408/500/502/503/504). The hub
+                      queues a short system poke telling the agent to pick up where it left off. Bounded to
+                      TRANSIENT_MAX pokes per TRANSIENT_WINDOW_S; further failures page the owner instead.
+  API error           the turn ended on another "⚠ NAME (code N): ..." (a model or setting the API refuses,
+                      for example). Nothing safe to type for the owner, so the owner is paged with the error
+                      text. 429 is left to hub.quota_tick, which already pages it with the reset time.
 """
 import re
 import threading
@@ -23,7 +26,12 @@ from . import antigravity
 QUIET_S = 20     # at rest this long before anything is read as stuck
 RETRY_S = 1800   # one /compact per agent in this long
 NUDGE_S = 25     # the carry-on note is queued this long after /compact is typed (delivery then waits for rest)
+TRANSIENT_CODES = frozenset({"404", "408", "500", "502", "503", "504"})
+TRANSIENT_MAX = 3          # max auto-pokes per agent inside TRANSIENT_WINDOW_S before paging the owner
+TRANSIENT_WINDOW_S = 1800  # sliding window for transient auto-pokes (30 min)
+TRANSIENT_COOLDOWN_S = 30  # minimum spacing between consecutive auto-pokes
 PROMPT = re.compile(r"^>(\s|$)")
+DIVIDER = re.compile(r"^[\s─━═\-_]+$")
 ASKS = re.compile(r"(?:please|recommend(?: that)? you|need you to|ask you to|you (?:can|should|must|need to|will need to))"
                   r"\s+(?:now\s+)?(?:run|use|type|enter)\s+(?:the\s+)?[*`]*/compact\b", re.I)
 ERROR = re.compile(r"^\s*⚠\s*(\w+ \(code (\d+)\): .+?)\s*$", re.M)
@@ -31,6 +39,9 @@ TOO_BIG = re.compile(r"reduce the size of the prompt or conversation history", r
 XHIGH_NOTE = ("[sb: your last turn died because your model was set to XHigh thinking, which the API refuses. Switchboard "
               "relaunched you on {model}. Nothing you were asked was answered: read the last message you were given "
               "above and do it now.]")
+RETRY_POKE = ("[sb: your last turn stopped on a transient API error ({what}) and went idle "
+              "(auto-retry {attempt}/{max}). Pick up right where you left off — continue your active task "
+              "or last request without waiting for the owner.]")
 NUDGE = ("[sb: you asked for /compact. Switchboard ran it for you just now; the owner was not at your terminal and "
          "nobody else was going to. Carry on with the work you were holding, including anything asked of you while "
          "you waited. Do not end a turn waiting for someone to type a slash command: if you are truly blocked, "
@@ -46,14 +57,25 @@ def last_turn(screen):
     return "\n".join(lines[(at[-2] + 1) if len(at) > 1 else 0:at[-1]])
 
 
+def turn_tail(turn, n=3):
+    """Last n substantive lines of a turn (ignoring blank and horizontal-rule divider lines)."""
+    return "\n".join([l for l in turn.splitlines() if l.strip() and not DIVIDER.match(l)][-n:])
+
+
 def read(screen):
-    """("compact", why) | ("error", text) | None for a screen at rest."""
+    """("compact", why) | ("retry", text) | ("error", text) | None for a screen at rest."""
     turn = last_turn(screen)
-    # an error ends the turn: only the turn's last lines count, so an error quoted in the prompt or a reply does not
-    err = ERROR.search("\n".join([l for l in turn.splitlines() if l.strip()][-3:]))
+    # an error ends the turn: only the turn's last substantive lines count, so an error quoted earlier in a reply does not
+    tail = turn_tail(turn, 3)
+    from . import exhausted
+    if exhausted.AGY_QUOTA_RE.search(tail):
+        return None  # quota/429 exhaustion is handled by handoff.py, exhausted.py, and hub.quota_tick
+    err = ERROR.search(tail)
     if err and TOO_BIG.search(turn):
         return "compact", "its turn ended on the API refusing the size of the conversation"
     if err and err.group(2) != "429":
+        if err.group(2) in TRANSIENT_CODES:
+            return "retry", err.group(1)[:300]
         return "error", err.group(1)[:300]
     if ASKS.search(" ".join(turn.split())):
         return "compact", "it asked for /compact"
@@ -111,6 +133,32 @@ def check(terms, agent, t):
 
             threading.Thread(target=lower, daemon=True).start()
             return
+    if kind == "retry":
+        from . import exhausted
+        if exhausted.status(terms, agent):
+            return
+        now_t = time.time()
+        pokes = [ts for ts in seen.get("pokes", []) if now_t - ts < TRANSIENT_WINDOW_S]
+        seen["pokes"] = pokes
+        if pokes and now_t - pokes[-1] < TRANSIENT_COOLDOWN_S:
+            return
+        if len(pokes) >= TRANSIENT_MAX:
+            s.event(aid, "error", f"turn stopped repeatedly on transient API error ({TRANSIENT_MAX} auto-pokes in "
+                    f"{TRANSIENT_WINDOW_S // 60}m failed): {what}")
+            terms.page(aid, f"stopped on repeated transient API errors ({TRANSIENT_MAX} auto-pokes failed): {what}",
+                       f"stuck:{aid}:transient:{int(pokes[0])}")
+            return
+        pokes.append(now_t)
+        attempt = len(pokes)
+        s.event(aid, "system", f"turn stopped on transient API error ({what}): auto-poking to resume "
+                f"(attempt {attempt}/{TRANSIENT_MAX})")
+        try:
+            s.enqueue(aid, RETRY_POKE.format(what=what, attempt=attempt, max=TRANSIENT_MAX), frm="system",
+                      idem=f"stuck-retry:{aid}:{int(now_t)}:{attempt}")
+        except Exception as e:
+            s.event(aid, "error", f"stuck: could not enqueue transient retry poke: {e}")
+            terms.page(aid, f"stopped on an API error and is sitting idle: {what}", f"stuck:{aid}:{what}")
+        return
     if kind == "error":
         s.event(aid, "error", f"its turn ended on an API error: {what}")
         terms.page(aid, f"stopped on an API error and is sitting idle: {what}", f"stuck:{aid}:{what}")

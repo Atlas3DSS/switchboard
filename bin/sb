@@ -88,6 +88,8 @@
   sb stop <id> [--reason "..."]     stop a job (queued or running)
   sb adopt <unit|pid> --name NAME [--host H] [--threads N --mem GIB --gpu GIB]
                                     watch an existing unit as a job without relaunching it (never halted)
+  sb credits [--refresh] [--n 20] [--price USD_PER_1K|off] [--agent ID --on|--off] [--json]
+                                    Antigravity extra usage credits: balance, burn rate, spend log & per-agent toggle
 """
 import argparse
 import http.client
@@ -1041,6 +1043,58 @@ def autopilot_cmd(args):
     return 0
 
 
+def credits_cmd(args):
+    if args.agent:
+        if not (args.on or args.off):
+            sys.exit("sb: specify --on or --off with --agent")
+        r = call("POST", f"/api/agents/{args.agent}/credits", {"on": bool(args.on), "confirm": bool(args.confirm)})
+        if args.json:
+            print(json.dumps(r, indent=2))
+            return 0
+        how = " (relaunched)" if r.get("relaunched") else (" (busy: takes effect on next relaunch)" if r.get("busy_deferred") else "")
+        print(f"{args.agent}: extra usage credits {'ON' if r['use_credits'] else 'OFF'}{how}")
+        return 0
+    if args.price is not None:
+        raw = str(args.price).strip().lower()
+        val = None if raw in ("off", "none", "clear", "") else float(raw)
+        r = call("POST", "/api/credits/config", {"usd_per_1k": val, "refresh": bool(args.refresh)})
+    else:
+        q = urllib.parse.urlencode({"refresh": 1 if args.refresh else 0, "n": args.n})
+        r = call("GET", f"/api/credits?{q}")
+    if args.json:
+        print(json.dumps(r, indent=2))
+        return 0
+    price = r.get("usd_per_1k")
+    print("ANTIGRAVITY USAGE CREDITS" + (f"  (price: ${price:g} / 1,000 credits)" if price is not None else "  (set --price USD_PER_1K for $ estimates)"))
+    for a in r.get("accounts") or []:
+        c = a.get("credits")
+        if not c:
+            print(f"\n{a['name']} ({a.get('email') or '-'}): no reading yet")
+            continue
+        usd_rem = f" (${c['usd_remaining']:.2f})" if c.get("usd_remaining") is not None else ""
+        rate = f"{c['rate_per_h']:g}/h" + (f" (${c['usd_per_h']:.2f}/h)" if c.get("usd_per_h") else "") if c.get("rate_per_h") else "0/h"
+        run = (f", runway {c['runway_h'] / 24:.1f}d" if c["runway_h"] >= 48 else f", runway {c['runway_h']}h") if c.get("runway_h") else ""
+        print(f"\n{a['name']} ({a.get('email') or '-'}): {c['remaining']:,} left{usd_rem}  |  burn {rate}{run}")
+        ena = a.get("enabled_agents") or []
+        print(f"  extra usage ON: {', '.join(ena) if ena else '(none — toggle lightning button on an agent pane)'}")
+        u1 = f" (${c['usd_spent_1h']:.2f})" if c.get("usd_spent_1h") is not None else ""
+        u24 = f" (${c['usd_spent_24h']:.2f})" if c.get("usd_spent_24h") is not None else ""
+        utot = f" (${c['usd_spent_total']:.2f})" if c.get("usd_spent_total") is not None else ""
+        print(f"  spent: 1h={c['spent_1h']:,}{u1}  24h={c['spent_24h']:,}{u24}  7d={c['spent_7d']:,}  total={c['spent_total']:,}{utot}  topups={c['topup_total']:,}")
+        if c.get("turns_24h"):
+            cpt = f"{c['credits_per_turn_24h']}/turn" + (f" (${c['usd_per_turn_24h']:.4f}/turn)" if c.get("usd_per_turn_24h") is not None else "") if c.get("credits_per_turn_24h") is not None else "-"
+            c100k = f"{c['credits_per_100k_tokens_24h']}/100k non-cache tok" if c.get("credits_per_100k_tokens_24h") is not None else "-"
+            print(f"  24h rate: {c['turns_24h']} turns, {c['noncache_tokens_24h']:,} in+out tok, {c['cache_read_tokens_24h']:,} cache-read tok  |  {cpt}  |  {c100k}")
+        if c.get("changed_at"):
+            print(f"  last changed: {c['changed_at']}  (read {c.get('read_at') or '-'})")
+        for ev in (c.get("recent") or [])[:args.n]:
+            ags = ", ".join(f"{x['agent']}({x['model']} {x['turns']}t)" for x in (ev.get("agents") or []))
+            sign = "+" if (ev.get("delta") or 0) > 0 else ""
+            print(f"    {(ev.get('ts') or '')[:19]}  {ev.get('kind'):<6} {ev.get('prev')} -> {ev.get('remaining')} ({sign}{ev.get('delta')}, {ev.get('elapsed_s', 0)}s)"
+                  + (f"  [{ags}]" if ags else ""))
+    return 0
+
+
 def adopt_cmd(args):
     b = {"name": args.name, "host": args.host, "agent": me(), "project": args.project, "threads": args.threads,
          "mem_mib": int(args.mem * 1024) if args.mem else 0}
@@ -1463,6 +1517,15 @@ def main():
     br.add_argument("--no-commit", action="store_true")
     br.add_argument("--tag", action="append", default=[])
     br.add_argument("--json", action="store_true")
+    cr = sub.add_parser("credits")
+    cr.add_argument("--refresh", action="store_true", help="poll agy -p /credits right now")
+    cr.add_argument("--n", type=int, default=20, help="recent spend/topup events to show")
+    cr.add_argument("--price", default=None, metavar="USD_PER_1K", help="owner: set $/1,000 credits (or 'off' to clear)")
+    cr.add_argument("--agent", default=None, help="owner: toggle extra usage credits on one Antigravity agent")
+    cr.add_argument("--on", action="store_true", help="enable extra usage credits for --agent")
+    cr.add_argument("--off", action="store_true", help="disable extra usage credits for --agent")
+    cr.add_argument("--confirm", action="store_true", help="relaunch even if --agent is busy")
+    cr.add_argument("--json", action="store_true")
     st = sub.add_parser("status")
     st.add_argument("id")
     raw_argv = sys.argv[1:]
@@ -1479,8 +1542,14 @@ def main():
 
     if args.cmd == "agents":
         for x in call("GET", "/api/agents")["agents"]:
-            print(f"{x['id']:<28} {x['state']:<9} {x['provider']}/{x['account'] or '-':<8} {x['mode']:<9} "
-                  f"{x['project'] or '-':<18} {(x['last_text'] or '').splitlines()[-1][:60] if x['last_text'] else ''}")
+            ex = x.get("exhausted")
+            st = ("no-ctx" if ex["kind"] == "out_of_context" else "no-tokens") if ex else x["state"]
+            tail = (x["last_text"] or "").splitlines()[-1][:60] if x["last_text"] else ""
+            if ex:
+                tag = "OUT OF CONTEXT" if ex["kind"] == "out_of_context" else "OUT OF TOKENS"
+                tail = f"[{tag}: {ex['reason']}]"
+            print(f"{x['id']:<28} {st:<10} {x['provider']}/{x['account'] or '-':<8} {x['mode']:<9} "
+                  f"{x['project'] or '-':<18} {tail}")
     elif args.cmd == "projects" and args.action == "kill":
         if not args.project:
             sys.exit("sb projects kill <project-id>")
@@ -1502,6 +1571,8 @@ def main():
                                              "hop": int(os.environ.get("SB_HOP", "-1")) + 1})
         m = res["message"]
         print(f"{m['id']} {m['state']}{' (already sent — not sent again)' if res['duplicate'] else ''}")
+        if res.get("warning"):
+            print(f"warning: {res['warning']}", file=sys.stderr)
         if args.wait:
             end = time.time() + args.timeout
             while time.time() < end:
@@ -1620,8 +1691,13 @@ def main():
                  if res.get("reads") and not res.get("read_only") else ""))
         for a in res["agents"]:
             fork = f", fork of {a['forked_from']}" if a["forked_from"] else ""
+            ex = a.get("exhausted")
+            st = a["state"]
+            if ex:
+                tag = "OUT OF CONTEXT" if ex["kind"] == "out_of_context" else "OUT OF TOKENS"
+                st = f"{tag}: {ex['reason']} — do not ping"
             print(f"\n{a['id']}{' (you)' if a['you'] else ''} - {a['title']} ({a['provider']} {a['model'] or ''}, "
-                  f"{a['state']}{fork})")
+                  f"{st}{fork})")
             if a["asked"]:
                 print(f"  last asked: {a['asked']}")
             if a["said"]:
@@ -1960,6 +2036,8 @@ def main():
         if r["agent"]:
             print(f"agent {r['agent']}, project {r['project']}, {r['provider']} {r.get('model') or 'default model'}\n")
         print(r["note"])
+    elif args.cmd == "credits":
+        return credits_cmd(args)
     elif args.cmd == "status":
         print(json.dumps(call("GET", f"/api/messages/{args.id}"), indent=1))
     return 0

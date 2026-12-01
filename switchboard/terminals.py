@@ -52,17 +52,57 @@ CLEAR_SCREEN = b"\x1b[2J"
 CLEAR_FULL = b"\x1b[0m\x1b[?25h\x1b[r\x1b[2J\x1b[3J\x1b[H"
 
 
+_ESC_PREFIXES = (SYNC_BEGIN, SYNC_END, CLEAR_SCREEN)
+_MAX_ESC_PREFIX = max(len(p) for p in _ESC_PREFIXES) - 1
+_ESC_CARRY_HOLD_S = 0.05
+
+
+def _trailing_esc_prefix_len(data):
+    """If data ends with a proper prefix of SYNC_BEGIN/SYNC_END/CLEAR_SCREEN, return its length, else 0."""
+    n = len(data)
+    if not n:
+        return 0
+    start = max(0, n - _MAX_ESC_PREFIX)
+    esc = data.rfind(b"\x1b", start)
+    if esc < 0:
+        return 0
+    tail = data[esc:]
+    for seq in _ESC_PREFIXES:
+        if len(tail) < len(seq) and seq.startswith(tail):
+            return len(tail)
+    return 0
+
+
+def balance_sync(data):
+    """Ensure emitted bytes never leave DEC 2026 synchronized output open in xterm.js."""
+    if not data:
+        return b""
+    last_h = data.rfind(SYNC_BEGIN)
+    if last_h < 0:
+        return data
+    last_l = data.rfind(SYNC_END)
+    if last_h > last_l:
+        return data + SYNC_END
+    return data
+
+
 def clean_tail(data, max_bytes):
     """Return at most the last max_bytes of data, snapped forward to a clean line/frame/UTF-8 boundary."""
     if not data or len(data) <= max_bytes:
         return bytes(data) if not isinstance(data, bytes) else data
     tail = bytes(data[-max_bytes:])
     head = tail[:65536]
-    # Prefer a newline near the start so a giant repaint followed by tiny spinner frames keeps the full viewport
-    # content instead of skipping tens of KB forward to the first spinner tick.
-    nl = head.find(b"\n")
+    # Inline TUIs like agy emit relative cursor moves inside \x1b[?2026h...\x1b[?2026l frames.
+    # If a DEC 2026 boundary appears near the start of the slice, snap to it rather than an internal
+    # newline so replay never begins mid-frame with orphaned relative cursor moves.
     bsu = head.find(SYNC_BEGIN)
-    if nl >= 0 and (bsu < 0 or nl < bsu):
+    esu = head.find(SYNC_END)
+    nl = head.find(b"\n")
+    if 0 <= esu < 4096 and (bsu < 0 or esu < bsu):
+        cut = esu + len(SYNC_END)
+    elif 0 <= bsu < 4096:
+        cut = bsu
+    elif nl >= 0 and (bsu < 0 or nl < bsu):
         cut = nl + 1
     elif bsu >= 0:
         cut = bsu
@@ -99,6 +139,8 @@ class BrowserStreamFilter:
         self.hold_max_s = hold_max_s
         self.clear_coalesce_s = clear_coalesce_s
         self.buf = bytearray()
+        self.esc_carry = b""
+        self.carry_since = 0.0
         self.in_sync = False
         self.has_clear = False
         self.in_clear_hide = False
@@ -107,27 +149,43 @@ class BrowserStreamFilter:
 
     def reset(self):
         self.buf.clear()
+        self.esc_carry = b""
+        self.carry_since = 0.0
         self.in_sync = False
         self.has_clear = False
         self.in_clear_hide = False
         self.trimmed = False
         self.hold_since = 0.0
 
-    def _emit(self):
-        raw = bytes(self.buf)
-        trimmed = self.trimmed
-        has_clear = self.has_clear
-        self.reset()
+    def _format_frame(self, raw, trimmed=False, has_clear=False):
         if not raw:
             return []
         if trimmed or len(raw) > self.trim_max:
             return [atomic_replay(raw, self.trim_max)]
         if has_clear and len(raw) > 256:
             return [SYNC_BEGIN + strip_sync(raw) + SYNC_END]
-        return [raw]
+        return [balance_sync(raw)]
+
+    def _emit(self, include_carry=False):
+        raw = bytes(self.buf)
+        trimmed = self.trimmed
+        has_clear = self.has_clear
+        carry = self.esc_carry if include_carry else b""
+        self.buf.clear()
+        self.in_sync = False
+        self.has_clear = False
+        self.in_clear_hide = False
+        self.trimmed = False
+        self.hold_since = 0.0
+        if include_carry:
+            self.esc_carry = b""
+            self.carry_since = 0.0
+        if carry:
+            raw += carry
+        return self._format_frame(raw, trimmed=trimmed, has_clear=has_clear)
 
     def flush(self):
-        return self._emit()
+        return self._emit(include_carry=True)
 
     def feed(self, chunk, now=None):
         """Process incoming PTY bytes; returns (frames_to_send, next_wait_timeout_s_or_None)."""
@@ -135,9 +193,22 @@ class BrowserStreamFilter:
             now = time.monotonic()
         if not chunk:
             return self.poll(now)
+        if self.esc_carry:
+            chunk = self.esc_carry + chunk
+            self.esc_carry = b""
+            self.carry_since = 0.0
+        k = _trailing_esc_prefix_len(chunk)
+        if k:
+            self.esc_carry = chunk[-k:]
+            self.carry_since = now
+            chunk = chunk[:-k]
+            if not chunk:
+                if self.buf:
+                    return self.poll(now)
+                return [], _ESC_CARRY_HOLD_S
         # Fast path: plain non-sync/non-clear output (typing, streaming, cat) passes through with 0ms delay.
         if not self.buf and SYNC_BEGIN not in chunk and CLEAR_SCREEN not in chunk:
-            return [chunk], None
+            return [chunk], (_ESC_CARRY_HOLD_S if self.esc_carry else None)
         if not self.hold_since:
             self.hold_since = now
         if CLEAR_SCREEN in chunk:
@@ -157,24 +228,47 @@ class BrowserStreamFilter:
                 self.in_clear_hide = True
             elif ls > lh:
                 self.in_clear_hide = False
+        # When a chunk contains completed DEC 2026 frames followed by a partial trailing frame, emit the
+        # completed prefix immediately instead of holding everything until hold_max_s expires.
+        emitted = []
+        if self.in_sync and not self.trimmed and not self.in_clear_hide and last_h > 0:
+            prefix = bytes(self.buf[:last_h])
+            if prefix.rfind(SYNC_BEGIN) <= prefix.rfind(SYNC_END):
+                prefix_clear = CLEAR_SCREEN in prefix
+                if not (prefix_clear and len(prefix) < 4096):
+                    emitted = self._format_frame(prefix, trimmed=False, has_clear=prefix_clear)
+                    del self.buf[:last_h]
+                    self.has_clear = CLEAR_SCREEN in self.buf
+                    self.hold_since = now
         # Keep memory bounded while draining a multi-MB full-history TUI repaint frame.
         if len(self.buf) > 2 * self.trim_max:
             self.buf[:] = clean_tail(self.buf, self.trim_max)
             self.trimmed = True
-        return self.poll(now)
+        frames, wait_s = self.poll(now)
+        if emitted:
+            frames = emitted + frames
+        return frames, wait_s
 
     def poll(self, now=None):
         """Check whether buffered bytes can flush now or should wait for the frame end / coalesce window."""
-        if not self.buf:
-            return [], None
         if now is None:
             now = time.monotonic()
+        if not self.buf:
+            if self.esc_carry:
+                rem = _ESC_CARRY_HOLD_S - (now - self.carry_since)
+                if rem > 0:
+                    return [], rem
+                carry = self.esc_carry
+                self.esc_carry = b""
+                self.carry_since = 0.0
+                return [carry], None
+            return [], None
         elapsed = now - self.hold_since
         if self.in_sync:
             rem = self.hold_max_s - elapsed
             if rem > 0:
                 return [], rem
-            return self._emit(), None
+            return self._emit(), (_ESC_CARRY_HOLD_S if self.esc_carry else None)
         if self.has_clear:
             # Coalesce \x1b[2J with an immediate follow-up repaint (e.g. agy's 2J + footer + history redraw)
             # so xterm.js never flashes blank between the clear and the repaint.
@@ -182,7 +276,7 @@ class BrowserStreamFilter:
                 return [], self.hold_max_s - elapsed
             if len(self.buf) < 4096 and elapsed < self.clear_coalesce_s:
                 return [], self.clear_coalesce_s - elapsed
-        return self._emit(), None
+        return self._emit(), (_ESC_CARRY_HOLD_S if self.esc_carry else None)
 
 
 def delivery_settings(store):
@@ -416,8 +510,9 @@ def launch_argv(agent):
         pid = agent.get("project") or "unsorted"
         out = shared.outside(pid)
         allow_out = bool(barrier.unlimited(pid) or out.get("read") or out.get("write") or shared.read_grants(pid))
+        use_cred = bool(agent.get("use_credits"))
         argv = [exe, "--dangerously-skip-permissions",
-                "--settings", json.dumps(antigravity.session_settings(allow_out), separators=(",", ":"))]
+                "--settings", json.dumps(antigravity.session_settings(allow_out, use_credits=use_cred), separators=(",", ":"))]
         argv += ["--conversation", agent["session_id"]] if has_history(agent) else ["-i", note]
         if agent.get("model"):
             argv += ["--model", antigravity.model_arg(agent["model"], exe)]  # the label: a bare slug can ask for xhigh
@@ -532,6 +627,7 @@ class Term:
         self.exit_code = None
         self.size = (120, 40)
         self._size_known = False
+        self._redraw_gen = 0
         self._screen_pending = bytearray()
         self._screen_reset = False
         self._text_cache = None
@@ -568,10 +664,12 @@ class Term:
     def write(self, data):
         self.send(b"i", data.encode() if isinstance(data, str) else data)
 
-    def resize(self, cols, rows):
+    def resize(self, cols, rows, _bounce=False):
         cols, rows = max(20, min(int(cols), 500)), max(5, min(int(rows), 300))
         with self._screen_lock:
             with self.lock:
+                if not _bounce:
+                    self._redraw_gen += 1
                 if self._size_known and (cols, rows) == self.size:
                     return
                 self.size = (cols, rows)
@@ -579,6 +677,29 @@ class Term:
             self._flush_screen()
             self.screen.resize(cols, rows)
         self.send(b"r", json.dumps({"cols": cols, "rows": rows}).encode())
+
+    def redraw(self, cols=None, rows=None):
+        """Force the CLI to repaint its viewport via a TIOCSWINSZ bounce without sending any keystrokes."""
+        with self.lock:
+            cur_cols, cur_rows = self.size
+            self._redraw_gen += 1
+            gen = self._redraw_gen
+        cols = max(20, min(int(cols or cur_cols), 500))
+        rows = max(5, min(int(rows or cur_rows), 300))
+        bounce_rows = rows - 1 if rows > 5 else rows + 1
+        self.resize(cols, bounce_rows, _bounce=True)
+
+        def _restore():
+            time.sleep(0.05)
+            with self.lock:
+                if self._redraw_gen != gen:
+                    return
+            try:
+                self.resize(cols, rows, _bounce=True)
+            except (OSError, ConnectionError):
+                pass
+
+        threading.Thread(target=_restore, daemon=True).start()
 
     def signal(self, sig):
         self.send(b"k", str(int(sig)).encode())
@@ -1262,6 +1383,16 @@ class Terminals:
             if autoclear.holding(self.s, agent["id"]):
                 self._waiting_on(agent["id"], "auto-clearing its context; typed once the new session starts")
                 continue
+            if self.hub is not None:
+                from . import exhausted
+                first_q = self.s.one("SELECT body FROM messages WHERE to_agent=? AND state='queued' ORDER BY created_at, id LIMIT 1",
+                                     (agent["id"],))
+                if first_q and not exhausted.is_recovery_slash(first_q["body"]):
+                    ex = self.hub.agent_exhausted(agent)
+                    if ex:
+                        label = "out of context" if ex["kind"] == "out_of_context" else "out of tokens"
+                        self._waiting_on(agent["id"], f"{label}: {ex['reason']}")
+                        continue
             try:
                 self._deliver_one(agent)
             except Exception as e:
@@ -1597,12 +1728,12 @@ class Terminals:
         if path:
             try:
                 st = os.stat(path)
-                fsig = (path, st.st_size, st.st_mtime_ns)
+                fsig = (path, st.st_size, st.st_mtime_ns, int(t.last_output or 0) if t else 0)
             except OSError:
                 fsig = None
             if fsig is not None and self._confirm_checked.get(m["id"]) == fsig:
                 return
-            from . import transcript
+            from . import exhausted, transcript
             text, ts = transcript.last_reply(path, agent["provider"])
             if ts and epoch(ts) >= since - 1:
                 if not t or t.steady_for() > 2:  # not "no output": footers repaint
@@ -1614,9 +1745,27 @@ class Terminals:
                     self._confirm_checked.pop(m["id"], None)
                     if self.on_reply and not answered:
                         self.on_reply(agent, m, text or "")
-            elif fsig is not None:
+                return
+            err = exhausted.turn_error(agent, path=path, screen=(t.text() if t else None),
+                                       since=since, last_output=(t.last_output if t else None))
+            if err:
+                if not t or t.steady_for() > 2:
+                    label = "out of context" if err["kind"] == "out_of_context" else "out of tokens"
+                    self.s.x("UPDATE messages SET state='failed', finished_at=?, error=? WHERE id=? AND state='delivered'",
+                             (now(), f"{label}: {err['reason']}"[:300], m["id"]))
+                    self._confirm_checked.pop(m["id"], None)
+                return
+            if fsig is not None:
                 self._confirm_checked[m["id"]] = fsig
-        elif not t:
+        elif t:
+            from . import exhausted
+            err = exhausted.turn_error(agent, screen=t.text(), since=since, last_output=t.last_output)
+            if err and t.steady_for() > 2:
+                label = "out of context" if err["kind"] == "out_of_context" else "out of tokens"
+                self.s.x("UPDATE messages SET state='failed', finished_at=?, error=? WHERE id=? AND state='delivered'",
+                         (now(), f"{label}: {err['reason']}"[:300], m["id"]))
+                self._confirm_checked.pop(m["id"], None)
+        else:
             self.s.x("UPDATE messages SET state='done', finished_at=? WHERE id=?", (now(), m["id"]))
 
     def _confirm_screen(self, m, agent, since):

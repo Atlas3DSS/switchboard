@@ -15,7 +15,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import accounts, autoclear, autopilot, barrier, boardwatch, branches, chains, claims, config, discovery, fleet, ghost, handoff, helpers, hosts, inbox, ingine, insights, jobs, kill, leasedecay, ledger, memory, nodes, omni, queues, rewind, team, terminals, trace, vast, phone, retention, sessions, shared, sources, transcript, ws
+from . import accounts, autoclear, autopilot, barrier, boardwatch, branches, chains, claims, config, credits, discovery, exhausted, fleet, ghost, handoff, helpers, hosts, inbox, ingine, insights, jobs, kill, leasedecay, ledger, memory, nodes, omni, queues, rewind, team, terminals, trace, vast, phone, retention, sessions, shared, sources, transcript, ws
 from .runner import Runner
 from .terminals import PROVIDERS, NeedsConfirm, Terminals, is_fable
 from .store import STATE, Store, epoch, iso_from_epoch, new_id, now, save_upload, upload_path
@@ -772,11 +772,13 @@ class Hub:
     def project_context(self, pid, viewer=None, notes=12):
         pid = self.context_scope(viewer, pid, read=True)
         mine = (self.s.agent(viewer) or {}).get("project") if viewer and viewer != "owner" else None
+        use = self.handoff.cached_usage()
         out = []
         for a in self.project_agents(pid):
             asked, said = shared.last_exchange(self.transcript_of(a), a["provider"])
             out.append({"id": a["id"], "title": a["title"], "provider": a["provider"], "model": a["model"],
                         "state": self.t.status(a)["state"], "last_activity": a["last_activity"],
+                        "exhausted": self.agent_exhausted(a, use=use),
                         "forked_from": (json.loads(a.get("fork_from") or "null") or {}).get("agent"),
                         "asked": asked, "said": said, "you": a["id"] == viewer})
         notes = self.s.q("SELECT * FROM notes WHERE project=? ORDER BY id DESC LIMIT ?",
@@ -956,6 +958,7 @@ class Hub:
             self.sync_observed = lambda: None
         for fn, every in ((self.refresh_usage, 30), (self.delivery, 1.5), (self.sync_observed, 8), (self.probe_sources, 60),
                           (self.terminal_tick, 1.0), (self.refresh_replies, 5), (accounts.poll, 120),
+                          (lambda: credits.tick(self), credits.TTL_S),
                           (self.handoff.tick, 3), (self.gather_tick, 3), (self.quota_tick, 60),
                           (lambda: inbox.expire(self), 60), (self.omni.poll_watches, 1.5), (lambda: helpers.tick(self), 5),
                           (self.index_sessions, 120), (self.fleet_tick, hosts.PROBE_S),
@@ -988,10 +991,15 @@ class Hub:
         held = set(((stored_all or {}).get(pid) or {}).get(nodes.RESERVE) or ()) if stored_all is not None else nodes.reserved(self, pid)
         mine = [a for a in mine if a["id"] not in held] or mine
         cls = lambda a: helpers.rank(a.get("model")) or (3 if a["provider"] != "claude" else 0)
-        return max(mine, key=lambda a: (not a.get("paused"), cls(a), a.get("last_activity") or "",
-                                        a.get("created_at") or ""))["id"]
+        use = self.handoff.cached_usage()
+        return max(mine, key=lambda a: (not a.get("paused"), not bool(self.agent_exhausted(a, use=use)), cls(a),
+                                        a.get("last_activity") or "", a.get("created_at") or ""))["id"]
 
-    def agent_view(self, a, leads=None, marks=None):
+    def agent_exhausted(self, a, use=None):
+        """Unified out-of-tokens / out-of-context state for one agent, or None when healthy."""
+        return exhausted.status(self, a, use=use)
+
+    def agent_view(self, a, leads=None, marks=None, use=None):
         qr = self.s.one("SELECT COUNT(*) n, MIN(created_at) since, (SELECT error FROM messages WHERE to_agent=? AND "
                         "state='queued' ORDER BY created_at LIMIT 1) why FROM messages WHERE to_agent=? AND "
                         "state='queued'", (a["id"], a["id"]))
@@ -1006,6 +1014,7 @@ class Hub:
         block = None if (st["running"] or a["mode"] == "omni") else self.t.launch_block(a)
         term = self.t.term(a["id"]) if st["running"] else None
         asking = term.dialog() if term and a["provider"] != "shell" else None
+        ex = self.agent_exhausted(a, use=use)
         leads = leads if leads is not None else {a["project"]: self.lead_of(a["project"])}
         marks = marks if marks is not None else {a["project"]: nodes.marks(self, a["project"], lead=leads.get(a["project"]))}
         return {"id": a["id"], "project": a["project"], "title": a["title"], "provider": a["provider"],
@@ -1016,6 +1025,7 @@ class Hub:
                 "state": st["state"], "running": st["running"],
                 "pid": st["pid"], "started_at": st["started_at"], "last_activity": a["last_activity"],
                 "last_text": a["last_text"] or "", "launch_block": block, "queued": q, "paused": bool(a.get("paused")),
+                "exhausted": ex, "use_credits": bool(a.get("use_credits")),
                 "attest": claims.required(self.s, a),
                 "queued_since": qr["since"], "asking": asking, "queue_reason": why[len("waiting: "):] if why.startswith("waiting: ") else why or None,
                 "switching": self.t.switching.get(a["id"]),
@@ -1073,7 +1083,14 @@ class Hub:
                                        seat_info=seats_map[p["id"]], stored_all=stored_all) for p in projs}
         marks = {p["id"]: nodes.marks(self, p["id"], st=seats_map[p["id"]], lead=leads[p["id"]],
                                       proj=p, stored_all=stored_all) for p in projs}
-        agents = [self.agent_view(a, leads, marks) for a in raw]
+        use = accounts.usage()
+        usd_per_1k = self.s.setting("agy_credit_usd_per_1k")
+        if usd_per_1k is not None:
+            for u in use.values():
+                if u.get("credits"):
+                    u["credits"] = credits.apply_price(u["credits"], usd_per_1k)
+        self.handoff.set_usage(use)
+        agents = [self.agent_view(a, leads, marks, use=use) for a in raw]
         open_decs = self.s.decisions(open_only=True)
         dec_counts = {}
         for d in open_decs:
@@ -1091,7 +1108,6 @@ class Hub:
                              "updated_at": None, "last_activity": None, "stale": False, "open_decisions": 0,
                              "sources": [], "lead": None,
                              "agent_ids": [a["id"] for a in agents if a["project"] == "unsorted"]})
-        use = accounts.usage()  # limits, when a usage cache exists (switchboard/accounts.py)
         accts = [{**{k: x[k] for k in ("name", "kind", "label", "model", "auth")},
                   "agents": [a["id"] for a in agents if a["account"] == x["name"]],
                   **use.get(x["name"], {})} for x in discovery.accounts()]
@@ -1201,6 +1217,22 @@ class Hub:
         if text and body.get("from") != "system" and not text.startswith("/") and claims.required(self.s, agent):
             text += "\n" + claims.FOOTER  # the attest box: every request it gets says a receipt is expected
         self.check_cross_project(body.get("from"), agent)
+        ex_warn = None
+        use = self.handoff.cached_usage()
+        ex = self.agent_exhausted(agent, use=use)
+        if ex:
+            if body.get("from") not in (None, "owner", "system"):
+                peers = []
+                if sender and (sender["project"] == agent["project"] or barrier.unlimited(sender["project"])):
+                    for p_ag in self.project_agents(agent["project"]):
+                        if p_ag["id"] in (agent["id"], sender["id"]) or p_ag.get("paused"):
+                            continue
+                        if not self.agent_exhausted(p_ag, use=use):
+                            peers.append(p_ag["id"])
+                raise ValueError(exhausted.format_refusal(agent, ex, peers=peers))
+            if not exhausted.is_recovery_slash(text):
+                label = "out of context" if ex["kind"] == "out_of_context" else "out of tokens"
+                ex_warn = f"{agent['id']} is {label}: {ex['reason']}"
         nodes.brief_if_new(self, agent)  # a seat that never ran is briefed ahead of its first message
         hop = int(body.get("hop") or 0)
         if hop > 6:
@@ -1217,7 +1249,10 @@ class Hub:
             elif mode == "interrupt":
                 self.r.interrupt(to, note="stopped by the owner to send a new message")
             m = self.s.message(m["id"])
-        return {"message": self.msg_view(m), "duplicate": dup}
+        out = {"message": self.msg_view(m), "duplicate": dup}
+        if ex_warn:
+            out["warning"] = ex_warn
+        return out
 
     def default_accounts(self):
         d = dict(self.s.setting("default_account", {}) or {})
@@ -1246,6 +1281,28 @@ class Hub:
             self.s.set_agent(aid, account_pending=None if account == a["account"] else account)
             self.s.event(aid, "system", f"account {account} applies when this tab moves to the switchboard")
         return self.agent_view(self.s.agent(aid))
+
+    def set_use_credits(self, aid, on, relaunch=True, confirm=False):
+        """Owner toggle: allow or forbid an Antigravity agent from spending extra G1 AI credits (useG1Credits).
+        When running and idle, relaunches on the same conversation so agy picks up the updated --settings right away."""
+        a = self.s.agent(aid)
+        if not a or a.get("gone"):
+            raise LookupError(aid)
+        if a["provider"] != "antigravity":
+            raise ValueError(f"{aid} is a {a['provider']} agent; extra usage credits apply only to Antigravity agents")
+        want = bool(on)
+        self.s.set_agent(aid, use_credits=1 if want else 0)
+        self.s.event(aid, "system", f"extra usage credits {'enabled' if want else 'disabled'} by owner")
+        relaunched = False
+        busy_deferred = False
+        if relaunch and a["mode"] == "terminal" and self.t.running(aid):
+            if confirm or not self.t.busy(aid):
+                self.t.relaunch(aid, {}, confirm=bool(confirm))
+                relaunched = True
+            else:
+                busy_deferred = True
+        return {"agent": self.agent_view(self.s.agent(aid)), "use_credits": want,
+                "relaunched": relaunched, "busy_deferred": busy_deferred}
 
     def gather(self, account):
         """Owner: every agent of this account's type moves to it, and it becomes the default for new ones. A stopped
@@ -1295,19 +1352,46 @@ class Hub:
             return
 
     def quota_tick(self):
-        """Page the owner when Antigravity logs that its quota ran out (at most once per half hour): nothing else
-        tells him, and its agents just sit there."""
+        """Page the owner when an account runs out of tokens or an agent is stuck out of context (at most once per
+        reset window / session), so silent stalls surface immediately."""
         from . import antigravity
+        now_s = time.time()
         for x in discovery.accounts():
             if x["kind"] != "antigravity":
                 continue
             hit = antigravity.quota_hit(x.get("config_dir"))
-            if hit and time.time() - hit["at"] < 1800:
+            if hit and now_s - hit["at"] < 1800:
+                subs, sub_at = antigravity.subscription_usage(x.get("config_dir"))
+                own = [l for l in (subs or []) if "gemini" in l["group"].lower()]
+                if own and sub_at and sub_at > hit["at"] and all(l["left"] > 0 for l in own):
+                    continue  # live /usage after the 429 already shows quota recovered
+                cred = credits.reading(x["name"], x.get("config_dir"), now_s=now_s)
+                if cred and (cred.get("remaining") or 0) > 0 and (cred.get("read_at_epoch") or 0) > hit["at"]:
+                    continue  # extra usage credits are active after the 429
                 ags = [a["id"] for a in self.s.agents() if a["account"] == x["name"] and a["provider"] == "antigravity"]
-                self.notify(None, f"antigravity: quota ran out at {time.strftime('%H:%M', time.localtime(hit['at']))}, "
+                self.notify(None, f"{x['name']}: quota ran out at {time.strftime('%H:%M', time.localtime(hit['at']))}, "
                             f"resets {time.strftime('%a %H:%M', time.localtime(hit['resets']))} ({len(ags)} agents on it)",
                             kind="quota", idem=f"agy-quota:{x['name']}:{int(hit['at']) // 1800}", project="switchboard",
-                            source="antigravity")
+                            source=x["name"])
+        use = self.handoff.usage()
+        by_acct = {}
+        for a in self.s.agents():
+            if a.get("gone") or a["provider"] not in exhausted.PROVIDERS or not self.t.running(a["id"]):
+                continue
+            ex = self.agent_exhausted(a, use=use)
+            if not ex:
+                continue
+            if ex["kind"] == "out_of_tokens" and ex["source"] == "account_quota":
+                key = (a["account"], ex.get("resets") or "")
+                by_acct.setdefault(key, (ex, []))[1].append(a["id"])
+            elif ex["kind"] == "out_of_context" and not autoclear.holding(self.s, a["id"]):
+                self.notify(a["id"], f"is out of context ({ex['reason']}); agent pings are blocked until cleared/compacted",
+                            kind="context", idem=f"ctx-exhausted:{a['id']}:{a.get('session_id') or 'none'}")
+        for (acct_name, resets), (ex, aids) in by_acct.items():
+            self.notify(None, f"{acct_name}: out of tokens ({ex['reason']}; {len(aids)} running agent"
+                        f"{'' if len(aids) == 1 else 's'} blocked from pings: {', '.join(aids[:5])})",
+                        kind="quota", idem=f"acct-exhausted:{acct_name}:{resets or int(now_s) // 3600}",
+                        project="switchboard", source=acct_name)
 
     def create_agent(self, b):
         provider = b.get("provider")
@@ -1571,6 +1655,7 @@ class Hub:
         pending = bytearray()
         pending_chunks = 0
         want_resync = False
+        want_reset = False
         exit_event = None  # (True, code) when CLI exits
 
         def status(**kw):
@@ -1585,7 +1670,7 @@ class Hub:
             try:
                 self.t.launch(a)
             except PermissionError as e:
-                sock.send(terminals.clean_tail(self.t.scrollback(aid), terminals.BROWSER_REPLAY_MAX))
+                sock.send(terminals.balance_sync(terminals.clean_tail(self.t.scrollback(aid), terminals.BROWSER_REPLAY_MAX)))
                 sock.send(json.dumps({"t": "blocked", "reason": str(e)}))
             except Exception as e:
                 sock.send(json.dumps({"t": "blocked", "reason": f"launch failed: {e}"}))
@@ -1640,13 +1725,13 @@ class Hub:
             if len(replay) > 4096:
                 sock.send(terminals.SYNC_BEGIN + terminals.strip_sync(replay) + terminals.SYNC_END)
             else:
-                sock.send(replay)
+                sock.send(terminals.balance_sync(replay))
 
         stream_filter = terminals.BrowserStreamFilter()
         RESYNC_COALESCE_S = 0.25
 
         def writer():
-            nonlocal pending_chunks, want_resync, exit_event, t
+            nonlocal pending_chunks, want_resync, want_reset, exit_event, t
             wait_s = None
             last_resync = 0.0
             while not sock.closed:
@@ -1655,7 +1740,7 @@ class Hub:
                     return
                 with cond:
                     resync_due = want_resync and (time.monotonic() - last_resync >= RESYNC_COALESCE_S)
-                    if not resync_due and not pending and exit_event is None and not behind.is_set() and not sock.closed:
+                    if not want_reset and not resync_due and not pending and exit_event is None and not behind.is_set() and not sock.closed:
                         if want_resync:
                             rem = max(0.01, RESYNC_COALESCE_S - (time.monotonic() - last_resync))
                             timeout = min(rem, wait_s) if wait_s is not None else rem
@@ -1666,6 +1751,9 @@ class Hub:
                         if behind.is_set():
                             sock.abort()
                         return
+                    do_reset = want_reset
+                    if do_reset:
+                        want_reset = False
                     now_m = time.monotonic()
                     do_resync = want_resync and (now_m - last_resync >= RESYNC_COALESCE_S)
                     if do_resync:
@@ -1689,6 +1777,9 @@ class Hub:
                         chunk = None
                         ex = None
                 try:
+                    if do_reset:
+                        stream_filter.reset()
+                        wait_s = None
                     if do_resync:
                         last_resync = time.monotonic()
                         stream_filter.reset()
@@ -1752,6 +1843,14 @@ class Hub:
                         cur.write(msg["d"])
                     elif msg.get("t") == "r":
                         cur.resize(msg.get("cols") or 120, msg.get("rows") or 40)
+                    elif msg.get("t") == "redraw":
+                        with cond:
+                            pending.clear()
+                            pending_chunks = 0
+                            want_resync = False
+                            want_reset = True
+                            cond.notify()
+                        cur.redraw(msg.get("cols") or None, msg.get("rows") or None)
                 except (OSError, ConnectionError, ValueError):
                     pass
         except (OSError, ConnectionError, ValueError):
@@ -2106,6 +2205,9 @@ def make_handler(hub):
                     return 200, chains.show(hub, int(m.group(1)))
                 if path == "/api/autopilot":  # sb autopilot
                     return 200, autopilot.status(hub)
+                if path == "/api/credits":  # sb credits (Antigravity extra usage credit balances, burn rate, history)
+                    return 200, credits.report(hub, refresh=qs.get("refresh") == "1",
+                                               recent_limit=max(1, min(int(qs.get("n", 20)), 200)))
                 if path == "/api/vast":  # sb vast (read-only status; controls are owner-only POST)
                     return 200, hub.vast.status()
                 if path == "/api/autopilot/results":  # sb autopilot results
@@ -2343,7 +2445,8 @@ def make_handler(hub):
                 if m:
                     return 200, jobs.show(hub, m.group(1), int(qs.get("log", 40)))
                 if path == "/api/agents":
-                    return 200, {"agents": [hub.agent_view(a) for a in hub.s.agents() if not me or (
+                    use = hub.handoff.cached_usage()
+                    return 200, {"agents": [hub.agent_view(a, use=use) for a in hub.s.agents() if not me or (
                         a["project"] == me["project"] and (not a.get("ghost") or a["id"] == me["id"]
                                                            or barrier.unlimited(me["project"])))]}
                 m = re.fullmatch(r"/api/agents/([\w.-]+)/queue", path)
@@ -2464,6 +2567,17 @@ def make_handler(hub):
                     return 200, {"settings": cfg, "credit_guard": cg}
                 if path == "/api/autopilot/run":
                     return 200, autopilot.tick(hub)
+                if path == "/api/credits/config":  # owner / switchboard maintainers: set optional USD per 1k credits
+                    if "usd_per_1k" in b:
+                        val = b["usd_per_1k"]
+                        if val is None or val == "":
+                            hub.s.set_setting("agy_credit_usd_per_1k", None)
+                        else:
+                            fval = float(val)
+                            if fval < 0:
+                                raise ValueError("usd_per_1k must be >= 0")
+                            hub.s.set_setting("agy_credit_usd_per_1k", fval)
+                    return 200, credits.report(hub, refresh=bool(b.get("refresh")))
                 if path == "/api/vast/toggle":  # owner / switchboard maintainers only
                     st = hub.vast.toggle(bool(b.get("enabled")), destroy_now=bool(b.get("destroy")))
                     hub.vast.wake()
@@ -2784,6 +2898,10 @@ def make_handler(hub):
                 m = re.fullmatch(r"/api/agents/([\w.-]+)/relaunch", path)
                 if m:
                     return 200, hub.relaunch(m.group(1), b)
+                m = re.fullmatch(r"/api/agents/([\w.-]+)/credits", path)  # owner-only: toggle extra usage credits
+                if m:
+                    return 200, hub.set_use_credits(m.group(1), bool(b.get("on")),
+                                                    relaunch=b.get("relaunch", True), confirm=bool(b.get("confirm")))
                 m = re.fullmatch(r"/api/accounts/([\w.-]+)/gather", path)  # owner: every agent of its type onto it
                 if m:
                     return 200, hub.gather(m.group(1))

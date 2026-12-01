@@ -126,6 +126,7 @@ path.
 | `sb chain show\|pause\|resume\|cancel\|retry <id>` | Inspect or control one chain task |
 | `sb chain pool <name> [--host H] [--min-queue N] [--notify a,b] [--cooldown S] [--cpu-only] [--pause\|--resume]` | Configure a chain pool and its low-queue alerts |
 | `sb autopilot [status] [--json]`, `sb autopilot results [--n 20] [--project P] [--json]`, `sb autopilot log` | Guard status; archived job results; the audit log |
+| `sb credits [--refresh] [--n 20] [--json]` | Antigravity extra usage credits: balance, burn rate, runway, turn/token efficiency and recent spend/top-up events |
 | `sb vast [status] [--json]` | The Vast.ai chainer's slots, spend and caps |
 
 ## Owner only
@@ -155,6 +156,7 @@ The hub accepts these from the dashboard, a Switchboard shell pane, the owner's 
 | `sb fleet add-host NAME --ssh ALIAS [--desktop] [--order N]` | Probe a host, then add it to `hosts.json` |
 | `sb fleet wsl-keepalive [DISTRO]` | Print the Windows command that keeps a WSL host running |
 | `sb autopilot on\|off\|auto`, `sb autopilot credits-on\|credits-off\|credits-auto`, `sb autopilot run` | Local-model fallback mode; the quota guard for Antigravity agents; run one pass now |
+| `sb credits --price USD_PER_1K\|off`, `sb credits --agent ID --on\|--off [--confirm]` | Set optional dollar rate per 1,000 credits; allow or forbid one Antigravity agent from spending extra account credits |
 | `sb vast on`, `sb vast off [--destroy]`, `sb vast tick` | Switch the Vast.ai chainer; `--destroy` removes its instances at once; run one pass now |
 | `sb vast config [--slots N] [--max-dph X] [--max-total-dph X] [--min-credit X] [--ttl-min N] [--idle-s N] [--warm-standby on\|off] [--preset NAME] [--gpu QUERY] [--image IMAGE] [--disk GB] [--projects a,b]` | Set the chainer's caps and what it rents; presets are `rtxp6k`, `rtxp6k-2x`, `rtxp6k-4x`, `gb10`, `rtx5090`, `rtx4090`, `any24` |
 | `sb vast destroy <slot-or-instance-id> [--reason "..."]` | Destroy one slot |
@@ -274,6 +276,7 @@ sb vast off --destroy
 | `~/.local/state/switchboard/inbox/` | the full text of each batch of messages typed into an agent (0600, kept 7 days) |
 | `~/.local/state/switchboard/helpers/`, `queues/` | each helper's result (0600); one JSON snapshot per project compute queue |
 | `~/.local/state/switchboard/job_logs/`, `results_ledger.jsonl` | archived job logs and the result ledger |
+| `~/.local/state/switchboard/agy_credits.jsonl` | Antigravity extra usage credit spend and top-up ledger |
 | `~/.local/state/switchboard/phone.json` | the paired phone's public key and hashed sessions (0600) |
 | `~/.local/state/switchboard/HALT` | present while a halt is raised |
 

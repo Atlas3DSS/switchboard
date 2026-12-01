@@ -116,6 +116,8 @@ def lead_target(hub, agent_id, project=None):
     la = hub.s.agent(lead)
     if not la or la.get("gone") or la.get("paused"):
         return None
+    if hasattr(hub, "agent_exhausted") and hub.agent_exhausted(la):
+        return None
     return lead
 
 

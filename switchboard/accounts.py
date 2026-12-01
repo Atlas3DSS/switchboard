@@ -45,16 +45,20 @@ def usage():
         order = {"session": 0, "weekly": 1, "fable": 2}
         limits.sort(key=lambda l: order.get(l["key"], 9))
         read_at = e.get("read_at") or e.get("fetched")
-        if a["kind"] == "antigravity":  # what agy reports is left, and the last time its quota ran out
-            from . import antigravity
+        if a["kind"] == "antigravity":  # what agy reports is left, extra usage credits, and the last time its quota ran out
+            from . import antigravity, credits
             hit = antigravity.quota_hit(a.get("config_dir"))
+            cred = credits.reading(a["name"], a.get("config_dir"), now_s=now)
             # what is left, as agy itself reports it (`agy -p "/usage"`): the Gemini group is this account's own
             # session and weekly limit. The subscription has a second pair for Claude and GPT models run through
             # agy; no agent here uses them, so that pair is shown only once something has been used from it.
             subs, sub_at = antigravity.subscription_usage(a.get("config_dir"))
+            own_subs = []
             for l in subs or []:
                 own = "gemini" in l["group"].lower()
-                if not own and l["left"] >= 100:
+                if own:
+                    own_subs.append(l)
+                elif l["left"] >= 100:
                     continue
                 name = {"session": "Session (5h)", "weekly": "Weekly"}.get(l["window"], l["window"])
                 limits.append({"key": l["window"] if own else "other_" + l["window"],
@@ -64,7 +68,13 @@ def usage():
             if subs:
                 read_at = sub_at
             if hit and hit["resets"] > now:
-                out_now = now - hit["at"] < QUOTA_FRESH_S  # agents retry: a hit this recent means it is still out
+                # A live /usage reading showing Gemini room OR a live /credits reading with remaining > 0 taken after
+                # the 429 supersedes the earlier log hit.
+                cred_ok = bool(cred and (cred.get("remaining") or 0) > 0
+                               and (cred.get("read_at_epoch") or 0) > hit["at"])
+                recovered = cred_ok or (bool(own_subs) and bool(sub_at) and sub_at > hit["at"]
+                                        and all(l["left"] > 0 for l in own_subs))
+                out_now = not recovered and now - hit["at"] < QUOTA_FRESH_S  # agents retry: a hit this recent means it is still out
                 if out_now or not subs:  # with a live reading, an old failure says nothing the limits do not
                     limits.append({"key": "quota", "label": "Quota ran out "
                                    + time.strftime("%a %H:%M", time.localtime(hit["at"]))
@@ -74,6 +84,8 @@ def usage():
         out[a["name"]] = {"tier": e.get("tier"), "limits": limits,
                           "read_at": iso_from_epoch(read_at) if read_at else None,
                           "stale": bool(read_at) and now - read_at > STALE_S, "error": e.get("error")}
+        if a["kind"] == "antigravity" and cred is not None:
+            out[a["name"]]["credits"] = cred
         if a["kind"] == "antigravity":  # Colab compute units are bought on the same Google account (colab.py)
             from . import colab
             cu = colab.reading()
