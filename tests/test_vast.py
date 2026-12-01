@@ -462,6 +462,75 @@ class VastChainerTests(unittest.TestCase):
         self.assertEqual(queues.show(self.store, "chemistry", it2["id"])["state"], "failed")
         self.assertEqual(mgr2.status()["owned_slots"], 0)
 
+    def test_external_orphan_watchdog_pages_owner_and_lead_on_driver_stop_and_after_15m(self):
+        from unittest.mock import patch
+        from switchboard.store import iso_from_epoch
+
+        self.store.upsert_project({"id": "demo", "name": "Demo", "lead": "demo-lead"})
+        notified = []
+        self.hub.notify = lambda agent, text, **kw: notified.append((agent, text, kw))
+        self.hub.lead_of = lambda pid: "demo-lead" if pid == "demo" else None
+        for aid in ("demo-lead", "worker-a"):
+            if not self.store.agent(aid):
+                self.store.add_agent({
+                    "id": aid, "project": "demo", "title": aid, "provider": "antigravity",
+                    "account": "antigravity", "mode": "terminal", "session_id": None, "cwd": self.tmp.name, "state": "idle",
+                })
+
+        t0 = 1_800_000_000.0
+        drv = FakeVastDriver()
+        drv.instances[63495230] = {
+            "id": 63495230, "label": "remote-sweep", "actual_status": "running",
+            "gpu_name": "B300", "num_gpus": 2, "gpu_ram": 288000, "dph_total": 10.23,
+            "gpu_util": 0.0, "ssh_host": "ssh5.vast.ai", "ssh_port": 22334, "start_date": t0 - 3600,
+        }
+        mgr = vast.VastManager(self.hub, driver=drv, ssh_probe_fn=lambda h, p: True)
+        self.assertFalse(vast.settings(self.store)["enabled"])
+
+        self.store.x(
+            "INSERT INTO jobs(id,name,project,agent,host,unit,cwd,argv,threads,mem_mib,hours,state,created_at,started_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,'running',?,?)",
+            ("job-drv-1", "remote-sweep-vast", "demo", "worker-a", "local", "sb-job-job-drv-1.service",
+             self.tmp.name, '["python3","run.py","--instance","63495230"]', 1, 2048, 6.0,
+             iso_from_epoch(t0 - 1800), iso_from_epoch(t0 - 1800)),
+        )
+        with patch("switchboard.vast.time.time", return_value=t0):
+            st = mgr.tick()
+        self.assertEqual(len(st["external_instances"]), 1)
+        self.assertEqual(st["external_orphans"], [])
+
+        self.store.x(
+            "UPDATE jobs SET state='stopped', reason='stopped by autopilot', finished_at=? WHERE id='job-drv-1'",
+            (iso_from_epoch(t0 + 60),),
+        )
+        mgr.wake()
+        with patch("switchboard.vast.time.time", return_value=t0 + 70):
+            st2 = mgr.tick()
+        self.assertEqual(len(st2["external_orphans"]), 1)
+        self.assertTrue(st2["external_orphans"][0]["driver_died"])
+        msgs = self.store.q("SELECT to_agent, body FROM messages WHERE body LIKE '%ORPHANED VAST INSTANCE%'")
+        self.assertEqual({m["to_agent"] for m in msgs}, {"worker-a", "demo-lead"})
+        self.assertIn("63495230", msgs[0]["body"])
+        self.assertIn("$10.23/h", msgs[0]["body"])
+
+        self.store.x("DELETE FROM jobs")
+        self.store.x("DELETE FROM messages")
+        mgr2 = vast.VastManager(self.hub, driver=drv, ssh_probe_fn=lambda h, p: True)
+        with patch("switchboard.vast.time.time", return_value=t0 + 1000):
+            st3 = mgr2.tick()
+        self.assertEqual(st3["external_orphans"], [])
+        mgr2.wake()
+        with patch("switchboard.vast.time.time", return_value=t0 + 1000 + 16 * 60):
+            st4 = mgr2.tick()
+        self.assertEqual(len(st4["external_orphans"]), 1)
+        self.assertNotIn(63495230, drv.destroyed)
+
+        vast.set_settings(self.store, {"external_max_idle_min": 15})
+        mgr2.wake()
+        with patch("switchboard.vast.time.time", return_value=t0 + 1000 + 17 * 60):
+            mgr2.tick()
+        self.assertIn(63495230, drv.destroyed)
+
 
 if __name__ == "__main__":
     unittest.main()

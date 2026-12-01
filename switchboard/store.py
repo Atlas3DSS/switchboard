@@ -158,7 +158,7 @@ class Store:
                 self.db.execute(f"ALTER TABLE projects ADD COLUMN {col} INTEGER DEFAULT 0")
         jcols = {r[1] for r in self.db.execute("PRAGMA table_info(jobs)")}
         for col, decl in (("board_id", "TEXT"), ("cpus", "TEXT"), ("protected", "INTEGER DEFAULT 0"), ("lane", "TEXT"),
-                          ("placer", "TEXT"), ("gpu_pin", "TEXT")):
+                          ("placer", "TEXT"), ("gpu_pin", "TEXT"), ("no_stall_kill", "INTEGER DEFAULT 0")):
             if col not in jcols:
                 self.db.execute(f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
         for table, adds in (("memory_sessions", (("outline", "TEXT"), ("messages", "INTEGER"), ("last_tail", "TEXT"))),

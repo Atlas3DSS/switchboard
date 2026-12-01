@@ -468,16 +468,20 @@ attempts, and messages the agents a pool names when its queue runs low.
 **Autopilot and the result ledger (`sb autopilot`).** Before a finished job's unit is collected, the hub saves the
 last 120 lines of its log, hashes the output files named in its command line or log (SHA-256) and appends a record to
 `results_ledger.jsonl`, a separate file from the Verified Ledger. The same loop pauses new chain launches when a disk
-is nearly full and stops a job that has shown no processor or graphics card activity and no new log output for 90
-minutes, after saving its log; adopted and protected jobs are never stopped. No model is involved in this. A fallback
-consults a local model only when every Antigravity account is out of quota or the owner switches it on; that model
-has no tools and may choose only among `noop`, `stop_runaway`, `retry_chain`, `resume_chain` and `page_owner`.
+is nearly full and stops a job that has shown no processor, graphics card or log progress for 90 minutes, after saving
+its log and waking both the owning agent and the project lead (with a live Vast instance warning if any external Vast
+VM is running); adopted, protected, `--remote-driver`/`--no-stall-kill`, and jobs with an active SSH/remote child
+process are never stall-killed. No model is involved in this. A fallback consults a local model only when every
+Antigravity account is out of quota or the owner switches it on; that model has no tools and may choose only among
+`noop`, `stop_runaway`, `retry_chain`, `resume_chain` and `page_owner`.
 
-**Vast.ai chainer (`sb vast`).** An owner switch, off by default, that needs the `vastai` CLI and spends money. When
+**Vast.ai chainer & orphan watchdog (`sb vast`).** An owner switch, off by default, that needs the `vastai` CLI and spends money. When
 on, it rents graphics card (GPU) instances only while a project queue holds runnable `--pool vast` items, runs the
 next compatible item on a warm instance, and destroys an instance as soon as nothing compatible is waiting. It never
-changes or destroys an instance it did not create, counts such instances toward the slot limit, and stops on
-`sb halt`. Its default caps are 6 slots, $2.00 per slot per hour, $10.00 per hour across all slots, a $5.00 credit
+changes or destroys an external instance it did not create unless opted in (`--external-max-idle-min`), counts external
+instances toward the slot limit, monitors live external Vast VMs even when the chainer is off (paging the owning agent,
+project lead and Owner Inbox immediately if a matching driver job stops or after 15 minutes with zero active local
+`sb` jobs), and stops on `sb halt`. Its default caps are 6 slots, $2.00 per slot per hour, $10.00 per hour across all slots, a $5.00 credit
 floor, 180 minutes per slot, no idle time before teardown and no warm standby; `sb vast config` changes them
 ([flags](docs/CLI.md#owner-only)).
 

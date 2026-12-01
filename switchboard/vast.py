@@ -58,6 +58,10 @@ DEFAULTS = {
     "boot_timeout_s": 600,
     "projects": [],  # empty = all projects with pool='vast' items
     "notify_agent": "",
+    "external_orphan_min": 15,       # alert if live external Vast VM has 0 matching local sb jobs for this many min
+    "external_orphan_min_dph": 1.0,  # $/hr threshold for orphan alert (idle <5% GPU VMs alert at any >$0/hr)
+    "external_max_idle_min": 0,      # optional cap (>0 = auto-destroy orphaned idle <5% GPU external VM; 0 = alert-only)
+    "external_max_wall_hours": 0.0,  # optional cap (>0 = alert if external VM runs past N wall hours; 0 = off)
 }
 
 SCHEMA = """
@@ -177,6 +181,10 @@ def set_settings(store, upd):
     else:
         cfg["projects"] = []
     cfg["notify_agent"] = str(cfg.get("notify_agent") or "").strip()
+    cfg["external_orphan_min"] = max(1, min(int(cfg.get("external_orphan_min", 15)), 24 * 60))
+    cfg["external_orphan_min_dph"] = max(0.0, float(cfg.get("external_orphan_min_dph", 1.0)))
+    cfg["external_max_idle_min"] = max(0, min(int(cfg.get("external_max_idle_min", 0)), 24 * 60))
+    cfg["external_max_wall_hours"] = max(0.0, min(float(cfg.get("external_max_wall_hours", 0.0)), 24.0 * 14))
     store.set_setting("vast_chainer", cfg)
     _audit("config_updated", **{k: cfg[k] for k in ("enabled", "max_slots", "warm_standby", "max_dph_per_slot", "min_credit_usd")})
     return cfg
@@ -476,12 +484,17 @@ class VastManager:
         self._last_poll_at = None
         self._credit_usd = None
         self._external_instances = []
+        self._ext_orphan_since = {}  # instance_id -> first epoch seen with 0 matching local sb jobs
+        self._ext_idle_since = {}    # instance_id -> first epoch seen orphaned AND <5% GPU util
+        self._ext_orphans = []       # currently flagged external orphan records
+        self._force_poll = False
         self._last_error = None
         self._last_instances = []
         init(hub.s)
 
     def wake(self):
-        """Wake the dedicated Vast chainer loop immediately (e.g. on vast queue enqueue or toggle)."""
+        """Wake the dedicated Vast chainer loop immediately (e.g. on vast queue enqueue, toggle, or job stop)."""
+        self._force_poll = True
         self._wake.set()
 
     def start_loop(self, every=12.0):
@@ -1025,9 +1038,14 @@ class VastManager:
             halted = bool(hosts.halt_state(self.hub))
             now_ep = time.time()
 
-            # Read live Vast instances only when enabled OR we have non-empty owned slots OR stale > 120s
+            # Read live Vast instances when enabled, owned slots exist, external VMs are live (60s), wake() forced, or stale (>180s)
             owned = [r for r in self._all_slots() if r["state"] != "empty"]
-            need_poll = cfg["enabled"] or bool(owned) or (self._last_poll_at is None) or (now_ep - self._last_poll_at > 180)
+            poll_every = 60 if self._external_instances else 180
+            need_poll = (
+                cfg["enabled"] or bool(owned) or self._force_poll
+                or (self._last_poll_at is None) or (now_ep - self._last_poll_at > poll_every)
+            )
+            self._force_poll = False
             if not need_poll:
                 return self.status()
 
@@ -1237,13 +1255,16 @@ class VastManager:
                     if not still_creating:
                         self._settle_reservations_for(label=olbl, status="released", zero_bill=True)
 
-            # Record external (non-chainer) live Vast instances so UI shows them and slot cap respects them
+            # Record external (non-chainer) live Vast instances so UI shows them, slot cap respects them, and orphan watchdog checks them
             self._external_instances = [
                 {"id": int(x["id"]), "gpu_name": x.get("gpu_name") or "", "num_gpus": int(x.get("num_gpus") or 1),
                  "dph": float(x.get("dph_total") or 0), "state": x.get("actual_status") or "",
-                 "label": x.get("label") or "", "gpu_util": float(x.get("gpu_util") or 0)}
+                 "label": x.get("label") or "", "gpu_util": float(x.get("gpu_util") or 0),
+                 "ssh_host": str(x.get("ssh_host") or ""), "ssh_port": int(x.get("ssh_port") or 0),
+                 "start_date": float(x.get("start_date") or 0)}
                 for iid, x in live_by_id.items() if iid not in owned_ids and not str(x.get("label") or "").startswith(LABEL_PREFIX)
             ]
+            self._check_external_orphans(cfg, now_ep)
 
             credit_low = self._credit_usd is not None and self._credit_usd < cfg["min_credit_usd"]
             runnable = _runnable_vast_items(self.hub.s, cfg) if (cfg["enabled"] and not halted and not credit_low) else []
@@ -1297,6 +1318,162 @@ class VastManager:
                             break
 
             return self.status()
+
+    def _check_external_orphans(self, cfg, now_ep):
+        """Watchdog for external (non-chainer) live Vast instances with zero active local sb driver jobs.
+        Pages owning agent + project Lead + Owner Inbox immediately if a matching driver job just stopped/failed,
+        or after external_orphan_min (default 15m) with 0 active driver jobs. Optionally enforces idle/wall caps."""
+        live_ids = {int(e["id"]) for e in self._external_instances}
+        for old_id in list(self._ext_orphan_since):
+            if old_id not in live_ids:
+                self._ext_orphan_since.pop(old_id, None)
+                self._ext_idle_since.pop(old_id, None)
+        if not self._external_instances:
+            self._ext_orphans = []
+            return
+
+        running_jobs = [dict(r) for r in self.hub.s.q(
+            "SELECT id, name, project, agent, argv, host, state, started_at FROM jobs WHERE state='running'"
+        )]
+        recent_rows = [dict(r) for r in self.hub.s.q(
+            "SELECT id, name, project, agent, argv, host, state, reason, finished_at FROM jobs "
+            "WHERE state IN ('stopped','failed','finished') AND finished_at IS NOT NULL "
+            "ORDER BY finished_at DESC LIMIT 40"
+        )]
+        recent_jobs = [r for r in recent_rows if r.get("finished_at") and (now_ep - epoch(r["finished_at"])) <= 1800]
+
+        def _explicit_match(job, ext):
+            hay = f"{job.get('name') or ''} {job.get('argv') or ''}"
+            if str(ext["id"]) in hay:
+                return True
+            if ext.get("ssh_host") and ext["ssh_host"] in hay:
+                return True
+            lbl = (ext.get("label") or "").strip()
+            if len(lbl) >= 3 and lbl.lower() in hay.lower():
+                return True
+            return False
+
+        def _vast_driver_match(job):
+            hay = f"{job.get('name') or ''} {job.get('argv') or ''}".lower()
+            return "vast" in hay
+
+        orphans = []
+        orphan_min_thresh = float(cfg.get("external_orphan_min", 15))
+        min_dph = float(cfg.get("external_orphan_min_dph", 1.0))
+        max_idle_min = float(cfg.get("external_max_idle_min", 0))
+        max_wall_h = float(cfg.get("external_max_wall_hours", 0.0))
+
+        for ext in self._external_instances:
+            iid = int(ext["id"])
+            dph = float(ext.get("dph") or 0.0)
+            gutil = float(ext.get("gpu_util") or 0.0)
+            lbl = (ext.get("label") or "").strip()
+
+            explicit_running = [j for j in running_jobs if _explicit_match(j, ext)]
+            recent_explicit = next((j for j in recent_jobs if _explicit_match(j, ext)), None)
+            recent_vast = recent_explicit or next((j for j in recent_jobs if _vast_driver_match(j)), None)
+            generic_running = [j for j in running_jobs if _vast_driver_match(j)]
+            has_driver = bool(explicit_running) or (
+                bool(generic_running) and not (recent_explicit and recent_explicit["state"] in ("stopped", "failed"))
+            )
+            if has_driver:
+                self._ext_orphan_since.pop(iid, None)
+                self._ext_idle_since.pop(iid, None)
+                continue
+
+            first_ts = self._ext_orphan_since.setdefault(iid, now_ep)
+            orphan_min = (now_ep - first_ts) / 60.0
+            if gutil < 5.0:
+                idle_ts = self._ext_idle_since.setdefault(iid, now_ep)
+                idle_min = (now_ep - idle_ts) / 60.0
+            else:
+                self._ext_idle_since.pop(iid, None)
+                idle_min = 0.0
+
+            start_ep = float(ext.get("start_date") or 0.0)
+            wall_h = ((now_ep - start_ep) / 3600.0) if start_ep > 1e9 else 0.0
+            driver_died = bool(recent_vast and recent_vast["state"] in ("stopped", "failed"))
+            over_wall = bool(max_wall_h > 0 and wall_h >= max_wall_h)
+            should_alert = driver_died or over_wall or (
+                orphan_min >= orphan_min_thresh and (dph >= min_dph or (dph > 0 and gutil < 5.0))
+            )
+            if not should_alert:
+                continue
+
+            owner_agent = (recent_vast or {}).get("agent")
+            project = (recent_vast or {}).get("project")
+            if not owner_agent and lbl and self.hub.s.agent(lbl):
+                owner_agent = lbl
+                project = project or self.hub.s.agent(lbl).get("project")
+
+            targets = []
+            for cand in (
+                owner_agent if owner_agent not in (None, "owner", "system", "autopilot") else None,
+                (self.hub.lead_of(project) if project and hasattr(self.hub, "lead_of") else None),
+                (cfg.get("notify_agent") if not owner_agent and not project else None),
+            ):
+                if cand and cand not in targets:
+                    a = self.hub.s.agent(cand)
+                    if a and not a.get("gone") and not a.get("paused"):
+                        targets.append(cand)
+
+            why_bits = []
+            if driver_died:
+                why_bits.append(f"driver job {recent_vast['id']} ({recent_vast.get('name')}) {recent_vast['state']}: {recent_vast.get('reason') or 'ended'}")
+            else:
+                why_bits.append(f"0 active local sb jobs for {int(orphan_min)} min")
+            if over_wall:
+                why_bits.append(f"wall time {wall_h:.1f}h >= cap {max_wall_h:g}h")
+
+            rec = {
+                "id": iid, "gpu_name": ext.get("gpu_name") or "", "num_gpus": ext.get("num_gpus") or 1,
+                "dph": round(dph, 3), "gpu_util": round(gutil, 1), "label": lbl,
+                "orphan_min": round(orphan_min, 1), "idle_min": round(idle_min, 1),
+                "driver_died": driver_died, "owner_agent": owner_agent, "project": project,
+                "reason": "; ".join(why_bits),
+            }
+            orphans.append(rec)
+
+            if max_idle_min > 0 and idle_min >= max_idle_min:
+                ok = False
+                try:
+                    ok = bool(self.driver.destroy_instance(iid))
+                except Exception as e:
+                    self._last_error = str(e)
+                _audit("external_orphan_auto_destroy", instance_id=iid, dph=dph, idle_min=round(idle_min, 1), ok=ok)
+                msg = (f"Orphaned Vast instance {iid} ({ext.get('num_gpus', 1)}x {ext.get('gpu_name')}, ${dph:.2f}/h) "
+                       f"was idle (<5% GPU, 0 active sb jobs) for {int(idle_min)} min >= cap {int(max_idle_min)} min -> "
+                       f"{'DESTROYED' if ok else 'DESTROY FAILED (check vastai manually!)'}.")
+                if hasattr(self.hub, "notify"):
+                    self.hub.notify(owner_agent, msg, kind="vast", project=project or "switchboard",
+                                    idem=f"vast-ext-destroy:{iid}:{int(now_ep // 600)}")
+                for aid in targets:
+                    try:
+                        self.hub.s.enqueue(aid, f"[VAST ORPHAN AUTO-DESTROY] {msg}", frm="system",
+                                           idem=f"vast-ext-destroy-wake:{iid}:{int(now_ep // 600)}:{aid}")
+                    except Exception:
+                        pass
+                continue
+
+            bucket = int(now_ep // 1800)
+            msg = (f"Orphaned live Vast instance {iid} ({ext.get('num_gpus', 1)}x {ext.get('gpu_name')}, "
+                   f"${dph:.2f}/h, GPU util={gutil:.0f}%" + (f", label={lbl}" if lbl else "") + "): "
+                   + "; ".join(why_bits) + ". Inspect or destroy (`vastai destroy instance " + str(iid) + "`) to stop rent burn.")
+            if hasattr(self.hub, "notify"):
+                self.hub.notify(owner_agent, msg, kind="vast", project=project or "switchboard",
+                                idem=f"vast-ext-orphan:{iid}:{bucket}")
+            woken = []
+            for aid in targets:
+                try:
+                    self.hub.s.enqueue(aid, f"[ORPHANED VAST INSTANCE] {msg}", frm="system",
+                                       idem=f"vast-ext-orphan-wake:{iid}:{bucket}:{aid}")
+                    woken.append(aid)
+                except Exception:
+                    pass
+            _audit("external_orphan_alert", instance_id=iid, dph=dph, gpu_util=gutil,
+                   orphan_min=round(orphan_min, 1), driver_died=driver_died, woken=woken)
+
+        self._ext_orphans = orphans
 
     def toggle(self, enabled, destroy_now=False):
         cfg = set_settings(self.hub.s, {"enabled": bool(enabled)})
@@ -1357,6 +1534,7 @@ class VastManager:
             "reserved_usd_total": round(sum(float(x.get("reserved_usd") or 0.0) for x in open_res), 4),
             "slots": slots,
             "external_instances": list(self._external_instances),
+            "external_orphans": list(self._ext_orphans),
             "presets": list(GPU_PRESETS.keys()),
             "settings": cfg,
             "last_poll_at": iso_from_epoch(self._last_poll_at) if self._last_poll_at else None,

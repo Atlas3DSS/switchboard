@@ -308,6 +308,133 @@ class AutopilotTests(unittest.TestCase):
         self.assertIn("Credit Guard", t.launch_block(self.hub.s.agent("worker-1")) or "")
         self.assertIsNone(t.launch_block(self.hub.s.agent("sb-lead")))
 
+    def test_remote_driver_ssh_child_exempt_from_stall_kill_and_sends_advisory(self):
+        self.hub.s.add_agent({
+            "id": "demo-lead", "project": "demo", "title": "Demo Lead",
+            "provider": "antigravity", "account": "antigravity", "mode": "terminal",
+            "session_id": None, "cwd": self.dir, "state": "idle",
+        })
+        self.hub.s.upsert_project({"id": "demo", "name": "Demo", "lead": "demo-lead"})
+        start_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3 * 3600))
+        self.hub.s.x(
+            "INSERT INTO jobs(id,name,project,agent,host,unit,cwd,argv,threads,mem_mib,gpu_mib,gpu_uuid,"
+            "hours,state,lane,adopted,protected,no_stall_kill,cpu_s,created_at,started_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'running','work',0,0,0,1.2,?,?)",
+            ("job-ssh-1", "remote-sweep-vast", "demo", "worker-1", "local",
+             "sb-job-job-ssh-1.service", self.dir, '["python3","vast_driver.py"]', 1, 2048, 0, None,
+             8.0, start_iso, start_iso),
+        )
+        st = self.hub.__dict__.setdefault("_autopilot_state", {})
+        st["job_progress"] = {"job-ssh-1": {"cpu_s": 1.2, "last_active_ts": time.time() - 95 * 60,
+                                            "triaged_at": 0.0, "log_sig": "same", "log_checked_at": time.time(),
+                                            "remote_warned_at": 0.0}}
+        stopped = []
+        with mock.patch.object(autopilot, "_log_progress", return_value=(time.time() - 95 * 60, "same")), \
+                mock.patch.object(autopilot, "_active_remote_children", return_value=["ssh"]), \
+                mock.patch.object(jobs, "stop", side_effect=lambda *a, **kw: stopped.append(a)):
+            acts = autopilot.check_runaways(self.hub, use_local_fallback=False)
+        self.assertEqual(stopped, [])
+        self.assertEqual(len(acts), 1)
+        self.assertEqual(acts[0]["kind"], "remote_driver_exempt")
+        self.assertEqual(acts[0]["remote_procs"], ["ssh"])
+        woken = {r["to_agent"] for r in self.hub.s.q("SELECT to_agent, body FROM messages WHERE body LIKE '%AUTOPILOT REMOTE CHECK%'")}
+        self.assertEqual(woken, {"worker-1", "demo-lead"})
+
+    def test_advancing_log_output_resets_stall_timer(self):
+        start_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 2 * 3600))
+        self.hub.s.x(
+            "INSERT INTO jobs(id,name,project,agent,host,unit,cwd,argv,threads,mem_mib,gpu_mib,gpu_uuid,"
+            "hours,state,lane,adopted,protected,no_stall_kill,cpu_s,created_at,started_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'running','work',0,0,0,0.5,?,?)",
+            ("job-log-1", "light-driver", "demo", "worker-1", "local",
+             "sb-job-job-log-1.service", self.dir, '["python3","driver.py"]', 1, 2048, 0, None,
+             8.0, start_iso, start_iso),
+        )
+        st = self.hub.__dict__.setdefault("_autopilot_state", {})
+        st["job_progress"] = {"job-log-1": {"cpu_s": 0.5, "last_active_ts": time.time() - 95 * 60,
+                                            "triaged_at": 0.0, "log_sig": "old-sig", "log_checked_at": time.time(),
+                                            "remote_warned_at": 0.0}}
+        stopped = []
+        with mock.patch.object(autopilot, "_log_progress", return_value=(time.time() - 30, "new-sig")), \
+                mock.patch.object(autopilot, "_active_remote_children", return_value=[]), \
+                mock.patch.object(jobs, "stop", side_effect=lambda *a, **kw: stopped.append(a)):
+            acts = autopilot.check_runaways(self.hub, use_local_fallback=False)
+        self.assertEqual(stopped, [])
+        self.assertEqual(acts, [])
+        self.assertEqual(st["job_progress"]["job-log-1"]["log_sig"], "new-sig")
+        self.assertLess(time.time() - st["job_progress"]["job-log-1"]["last_active_ts"], 60)
+
+    def test_no_stall_kill_flag_skips_stall_detector_but_keeps_overtime_cap(self):
+        start_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 2 * 3600))
+        self.hub.s.x(
+            "INSERT INTO jobs(id,name,project,agent,host,unit,cwd,argv,threads,mem_mib,gpu_mib,gpu_uuid,"
+            "hours,state,lane,adopted,protected,no_stall_kill,cpu_s,created_at,started_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'running','work',0,0,1,0.5,?,?)",
+            ("job-nsk-1", "remote-eval", "demo", "worker-1", "local",
+             "sb-job-job-nsk-1.service", self.dir, '["python3","remote.py"]', 1, 2048, 0, None,
+             8.0, start_iso, start_iso),
+        )
+        st = self.hub.__dict__.setdefault("_autopilot_state", {})
+        st["job_progress"] = {"job-nsk-1": {"cpu_s": 0.5, "last_active_ts": time.time() - 120 * 60,
+                                            "triaged_at": 0.0, "log_sig": "same", "log_checked_at": time.time(),
+                                            "remote_warned_at": 0.0}}
+        stopped = []
+        with mock.patch.object(autopilot, "_log_progress", return_value=(time.time() - 120 * 60, "same")), \
+                mock.patch.object(autopilot, "_active_remote_children", return_value=[]), \
+                mock.patch.object(jobs, "stop", side_effect=lambda *a, **kw: stopped.append(a)):
+            acts = autopilot.check_runaways(self.hub, use_local_fallback=False)
+        self.assertEqual(stopped, [])
+        self.assertEqual(acts, [])
+
+    def test_autopilot_kill_wakes_owning_agent_and_project_lead_with_live_vast_warning(self):
+        self.hub.s.add_agent({
+            "id": "demo-lead", "project": "demo", "title": "Demo Lead",
+            "provider": "antigravity", "account": "antigravity", "mode": "terminal",
+            "session_id": None, "cwd": self.dir, "state": "idle",
+        })
+        self.hub.s.upsert_project({"id": "demo", "name": "Demo", "lead": "demo-lead"})
+        start_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3 * 3600))
+        self.hub.s.x(
+            "INSERT INTO jobs(id,name,project,agent,host,unit,cwd,argv,threads,mem_mib,gpu_mib,gpu_uuid,"
+            "hours,state,lane,adopted,protected,no_stall_kill,cpu_s,created_at,started_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'running','work',0,0,0,0.5,?,?)",
+            ("job-wedged-1", "wedged-vast-job", "demo", "worker-1", "local",
+             "sb-job-job-wedged-1.service", self.dir, '["python3","hang.py"]', 1, 2048, 0, None,
+             8.0, start_iso, start_iso),
+        )
+        st = self.hub.__dict__.setdefault("_autopilot_state", {})
+        st["job_progress"] = {"job-wedged-1": {"cpu_s": 0.5, "last_active_ts": time.time() - 95 * 60,
+                                               "triaged_at": 0.0, "log_sig": "same", "log_checked_at": time.time(),
+                                               "remote_warned_at": 0.0}}
+        self.hub.vast._external_instances = [
+            {"id": 63495230, "gpu_name": "B300", "num_gpus": 2, "dph": 10.23, "gpu_util": 0.0, "label": "exp-sweep"}
+        ]
+        woke_vast = []
+        self.hub.vast.wake = lambda: woke_vast.append(True)
+        stopped = []
+
+        def fake_stop(hub, jid, by, reason=""):
+            stopped.append((jid, by, reason))
+            hub.s.x("UPDATE jobs SET state='stopped', reason=? WHERE id=?", (reason, jid))
+
+        with mock.patch.object(hosts, "load_config", return_value=self.hosts_cfg), \
+                mock.patch.object(hosts, "run_on", return_value=(0, "hung line\n", "")), \
+                mock.patch.object(autopilot, "_log_progress", return_value=(time.time() - 95 * 60, "same")), \
+                mock.patch.object(autopilot, "_active_remote_children", return_value=[]), \
+                mock.patch.object(jobs, "stop", side_effect=fake_stop):
+            acts = autopilot.check_runaways(self.hub, use_local_fallback=False)
+
+        self.assertEqual([s[0] for s in stopped], ["job-wedged-1"])
+        self.assertEqual(len(acts), 1)
+        self.assertEqual(set(acts[0]["woken"]), {"worker-1", "demo-lead"})
+        self.assertTrue(woke_vast)
+        msgs = self.hub.s.q("SELECT to_agent, body FROM messages WHERE body LIKE '%AUTOPILOT JOB STOPPED%'")
+        self.assertEqual({m["to_agent"] for m in msgs}, {"worker-1", "demo-lead"})
+        for m in msgs:
+            self.assertIn("job-wedged-1", m["body"])
+            self.assertIn("63495230", m["body"])
+            self.assertIn("$10.23/h", m["body"])
+
 
 if __name__ == "__main__":
     unittest.main()

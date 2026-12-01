@@ -533,6 +533,8 @@ def run_cmd(args):
     if args.project:
         b["project"] = args.project
     b["lane"], b["protected"] = args.lane, args.protected
+    if args.no_stall_kill or args.remote_driver:
+        b["no_stall_kill"] = True
     j = call("POST", "/api/jobs", b)
     print(_job_line(j))
     if j["state"] == "queued":
@@ -828,6 +830,12 @@ def vast_cmd(args):
             upd["warm_standby"] = args.warm_standby == "on"
         if args.projects is not None:
             upd["projects"] = args.projects
+        if args.external_orphan_min is not None:
+            upd["external_orphan_min"] = args.external_orphan_min
+        if args.external_max_idle_min is not None:
+            upd["external_max_idle_min"] = args.external_max_idle_min
+        if args.external_max_wall_hours is not None:
+            upd["external_max_wall_hours"] = args.external_max_wall_hours
         st = call("POST", "/api/vast/config", upd) if upd else call("GET", "/api/vast")
     else:
         sys.exit(f"sb: unknown vast action {act}")
@@ -854,7 +862,10 @@ def vast_cmd(args):
                   f"{s.get('num_gpus') or 0}x {s.get('gpu_name') or '?':<16} ${float(s.get('dph') or 0):.2f}/h{task}{err}")
     for e in st.get("external_instances") or []:
         print(f"  external:  {e.get('state') or '?':<10} id={e['id']:<9} {e['num_gpus']}x {e['gpu_name']:<16} "
-              f"${float(e.get('dph') or 0):.2f}/h  label={e.get('label') or '-'} (not managed by chainer)")
+              f"${float(e.get('dph') or 0):.2f}/h  util={float(e.get('gpu_util') or 0):.0f}%  label={e.get('label') or '-'} (not managed by chainer)")
+    for o in st.get("external_orphans") or []:
+        print(f"  ORPHAN!:   id={o['id']}  {o['num_gpus']}x {o['gpu_name']}  ${float(o.get('dph') or 0):.2f}/h  "
+              f"util={float(o.get('gpu_util') or 0):.0f}%  {o.get('reason')}")
     if st.get("last_error"):
         print(f"  last_error: {st['last_error']}")
     return 0
@@ -1388,6 +1399,8 @@ def main():
     rn.add_argument("--project")
     rn.add_argument("--lane", choices=["batch", "interactive"], default=None, help="default batch; a priority project's jobs default to interactive")
     rn.add_argument("--protected", action="store_true", help="opt out of GPU checkpoint preemption (owner's call)")
+    rn.add_argument("--remote-driver", action="store_true", help="lightweight local SSH/remote supervisor: exempt from autopilot zero-CPU stall kills")
+    rn.add_argument("--no-stall-kill", action="store_true", help="opt out of autopilot zero-CPU/GPU stall kills (keeps --hours runtime limit)")
     rn.add_argument("command", nargs=argparse.REMAINDER)
     jb = sub.add_parser("jobs")
     jb.add_argument("action", nargs="?", default="list", choices=["list", "show"])
@@ -1451,6 +1464,9 @@ def main():
     vs.add_argument("--idle-s", type=int, default=None, help="idle teardown seconds when queue empty")
     vs.add_argument("--warm-standby", choices=["on", "off"], default=None)
     vs.add_argument("--projects", help="comma-separated allowed projects (empty = all)")
+    vs.add_argument("--external-orphan-min", type=int, default=None, help="minutes with 0 active sb jobs before paging on external Vast VM (default 15)")
+    vs.add_argument("--external-max-idle-min", type=int, default=None, help="optional: auto-destroy orphaned idle (<5%% GPU) external Vast VM after N min (0=off)")
+    vs.add_argument("--external-max-wall-hours", type=float, default=None, help="optional: alert if external Vast VM exceeds N wall hours (0=off)")
     vs.add_argument("--reason", default="")
     vs.add_argument("--json", action="store_true")
     ad = sub.add_parser("adopt")

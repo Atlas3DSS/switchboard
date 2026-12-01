@@ -43,6 +43,7 @@ ARTIFACT_PATH_RE = re.compile(
 )
 HASH_MAX_BYTES = 64 * 1024 * 1024
 KEEP_UNITS_RE = re.compile(r"(keeper|watchdog|server|daemon|web|lan|tunnel|activator|proxy)", re.I)
+REMOTE_CHILD_RE = re.compile(r"^(ssh|scp|sftp|rsync|mosh-client|vastai|gcloud|kubectl|cloudflared)$", re.I)
 
 DEFAULTS = {
     "mode": "auto",               # auto (local fallback when cloud quota exhausted) | on | off
@@ -683,11 +684,166 @@ def _job_gpu_util(hub, job):
     return None
 
 
+def _log_progress(hub, job):
+    """Inspect recent journal output (and any local log files named in argv) for liveness.
+    Returns (latest_epoch_or_None, signature_str)."""
+    latest_ts = None
+    sig_parts = []
+    if job.get("host") and job.get("unit"):
+        try:
+            h = hosts.host(hosts.load_config(), job["host"])
+            rc, out, _ = hosts.run_on(
+                h,
+                f"journalctl --user -u {shlex.quote(job['unit'])} -n 10 --no-pager -o short-unix 2>/dev/null || true\n",
+                timeout=12,
+            )
+            lines = [l.strip() for l in (out or "").splitlines() if l.strip()]
+            if lines:
+                sig_parts.append(hashlib.sha256("\n".join(lines[-5:]).encode("utf-8", "replace")).hexdigest()[:16])
+                for ln in reversed(lines):
+                    m = re.match(r"^(\d{9,11}(?:\.\d+)?)\s+", ln)
+                    if m:
+                        latest_ts = float(m.group(1))
+                        break
+                    m_iso = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[^\s]*)\s+", ln)
+                    if m_iso:
+                        ep = epoch(m_iso.group(1))
+                        if ep:
+                            latest_ts = ep
+                            break
+        except Exception:
+            pass
+    try:
+        argv_txt = " ".join(json.loads(job.get("argv") or "[]")) if isinstance(job.get("argv"), str) else " ".join(job.get("argv") or [])
+    except ValueError:
+        argv_txt = ""
+    for m in ARTIFACT_PATH_RE.finditer(argv_txt):
+        p = m.group(1).rstrip(".,;:)")
+        if _is_box_path(p):
+            continue
+        try:
+            if not os.path.isfile(p):
+                continue
+            real = os.path.realpath(p)
+            if _is_box_path(real):
+                continue
+            st = os.stat(real)
+            sig_parts.append(f"{p}:{st.st_size}:{int(st.st_mtime)}")
+            if latest_ts is None or st.st_mtime > latest_ts:
+                latest_ts = float(st.st_mtime)
+        except OSError:
+            continue
+    return latest_ts, "|".join(sig_parts)
+
+
+def _active_remote_children(hub, job):
+    """Return sorted unique names of live non-zombie remote-driver processes (ssh/rsync/vastai/...) inside job's cgroup."""
+    if not job.get("host") or not job.get("unit"):
+        return []
+    unit_q = shlex.quote(job["unit"])
+    pid_val = int(job.get("pid") or 0)
+    cmd = (
+        f"cg=$(systemctl --user show -p ControlGroup --value {unit_q} 2>/dev/null || true)\n"
+        "pids=\"\"\n"
+        "if [ -n \"$cg\" ] && [ -r \"/sys/fs/cgroup$cg/cgroup.procs\" ]; then\n"
+        "  pids=$(cat \"/sys/fs/cgroup$cg/cgroup.procs\" 2>/dev/null || true)\n"
+        f"elif [ {pid_val} -gt 0 ]; then\n"
+        f"  pids=$(ps --ppid {pid_val} -o pid= 2>/dev/null || true)\n"
+        "fi\n"
+        "for p in $pids; do\n"
+        "  [ -r \"/proc/$p/stat\" ] || continue\n"
+        "  st=$(sed 's/.*) //' \"/proc/$p/stat\" 2>/dev/null | awk '{print $1}')\n"
+        "  [ \"$st\" = \"Z\" ] && continue\n"
+        "  cat \"/proc/$p/comm\" 2>/dev/null || true\n"
+        "done\n"
+    )
+    try:
+        h = hosts.host(hosts.load_config(), job["host"])
+        _, out, _ = hosts.run_on(h, cmd, timeout=10)
+    except Exception:
+        return []
+    found = set()
+    for ln in (out or "").splitlines():
+        name = ln.strip()
+        if name and REMOTE_CHILD_RE.match(name):
+            found.add(name)
+    return sorted(found)
+
+
+def _wake_targets_for_job(hub, job):
+    """Return deduplicated list of wakeable agent ids: owning agent + project Lead."""
+    targets = []
+    owner_agent = job.get("agent")
+    project = job.get("project")
+    candidates = []
+    if owner_agent and owner_agent not in ("owner", "system", "autopilot"):
+        candidates.append(owner_agent)
+    if project and hasattr(hub, "lead_of"):
+        try:
+            lead = hub.lead_of(project)
+            if lead:
+                candidates.append(lead)
+        except Exception:
+            pass
+    for aid in candidates:
+        if aid in targets:
+            continue
+        a = hub.s.agent(aid)
+        if a and not a.get("gone") and not a.get("paused"):
+            targets.append(aid)
+    return targets
+
+
+def _live_vast_warning(hub):
+    """If any external live Vast instances are active right now, format an urgent warning suffix."""
+    vm = getattr(hub, "vast", None)
+    if not vm:
+        return ""
+    exts = list(getattr(vm, "_external_instances", None) or ())
+    if not exts:
+        return ""
+    parts = [
+        f"#{e.get('id')} ({e.get('num_gpus', 1)}x {e.get('gpu_name') or 'GPU'}, "
+        f"${float(e.get('dph') or 0):.2f}/h, util={float(e.get('gpu_util') or 0):.0f}%"
+        + (f", label={e['label']}" if e.get("label") else "") + ")"
+        for e in exts[:6]
+    ]
+    return " LIVE EXTERNAL VAST INSTANCE(S) DETECTED — verify or destroy immediately to prevent orphan spend: " + "; ".join(parts)
+
+
+def _notify_job_stopped(hub, job, kind, reason, log_p=None):
+    """Mandatory owner inbox alert + direct sb wakeup to BOTH owning agent and project Lead whenever autopilot stops a job."""
+    jid = job["id"]
+    project = job.get("project") or "switchboard"
+    vast_warn = _live_vast_warning(hub)
+    log_note = f" Log saved at {log_p}." if log_p else ""
+    msg = (f"Autopilot stopped job {jid} ({job.get('name')} on {job.get('host')}, owner={job.get('agent') or 'owner'}): "
+           f"{reason}.{log_note}{vast_warn}")
+    hub.notify(job.get("agent"), msg, kind="autopilot", project=project, idem=f"autopilot-stop:{kind}:{jid}")
+    woken = []
+    for aid in _wake_targets_for_job(hub, job):
+        try:
+            hub.s.enqueue(aid, f"[AUTOPILOT JOB STOPPED] {msg}", frm="system",
+                          idem=f"autopilot-stop-wake:{kind}:{jid}:{aid}")
+            woken.append(aid)
+        except Exception:
+            pass
+    vm = getattr(hub, "vast", None)
+    if vm and hasattr(vm, "wake"):
+        try:
+            argv_s = str(job.get("argv") or "")
+            if getattr(vm, "_external_instances", None) or "vast" in (job.get("name") or "").lower() or "vast" in argv_s.lower():
+                vm.wake()
+        except Exception:
+            pass
+    return woken
+
+
 def check_runaways(hub, *, use_local_fallback=False, local_call_fn=None):
-    """Detect over-runtime or zero-progress stalled non-adopted/non-protected jobs; ALWAYS save logs before stopping."""
+    """Detect over-runtime or zero-progress stalled non-adopted/non-protected jobs; ALWAYS save logs and wake owner+Lead."""
     cfg = settings(hub.s)
     state = hub.__dict__.setdefault("_autopilot_state", {})
-    progress = state.setdefault("job_progress", {})  # jid -> {cpu_s, last_active_ts, triaged_at}
+    progress = state.setdefault("job_progress", {})  # jid -> {cpu_s, last_active_ts, triaged_at, log_sig, ...}
     actions = []
     now_s = time.time()
     running = [dict(r) for r in hub.s.q(
@@ -709,13 +865,19 @@ def check_runaways(hub, *, use_local_fallback=False, local_call_fn=None):
         # Hard Guard 1: ran >10 min past declared --hours (systemd RuntimeMaxSec backstop)
         if started and runtime_s > max_s + 600:
             log_p, _ = save_job_log(hub, j, lines=120, suffix=".prestop")
+            reason = f"exceeded declared --hours ({j.get('hours')}h)"
             try:
-                jobs.stop(hub, jid, "autopilot", reason=f"exceeded declared --hours ({j.get('hours')}h); log saved")
-                rec = {"kind": "stop_overtime", "job_id": jid, "name": j["name"], "log_path": log_p}
+                jobs.stop(hub, jid, "autopilot", reason=f"{reason}; log saved")
+                woken = _notify_job_stopped(hub, j, "overtime", reason, log_p=log_p)
+                rec = {"kind": "stop_overtime", "job_id": jid, "name": j["name"], "log_path": log_p, "woken": woken}
                 _append_jsonl(audit_path(), rec)
                 actions.append(rec)
             except Exception:
                 pass
+            continue
+
+        # Explicit opt-out: --remote-driver / --no-stall-kill keeps --hours backstop above, skips stall kills
+        if j.get("no_stall_kill"):
             continue
 
         # Track CPU/GPU activity delta
@@ -723,7 +885,8 @@ def check_runaways(hub, *, use_local_fallback=False, local_call_fn=None):
         gutil = _job_gpu_util(hub, j)
         tr = progress.get(jid)
         if not tr:
-            progress[jid] = {"cpu_s": cpu_cur, "last_active_ts": now_s, "triaged_at": 0.0}
+            progress[jid] = {"cpu_s": cpu_cur, "last_active_ts": now_s, "triaged_at": 0.0,
+                             "log_sig": "", "log_checked_at": 0.0, "remote_warned_at": 0.0}
             continue
         made_progress = (cpu_cur > tr["cpu_s"] + 1.0) or (gutil is not None and gutil >= 2)
         if made_progress:
@@ -732,7 +895,58 @@ def check_runaways(hub, *, use_local_fallback=False, local_call_fn=None):
             continue
 
         idle_min = (now_s - tr["last_active_ts"]) / 60.0
+        probe_after_min = min(10.0, float(cfg["stall_min"]))
+        if idle_min >= probe_after_min and (now_s - tr.get("log_checked_at", 0.0)) >= 300.0:
+            tr["log_checked_at"] = now_s
+            last_log_ts, log_sig = _log_progress(hub, j)
+            prev_sig = tr.get("log_sig") or ""
+            if log_sig and prev_sig and log_sig != prev_sig:
+                tr["last_active_ts"] = now_s
+            elif last_log_ts and last_log_ts > tr["last_active_ts"]:
+                tr["last_active_ts"] = last_log_ts
+            if log_sig:
+                tr["log_sig"] = log_sig
+            idle_min = (now_s - tr["last_active_ts"]) / 60.0
+
         if idle_min < cfg["stall_min"]:
+            continue
+
+        # Final liveness gate right at stall/hard-stall threshold: check log progress AND active SSH/remote children.
+        last_log_ts, log_sig = _log_progress(hub, j)
+        prev_sig = tr.get("log_sig") or ""
+        if log_sig and prev_sig and log_sig != prev_sig:
+            tr["last_active_ts"] = now_s
+            tr["log_sig"] = log_sig
+            continue
+        if last_log_ts and (now_s - last_log_ts) < cfg["stall_min"] * 60.0:
+            tr["last_active_ts"] = max(tr["last_active_ts"], last_log_ts)
+            if log_sig:
+                tr["log_sig"] = log_sig
+            continue
+        if log_sig:
+            tr["log_sig"] = log_sig
+
+        remote_procs = _active_remote_children(hub, j)
+        if remote_procs:
+            # Active SSH/scp/rsync/vastai child: NEVER stall-kill a remote supervisor on ~0% local CPU!
+            if idle_min >= cfg["hard_stall_min"] and (now_s - tr.get("remote_warned_at", 0.0)) >= 3600.0:
+                tr["remote_warned_at"] = now_s
+                proj = j.get("project") or "switchboard"
+                adv = (f"Remote/SSH driver job {jid} ({j['name']} on {j['host']}) has live child process(es) "
+                       f"{', '.join(remote_procs)} with no local CPU/log change for {int(idle_min)} min — "
+                       f"NOT killed by autopilot. Verify remote progress or launch with --remote-driver.")
+                hub.notify(j.get("agent"), adv, kind="autopilot", level="info", project=proj,
+                           idem=f"autopilot-remote-quiet:{jid}:{int(now_s // 3600)}")
+                for aid in _wake_targets_for_job(hub, j):
+                    try:
+                        hub.s.enqueue(aid, f"[AUTOPILOT REMOTE CHECK] {adv}", frm="system",
+                                      idem=f"autopilot-remote-wake:{jid}:{int(now_s // 3600)}:{aid}")
+                    except Exception:
+                        pass
+                rec = {"kind": "remote_driver_exempt", "job_id": jid, "name": j["name"],
+                       "remote_procs": remote_procs, "idle_min": round(idle_min, 1)}
+                _append_jsonl(audit_path(), rec)
+                actions.append(rec)
             continue
 
         # Suspected stall: always capture log tail first
@@ -748,7 +962,9 @@ def check_runaways(hub, *, use_local_fallback=False, local_call_fn=None):
             if verdict["action"] == "stop_runaway":
                 try:
                     jobs.stop(hub, jid, "autopilot", reason=f"runaway stopped ({verdict['reason']}); log saved at {log_p}")
-                    rec = {"kind": "local_stop_runaway", "job_id": jid, "reason": verdict["reason"], "log_path": log_p}
+                    woken = _notify_job_stopped(hub, j, "local_runaway", verdict["reason"], log_p=log_p)
+                    rec = {"kind": "local_stop_runaway", "job_id": jid, "reason": verdict["reason"],
+                           "log_path": log_p, "woken": woken}
                     _append_jsonl(audit_path(), rec)
                     actions.append(rec)
                 except Exception:
@@ -761,18 +977,15 @@ def check_runaways(hub, *, use_local_fallback=False, local_call_fn=None):
                 actions.append({"kind": "page_owner", "job_id": jid, "reason": verdict["reason"]})
                 continue
 
-        # Deterministic hard ceiling: >= hard_stall_min (default 90m) with zero CPU & <1% GPU -> save log & stop
+        # Deterministic hard ceiling: >= hard_stall_min (default 90m) with zero CPU, <1% GPU, unchanged log, no remote child
         if idle_min >= cfg["hard_stall_min"]:
             try:
-                jobs.stop(hub, jid, "autopilot",
-                          reason=f"zero CPU/GPU progress for {int(idle_min)} min; log preserved at {log_p}")
+                reason = f"zero CPU/GPU/log progress for {int(idle_min)} min"
+                jobs.stop(hub, jid, "autopilot", reason=f"{reason}; log preserved at {log_p}")
+                woken = _notify_job_stopped(hub, j, "hard_stall", reason, log_p=log_p)
                 rec = {"kind": "hard_stop_stall", "job_id": jid, "name": j["name"],
-                       "idle_min": round(idle_min, 1), "log_path": log_p}
+                       "idle_min": round(idle_min, 1), "log_path": log_p, "woken": woken}
                 _append_jsonl(audit_path(), rec)
-                hub.notify(j.get("agent"), f"Autopilot stopped wedged job {jid} ({j['name']} on {j['host']}) after "
-                           f"{int(idle_min)} min of zero CPU/GPU progress; log saved to {log_p}.",
-                           kind="autopilot", project=j.get("project") or "switchboard",
-                           idem=f"autopilot-hardstop:{jid}")
                 actions.append(rec)
             except Exception:
                 pass

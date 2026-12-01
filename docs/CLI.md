@@ -114,7 +114,7 @@ path.
 | `sb queue done <id> [--summary "..."] [--result PATH]`, `sb queue fail <id> [--error "..."] [--requeue]` | Record the outcome |
 | `sb queue release\|pause\|resume\|cancel\|retry <id>` | Move an item through its other states |
 | `sb queue set <id> [--pri N] [--pool P] [--kind K] [--title T] [--work '#N'] [--after ID] [--job JID] [--note "..."] [--result PATH] [--summary "..."]` | Change an item |
-| `sb run --name NAME [--host H] [--threads 1] [--mem 2] [--gpu GIB] [--gpu-uuid U] [--hours 12] [--cwd DIR] [--project P] [--lane batch\|interactive] [--protected] -- command` | Launch tracked, bounded work on the fleet; `--mem` and `--gpu` are in GiB |
+| `sb run --name NAME [--host H] [--threads 1] [--mem 2] [--gpu GIB] [--gpu-uuid U] [--hours 12] [--cwd DIR] [--project P] [--lane batch\|interactive] [--protected] [--remote-driver\|--no-stall-kill] -- command` | Launch tracked, bounded work on the fleet; `--mem` and `--gpu` are in GiB; `--remote-driver`/`--no-stall-kill` exempts SSH/remote supervisors from zero-CPU stall kills while keeping `--hours` |
 | `sb jobs [--all] [--project P] [--host H] [--mine]` | Running jobs; `--all` adds finished ones |
 | `sb jobs show <id> [--log 40]` | One job: placement, resources, state and the last log lines |
 | `sb stop <id> [--reason "..."]` | Stop a queued or running job |
@@ -158,7 +158,7 @@ The hub accepts these from the dashboard, a Switchboard shell pane, the owner's 
 | `sb autopilot on\|off\|auto`, `sb autopilot credits-on\|credits-off\|credits-auto`, `sb autopilot run` | Local-model fallback mode; the quota guard for Antigravity agents; run one pass now |
 | `sb credits --price USD_PER_1K\|off`, `sb credits --agent ID --on\|--off [--confirm]` | Set optional dollar rate per 1,000 credits; allow or forbid one Antigravity agent from spending extra account credits |
 | `sb vast on`, `sb vast off [--destroy]`, `sb vast tick` | Switch the Vast.ai chainer; `--destroy` removes its instances at once; run one pass now |
-| `sb vast config [--slots N] [--max-dph X] [--max-total-dph X] [--min-credit X] [--ttl-min N] [--idle-s N] [--warm-standby on\|off] [--preset NAME] [--gpu QUERY] [--image IMAGE] [--disk GB] [--projects a,b]` | Set the chainer's caps and what it rents; presets are `rtxp6k`, `rtxp6k-2x`, `rtxp6k-4x`, `gb10`, `rtx5090`, `rtx4090`, `any24` |
+| `sb vast config [--slots N] [--max-dph X] [--max-total-dph X] [--min-credit X] [--ttl-min N] [--idle-s N] [--warm-standby on\|off] [--preset NAME] [--gpu QUERY] [--image IMAGE] [--disk GB] [--projects a,b] [--external-orphan-min N] [--external-max-idle-min M] [--external-max-wall-hours H]` | Set the chainer's caps, what it rents, and external Vast orphan watchdog thresholds; presets are `rtxp6k`, `rtxp6k-2x`, `rtxp6k-4x`, `gb10`, `rtx5090`, `rtx4090`, `any24` |
 | `sb vast destroy <slot-or-instance-id> [--reason "..."]` | Destroy one slot |
 | `sb memory --usage`, `--on`, `--off`, `--cap N`, `--idle HOURS`, `--model M` | What project memory costs, and its switches |
 | `sb memory --project P --versions`, `--restore [N]`, `--set FILE` | Earlier versions of a project's memory, go back, correct by hand |

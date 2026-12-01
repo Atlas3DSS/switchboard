@@ -65,6 +65,7 @@ def view(r):
                                "stopped_by")}
     v["adopted"] = bool(r.get("adopted"))
     v["protected"] = bool(r.get("protected"))
+    v["no_stall_kill"] = bool(r.get("no_stall_kill"))
     v["board_id"], v["lane"], v["placer"] = r.get("board_id"), r.get("lane"), r.get("placer")
     v["gpu_pin"] = r.get("gpu_pin")
     v["cpus"] = json.loads(r.get("cpus") or "null")
@@ -99,6 +100,7 @@ def submit(hub, b):
     if lane not in (None, "batch", "interactive"):
         raise ValueError("--lane is batch or interactive")
     protected = 1 if b.get("protected") else 0
+    no_stall_kill = 1 if (b.get("no_stall_kill") or b.get("remote_driver")) else 0
     gpu_pin = (b.get("gpu_uuid") or "").strip() or None
     if gpu_pin and not gpu_mib:
         raise ValueError("--gpu-uuid needs --gpu (the VRAM the job holds on that card)")
@@ -122,10 +124,10 @@ def submit(hub, b):
                          "nothing launches there until `sb unhalt`")
     jid = new_id("job")
     hub.s.x("INSERT INTO jobs(id,name,project,agent,host,unit,cwd,argv,threads,mem_mib,gpu_mib,hours,state,reason,"
-            "created_at,host_pref,lane,protected,gpu_pin) VALUES(?,?,?,?,NULL,?,?,?,?,?,?,?,'queued','not placed yet',"
-            "?,?,?,?,?)",
+            "created_at,host_pref,lane,protected,gpu_pin,no_stall_kill) VALUES(?,?,?,?,NULL,?,?,?,?,?,?,?,'queued','not placed yet',"
+            "?,?,?,?,?,?)",
             (jid, name, project, agent, f"sb-job-{jid}.service", cwd, json.dumps(argv), threads, mem_mib, gpu_mib,
-             hours, now(), host_pref, lane, protected, gpu_pin))
+             hours, now(), host_pref, lane, protected, gpu_pin, no_stall_kill))
     launch_queued(hub, cfg, only=jid)
     return view(_row(hub, jid))
 
