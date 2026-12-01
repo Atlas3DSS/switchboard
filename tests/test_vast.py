@@ -531,6 +531,48 @@ class VastChainerTests(unittest.TestCase):
             mgr2.tick()
         self.assertIn(63495230, drv.destroyed)
 
+    def test_external_orphan_skips_loading_vm_and_never_blames_unrelated_agents_failed_job(self):
+        from unittest.mock import patch
+        from switchboard.store import iso_from_epoch
+
+        self.store.upsert_project({"id": "demo", "name": "Demo", "lead": "demo-lead"})
+        notified = []
+        self.hub.notify = lambda agent, text, **kw: notified.append((agent, text, kw))
+        self.hub.lead_of = lambda pid: "demo-lead" if pid == "demo" else None
+        for aid in ("demo-lead", "worker-a", "worker-b"):
+            if not self.store.agent(aid):
+                self.store.add_agent({
+                    "id": aid, "project": "demo", "title": aid, "provider": "antigravity",
+                    "account": "antigravity", "mode": "terminal", "session_id": None, "cwd": self.tmp.name, "state": "idle",
+                })
+
+        t0 = 1_800_000_000.0
+        drv = FakeVastDriver()
+        drv.instances[63540229] = {
+            "id": 63540229, "label": "gpu-bench-task-2015", "actual_status": "loading",
+            "gpu_name": "B300", "num_gpus": 1, "gpu_ram": 288000, "dph_total": 10.50,
+            "gpu_util": 0.0, "ssh_host": "ssh9.vast.ai", "ssh_port": 31000, "start_date": t0 - 30,
+        }
+        self.store.x(
+            "INSERT INTO jobs(id,name,project,agent,host,unit,cwd,argv,threads,mem_mib,hours,state,reason,created_at,started_at,finished_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,'failed','exit 1',?,?,?)",
+            ("job-1791-fail", "sweep-1791-resume", "demo", "worker-a", "local", "sb-job-job-1791-fail.service",
+             self.tmp.name, '["python3","vast_1791.py","--instance","63539622"]', 1, 2048, 6.0,
+             iso_from_epoch(t0 - 600), iso_from_epoch(t0 - 600), iso_from_epoch(t0 - 10)),
+        )
+        mgr = vast.VastManager(self.hub, driver=drv, ssh_probe_fn=lambda h, p: True)
+        with patch("switchboard.vast.time.time", return_value=t0):
+            st = mgr.tick()
+        self.assertEqual(st["external_orphans"], [])
+        self.assertEqual(self.store.q("SELECT * FROM messages"), [])
+
+        drv.instances[63540229]["actual_status"] = "running"
+        mgr.wake()
+        with patch("switchboard.vast.time.time", return_value=t0 + 60):
+            st2 = mgr.tick()
+        self.assertEqual(st2["external_orphans"], [])
+        self.assertEqual(self.store.q("SELECT * FROM messages"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

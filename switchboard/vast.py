@@ -484,6 +484,7 @@ class VastManager:
         self._last_poll_at = None
         self._credit_usd = None
         self._external_instances = []
+        self._ext_first_seen = {}    # instance_id -> first epoch observed live
         self._ext_orphan_since = {}  # instance_id -> first epoch seen with 0 matching local sb jobs
         self._ext_idle_since = {}    # instance_id -> first epoch seen orphaned AND <5% GPU util
         self._ext_orphans = []       # currently flagged external orphan records
@@ -1321,9 +1322,12 @@ class VastManager:
 
     def _check_external_orphans(self, cfg, now_ep):
         """Watchdog for external (non-chainer) live Vast instances with zero active local sb driver jobs.
-        Pages owning agent + project Lead + Owner Inbox immediately if a matching driver job just stopped/failed,
-        or after external_orphan_min (default 15m) with 0 active driver jobs. Optionally enforces idle/wall caps."""
+        Skips freshly booting/loading VMs (<5 min old), requires explicit instance/label/agent/task-id match before
+        attributing a stopped/failed driver job, and pages owner + Lead + Owner Inbox after external_orphan_min."""
         live_ids = {int(e["id"]) for e in self._external_instances}
+        for old_id in list(self._ext_first_seen):
+            if old_id not in live_ids:
+                self._ext_first_seen.pop(old_id, None)
         for old_id in list(self._ext_orphan_since):
             if old_id not in live_ids:
                 self._ext_orphan_since.pop(old_id, None)
@@ -1344,13 +1348,21 @@ class VastManager:
 
         def _explicit_match(job, ext):
             hay = f"{job.get('name') or ''} {job.get('argv') or ''}"
+            hay_lo = hay.lower()
             if str(ext["id"]) in hay:
                 return True
             if ext.get("ssh_host") and ext["ssh_host"] in hay:
                 return True
-            lbl = (ext.get("label") or "").strip()
-            if len(lbl) >= 3 and lbl.lower() in hay.lower():
-                return True
+            lbl = (ext.get("label") or "").strip().lower()
+            if len(lbl) >= 3:
+                if lbl in hay_lo:
+                    return True
+                ag = (job.get("agent") or "").strip().lower()
+                if ag and len(ag) >= 3 and ag in lbl:
+                    return True
+                lbl_nums = set(re.findall(r"(?<!\d)\d{4,6}(?!\d)", lbl))
+                if lbl_nums and (lbl_nums & set(re.findall(r"(?<!\d)\d{4,6}(?!\d)", hay_lo))):
+                    return True
             return False
 
         def _vast_driver_match(job):
@@ -1368,10 +1380,17 @@ class VastManager:
             dph = float(ext.get("dph") or 0.0)
             gutil = float(ext.get("gpu_util") or 0.0)
             lbl = (ext.get("label") or "").strip()
+            ext_state = str(ext.get("state") or "").strip().lower()
+            seen_ts = self._ext_first_seen.setdefault(iid, now_ep)
+            start_ep = float(ext.get("start_date") or 0.0)
+            age_s = min(now_ep - seen_ts, (now_ep - start_ep) if start_ep > 1e9 else (now_ep - seen_ts))
+            if ext_state in ("loading", "creating", "starting", "scheduling") and age_s < 300.0:
+                self._ext_orphan_since.pop(iid, None)
+                self._ext_idle_since.pop(iid, None)
+                continue
 
             explicit_running = [j for j in running_jobs if _explicit_match(j, ext)]
             recent_explicit = next((j for j in recent_jobs if _explicit_match(j, ext)), None)
-            recent_vast = recent_explicit or next((j for j in recent_jobs if _vast_driver_match(j)), None)
             generic_running = [j for j in running_jobs if _vast_driver_match(j)]
             has_driver = bool(explicit_running) or (
                 bool(generic_running) and not (recent_explicit and recent_explicit["state"] in ("stopped", "failed"))
@@ -1390,9 +1409,8 @@ class VastManager:
                 self._ext_idle_since.pop(iid, None)
                 idle_min = 0.0
 
-            start_ep = float(ext.get("start_date") or 0.0)
             wall_h = ((now_ep - start_ep) / 3600.0) if start_ep > 1e9 else 0.0
-            driver_died = bool(recent_vast and recent_vast["state"] in ("stopped", "failed"))
+            driver_died = bool(recent_explicit and recent_explicit["state"] in ("stopped", "failed"))
             over_wall = bool(max_wall_h > 0 and wall_h >= max_wall_h)
             should_alert = driver_died or over_wall or (
                 orphan_min >= orphan_min_thresh and (dph >= min_dph or (dph > 0 and gutil < 5.0))
@@ -1400,8 +1418,8 @@ class VastManager:
             if not should_alert:
                 continue
 
-            owner_agent = (recent_vast or {}).get("agent")
-            project = (recent_vast or {}).get("project")
+            owner_agent = (recent_explicit or {}).get("agent")
+            project = (recent_explicit or {}).get("project")
             if not owner_agent and lbl and self.hub.s.agent(lbl):
                 owner_agent = lbl
                 project = project or self.hub.s.agent(lbl).get("project")
@@ -1419,7 +1437,7 @@ class VastManager:
 
             why_bits = []
             if driver_died:
-                why_bits.append(f"driver job {recent_vast['id']} ({recent_vast.get('name')}) {recent_vast['state']}: {recent_vast.get('reason') or 'ended'}")
+                why_bits.append(f"driver job {recent_explicit['id']} ({recent_explicit.get('name')}) {recent_explicit['state']}: {recent_explicit.get('reason') or 'ended'}")
             else:
                 why_bits.append(f"0 active local sb jobs for {int(orphan_min)} min")
             if over_wall:
@@ -1456,9 +1474,14 @@ class VastManager:
                 continue
 
             bucket = int(now_ep // 1800)
+            action_hint = (
+                f"Inspect or destroy (`vastai destroy instance {iid}`) to stop rent burn."
+                if owner_agent else
+                f"Verify owning agent before destroying (`vastai show instances` / instance {iid})."
+            )
             msg = (f"Orphaned live Vast instance {iid} ({ext.get('num_gpus', 1)}x {ext.get('gpu_name')}, "
                    f"${dph:.2f}/h, GPU util={gutil:.0f}%" + (f", label={lbl}" if lbl else "") + "): "
-                   + "; ".join(why_bits) + ". Inspect or destroy (`vastai destroy instance " + str(iid) + "`) to stop rent burn.")
+                   + "; ".join(why_bits) + ". " + action_hint)
             if hasattr(self.hub, "notify"):
                 self.hub.notify(owner_agent, msg, kind="vast", project=project or "switchboard",
                                 idem=f"vast-ext-orphan:{iid}:{bucket}")
