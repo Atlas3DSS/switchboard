@@ -195,6 +195,35 @@ class ExhaustedUnitTests(unittest.TestCase):
         self.assertEqual(hit["kind"], "quota")
         self.assertIn("Individual quota reached", hit["text"])
 
+    def test_antigravity_does_not_false_out_of_context_on_token_count(self):
+        # Healthy agy Neon sessions routinely run past 512k and auto-compact on the next turn;
+        # ct >= cw alone must not synthetically block agy, whereas an actual screen error still must.
+        h = Hub(self.store)
+        ag = {
+            "id": "ag-neon", "provider": "antigravity", "account": "ag1", "model": "gemini-4-neon-high",
+            "context_tokens": 520_000, "context_window": 512_000, "last_activity": iso_from_epoch(time.time()),
+        }
+        h.t.terms["ag-neon"] = FakeTerm(screen="> ", aid="ag-neon")
+        with mock.patch.object(discovery, "accounts", return_value=[{"name": "ag1", "kind": "antigravity"}]):
+            self.assertIsNone(exhausted.status(h, ag, use={}))
+            h.t.terms["ag-neon"] = FakeTerm(screen=AGY_TOO_BIG, aid="ag-neon")
+            ex = exhausted.status(h, ag, use={})
+            self.assertIsNotNone(ex)
+            self.assertEqual(ex["kind"], "out_of_context")
+            self.assertEqual(ex["source"], "screen_context")
+
+        # Non-antigravity providers (Claude/Codex) still fall back to out_of_context at ct >= cw.
+        cl = {
+            "id": "cl-full", "provider": "claude", "account": "atlas", "model": "claude-opus-5-5",
+            "context_tokens": 200_000, "context_window": 200_000, "last_activity": iso_from_epoch(time.time()),
+        }
+        h.t.terms["cl-full"] = FakeTerm(screen="❯ ", aid="cl-full")
+        with mock.patch.object(discovery, "accounts", return_value=[{"name": "atlas", "kind": "claude"}]):
+            ex_cl = exhausted.status(h, cl, use={})
+            self.assertIsNotNone(ex_cl)
+            self.assertEqual(ex_cl["kind"], "out_of_context")
+            self.assertEqual(ex_cl["source"], "context_window")
+
 
 class ExhaustedHubFlowTests(unittest.TestCase):
     def setUp(self):

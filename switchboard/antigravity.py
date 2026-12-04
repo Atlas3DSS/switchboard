@@ -20,13 +20,13 @@ import time
 from .store import epoch
 
 CONTEXT_WINDOW = 1_000_000
-NEON_CONTEXT_WINDOW = 512_000  # docs/models: Gemini 4 Neon context window is up to 512K tokens
+NEON_CONTEXT_WINDOW = 1_000_000  # Gemini 4 Neon runs past 512K (auto-compacts around ~512K on next turn; API window is 1M)
 TEXT_CAP = 20000
 REQ = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
 
 
 def context_window_for(model):
-    """Max context tokens for an Antigravity model (Neon is 512K per docs/models; others 1M)."""
+    """Max context tokens for an Antigravity model (1M across current Gemini 4 models including Neon)."""
     return NEON_CONTEXT_WINDOW if "neon" in (model or "").lower() else CONTEXT_WINDOW
 
 

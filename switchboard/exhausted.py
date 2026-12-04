@@ -421,17 +421,21 @@ def status(hub_or_terms, agent, use=None, now=None):
             if tx:
                 return tx
 
-    # 4. Hard 100% context window fallback
-    ct = agent.get("context_tokens") or 0
-    cw = agent.get("context_window") or 0
-    if cw > 0 and ct >= cw:
-        return {
-            "kind": "out_of_context",
-            "source": "context_window",
-            "reason": f"context window full ({ct // 1000}k/{cw // 1000}k tokens)",
-            "resets": None,
-            "since": agent.get("last_activity"),
-        }
+    # 4. Hard 100% context window fallback (Claude/Codex only).
+    # Antigravity (agy) auto-compacts automatically on its next turn even near/above ~512K; blocking delivery
+    # synthetically on ct >= cw prevents agy from taking that turn to auto-compact. For agy, rely on actual
+    # screen context errors (AGY_CONTEXT_RE / prompt-size error / explicit /compact ask) checked in step 2.
+    if agent["provider"] != "antigravity":
+        ct = agent.get("context_tokens") or 0
+        cw = agent.get("context_window") or 0
+        if cw > 0 and ct >= cw:
+            return {
+                "kind": "out_of_context",
+                "source": "context_window",
+                "reason": f"context window full ({ct // 1000}k/{cw // 1000}k tokens)",
+                "resets": None,
+                "since": agent.get("last_activity"),
+            }
 
     return None
 

@@ -116,8 +116,8 @@ class AntigravityHarness(unittest.TestCase):
     """Context windows, per-session settings, and /clear session following."""
 
     def test_context_window_and_session_settings(self):
-        self.assertEqual(antigravity.context_window_for("gemini-4-neon-high"), 512_000)
-        self.assertEqual(antigravity.context_window_for("gemini-pro-orchestrator-neon"), 512_000)
+        self.assertEqual(antigravity.context_window_for("gemini-4-neon-high"), 1_000_000)
+        self.assertEqual(antigravity.context_window_for("gemini-pro-orchestrator-neon"), 1_000_000)
         self.assertEqual(antigravity.context_window_for("gemini-4-carbon-high"), 1_000_000)
         s_in = antigravity.session_settings(outside_access=False)
         self.assertEqual(s_in["artifactReviewPolicy"], "always-proceed")
