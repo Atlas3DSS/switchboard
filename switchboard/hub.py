@@ -2,6 +2,7 @@
 import gzip
 import hashlib
 import json
+import math
 import mimetypes
 import os
 import re
@@ -249,6 +250,8 @@ class Hub:
         self._model_checked = {}  # agent id -> (transcript, size) last read for its model
         self._reply_checked = {}  # agent id -> (path, size, mtime_ns) last read for last_reply
         self._usage_checked = {}  # agent id -> (path, size, mtime_ns, checked_at) last read for usage_stats
+        self._decision_cond = threading.Condition()
+        self._decision_gen = 0
         self.stop_flag = threading.Event()
         self.seed()
         self.ensure_project_dirs()
@@ -1092,6 +1095,7 @@ class Hub:
                     u["credits"] = credits.apply_price(u["credits"], usd_per_1k)
         self.handoff.set_usage(use)
         agents = [self.agent_view(a, leads, marks, use=use) for a in raw]
+        inbox.expire_blocking(self)
         open_decs = self.s.decisions(open_only=True)
         dec_counts = {}
         for d in open_decs:
@@ -1597,6 +1601,9 @@ class Hub:
         if not p or not task:
             raise ValueError("project (an existing project id) and task are required")
         self.check_cross_project(b.get("from"), {"id": pid, "project": pid})
+        hold = inbox.dispatch_paused(self.s, project=pid)
+        if hold:
+            raise ValueError(f"dispatch paused on project {pid} awaiting human attestation {hold['id']}")
         if b.get("idem"):
             m = self.s.one("SELECT to_agent FROM messages WHERE idem=?", (b["idem"],))
             if m and self.s.agent(m["to_agent"]):
@@ -1635,18 +1642,28 @@ class Hub:
         self.ensure_router()
         return self.setup_view()
 
-    def answer(self, did, answer):
+    def wake_decisions(self):
+        with self._decision_cond:
+            self._decision_gen += 1
+            self._decision_cond.notify_all()
+
+    def answer(self, did, answer, by="owner"):
         d = self.s.decision(did)
         if not d:
             raise LookupError(did)
         if d["state"] != "open":
             return d
-        self.s.x("UPDATE decisions SET state='answered', answer=?, answered_at=? WHERE id=?", (answer, now(), did))
+        self.s.x("UPDATE decisions SET state='answered', answer=?, answered_at=?, answered_by=? WHERE id=? AND state='open'",
+                 (answer, now(), by, did))
         self.ack(where="idem=?", args=(f"decision:{did}",))
+        self.wake_decisions()
         acted = orphans.handle_answer(self, did, answer)
         if not acted and d["agent"] and self.s.agent(d["agent"]):
-            self.s.enqueue(d["agent"], f"Owner answered your question {did} (\"{d['question']}\"): {answer}",
-                           frm="owner", idem=f"answer:{did}")
+            if d.get("blocking"):
+                self.s.event(d["agent"], "system", f"owner attested decision {did}: {answer[:140]}")
+            else:
+                self.s.enqueue(d["agent"], f"Owner answered your question {did} (\"{d['question']}\"): {answer}",
+                               frm="owner", idem=f"answer:{did}")
         return self.s.decision(did)
 
 
@@ -1959,6 +1976,11 @@ def make_handler(hub):
                 need = hub.s.one("SELECT project FROM notifications WHERE id=?", (match.group(1),))
                 if need and need["project"] != me["project"]:
                     raise PermissionError("that item belongs to another project")
+            match = re.fullmatch(r"/api/decisions/([\w.-]+)(?:/(?:wait|cancel))?", path)
+            if match:
+                dec = hub.s.decision(match.group(1))
+                if dec and dec.get("project") != me["project"]:
+                    raise PermissionError("that decision belongs to another project")
 
         def _bytes(self, data, media):
             self.send_response(200)
@@ -2186,6 +2208,16 @@ def make_handler(hub):
                         if isinstance(got, list):
                             got = [x for x in got if x.get("agent") not in hide]
                     return 200, got
+                m = re.fullmatch(r"/api/decisions/([\w.-]+)/wait", path)
+                if m:
+                    return 200, inbox.wait_decision(hub, m.group(1), timeout=float(qs.get("timeout") or 20))
+                m = re.fullmatch(r"/api/decisions/([\w.-]+)", path)
+                if m:
+                    inbox.expire_blocking(hub)
+                    d = hub.s.decision(m.group(1))
+                    if not d:
+                        raise LookupError(m.group(1))
+                    return 200, {**d, **inbox.decision_outcome(d)}
                 if path == "/api/fleet":  # the inventory: every host, its capacity, jobs, untracked work (docs/FLEET.md)
                     view = hosts.fleet_view(hub)
                     idle = leasedecay.view(hub)  # an idle lease shows how long and what standing it has left
@@ -2946,30 +2978,55 @@ def make_handler(hub):
                         raise ValueError("question is required")
                     if b.get("agent") and b["agent"] != "owner" and not hub.s.agent(b["agent"]):
                         raise ValueError(f"unknown agent {b['agent']!r}: a request is filed under the asking agent's own name")
-                    routed = inbox.route_ask(hub, b.get("agent"), b["question"], b.get("options") or [],
-                                             project=b.get("project") or None)
-                    if routed:
-                        return 200, routed
+                    blocking = bool(b.get("blocking"))
+                    pause_dispatch = bool(b.get("pause_dispatch"))
+                    if pause_dispatch and not blocking:
+                        raise ValueError("pause_dispatch requires blocking=true")
+                    expires_at = None
+                    if blocking:
+                        timeout_s = inbox.DEFAULT_BLOCK_TIMEOUT_S if b.get("timeout") is None else float(b["timeout"])
+                        if not (0 < timeout_s <= inbox.MAX_BLOCK_TIMEOUT_S):
+                            raise ValueError(f"timeout must be between 1 and {inbox.MAX_BLOCK_TIMEOUT_S} seconds")
+                        expires_at = iso_from_epoch(math.ceil(time.time() + timeout_s))
+                    else:
+                        routed = inbox.route_ask(hub, b.get("agent"), b["question"], b.get("options") or [],
+                                                 project=b.get("project") or None)
+                        if routed:
+                            return 200, routed
                     did = new_id("d")
                     project = b.get("project")
                     if not project and b.get("agent") and hub.s.agent(b["agent"]):
                         project = hub.s.agent(b["agent"])["project"]
-                    hub.s.x("INSERT INTO decisions(id,project,agent,question,options,created_at) VALUES(?,?,?,?,?,?)",
-                            (did, project, b.get("agent"), b["question"], json.dumps(b.get("options") or []), now()))
+                    hub.s.x("INSERT INTO decisions(id,project,agent,question,options,created_at,blocking,pause_dispatch,expires_at) "
+                            "VALUES(?,?,?,?,?,?,?,?,?)",
+                            (did, project, b.get("agent"), b["question"], json.dumps(b.get("options") or []), now(),
+                             int(blocking), int(pause_dispatch), expires_at))
                     opts = " / ".join(b.get("options") or [])
-                    hub.notify(b.get("agent"), f"asks: {b['question']}" + (f" ({opts})" if opts else ""),
+                    verb = "needs attestation" if blocking else "asks"
+                    ptag = " [DISPATCH PAUSED]" if pause_dispatch else ""
+                    hub.notify(b.get("agent"), f"{verb}{ptag}: {b['question']}" + (f" ({opts})" if opts else ""),
                                kind="decision", idem=f"decision:{did}", project=project)
                     return 200, hub.s.decision(did)
                 m = re.fullmatch(r"/api/decisions/([\w.-]+)/answer", path)
                 if m:
-                    return 200, hub.answer(m.group(1), (b.get("answer") or "").strip())
+                    dec = hub.s.decision(m.group(1))
+                    if dec and dec.get("blocking") and self.viewer:
+                        raise PermissionError("human attestation can only be answered by the owner")
+                    return 200, hub.answer(m.group(1), (b.get("answer") or "").strip(), by=self.viewer or "owner")
+                m = re.fullmatch(r"/api/decisions/([\w.-]+)/cancel", path)
+                if m:
+                    return 200, inbox.cancel_decision(hub, m.group(1), by=self.viewer or "owner", reason=b.get("reason"))
                 m = re.fullmatch(r"/api/inbox/([\w.-]+)/adopt", path)  # file an item with no project under one
                 if m:
                     return 200, hub.adopt(m.group(1), (b.get("project") or "").strip())
                 m = re.fullmatch(r"/api/inbox/([\w.-]+)/done", path)  # cross one inbox item off (answer, ack or dismiss)
                 if m:
-                    return 200, inbox.done(hub, m.group(1), (b.get("answer") or "").strip() or None, b.get("from") or "owner",
-                                           quiet=bool(b.get("quiet")))
+                    dec = hub.s.decision(m.group(1))
+                    if dec and dec.get("blocking") and self.viewer:
+                        raise PermissionError("human attestation can only be resolved by the owner")
+                    return 200, inbox.done(hub, m.group(1), (b.get("answer") or "").strip() or None,
+                                           self.viewer or (b.get("from") or "owner"),
+                                           quiet=bool(b.get("quiet")), cancel=bool(b.get("cancel")))
                 if path == "/api/reply":  # observed agent answering a pane pointer: sb reply <turn> "text"
                     turn = b.get("turn")
                     rows = hub.s.q("SELECT * FROM messages WHERE turn_id=?", (turn,))

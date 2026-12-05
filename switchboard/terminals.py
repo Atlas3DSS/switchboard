@@ -1378,6 +1378,11 @@ class Terminals:
             if proj and proj.get("paused"):  # a paused project holds its agents' messages too
                 self._waiting_on(agent["id"], "the project is paused; unpause it to deliver")
                 continue
+            from . import inbox
+            hold = inbox.dispatch_paused(self.s, project=agent.get("project"), agent=agent["id"])
+            if hold:
+                self._waiting_on(agent["id"], f"dispatch paused awaiting human attestation {hold['id']}")
+                continue
             if self.s.one("SELECT 1 n FROM messages WHERE to_agent=? AND state='delivering'", (agent["id"],)):
                 continue  # one typed message at a time; the next waits for its confirmation
             if autoclear.holding(self.s, agent["id"]):

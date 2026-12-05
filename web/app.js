@@ -2508,6 +2508,7 @@ $('#tb-phone').addEventListener('click', phoneDialog);
 /* one item: who filed it, age, the text, one button per option, an inline answer box (decisions), Dismiss / Acknowledge */
 function inboxRow() {
   const kind = h('span', { class: 'ib-kind' });
+  const pausedTag = h('span', { class: 'ib-paused', text: 'DISPATCH PAUSED', hidden: true });
   const who = h('span', { class: 'ib-who' });
   const age = h('span', { class: 'ib-age' });
   const text = h('div', { class: 'ib-text' });
@@ -2521,10 +2522,11 @@ function inboxRow() {
   const send = h('button', { class: 'btn primary small', type: 'submit', text: 'Answer' });
   const dismiss = h('button', { class: 'pbtn ib-dismiss', type: 'button' });
   const ignore = h('button', { class: 'pbtn ib-ignore', type: 'button', text: 'Ignore', title: 'Just remove it from the inbox: the agent is told nothing and keeps doing what it was doing' });
-  const form = h('form', { class: 'ib-form' }, txt, send, dismiss, ignore);
+  const cancelBtn = h('button', { class: 'pbtn ask-cancel', type: 'button', text: 'Cancel', hidden: true, title: 'Explicit stop: tell the agent CANCELLED (exit 2)' });
+  const form = h('form', { class: 'ib-form' }, txt, send, dismiss, ignore, cancelBtn);
   const adoptSel = h('select', { class: 'ib-adopt-sel', 'aria-label': 'File under a project' });
   const adopt = h('label', { class: 'ib-adopt', title: 'Files this under the project. Whatever sent it is remembered: its other notices move too, and later ones land there.' }, 'File under', adoptSel);
-  const el = h('div', { class: 'ib-item' }, h('div', { class: 'ib-h' }, kind, who, age), text, opts, form, adopt);
+  const el = h('div', { class: 'ib-item' }, h('div', { class: 'ib-h' }, kind, pausedTag, who, age), text, opts, form, adopt);
   let cur = null, onDone = null;
   adoptSel.addEventListener('change', async () => {
     const pid = adoptSel.value;
@@ -2535,12 +2537,13 @@ function inboxRow() {
       if (onDone) onDone();
     } catch (err) { toast(err.message, 'err'); adoptSel.value = ''; }
   });
-  async function cross(answer, quiet) {
-    const r = await api('POST', `/inbox/${enc(cur.id)}/done`, { answer: answer || undefined, from: 'owner', quiet: !!quiet });
-    toast(r.state === 'answered' ? `Answered ${cur.agent || ''}: ${answer}` : r.state === 'acked' ? 'Acknowledged' : r.state === 'dismissed' ? 'Dismissed' : r.state === 'ignored' ? 'Ignored (the agent was not told)' : `Already ${r.state}`);
+  async function cross(answer, quiet, cancel) {
+    const r = await api('POST', `/inbox/${enc(cur.id)}/done`, { answer: answer || undefined, from: 'owner', quiet: !!quiet, cancel: !!cancel });
+    toast(r.state === 'answered' ? `Answered ${cur.agent || ''}: ${answer}` : r.state === 'cancelled' ? 'Cancelled' : r.state === 'acked' ? 'Acknowledged' : r.state === 'dismissed' ? 'Dismissed' : r.state === 'ignored' ? 'Ignored' : `Already ${r.state}`);
     if (onDone) onDone();
   }
   guarded(ignore, () => cross(null, true));
+  guarded(cancelBtn, () => cross(null, false, true));
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     const a = txt.value.trim();
@@ -2548,16 +2551,16 @@ function inboxRow() {
     send.disabled = true;
     try { await cross(a); txt.value = ''; } catch (err) { toast(err.message, 'err'); } finally { send.disabled = false; }
   });
-  guarded(dismiss, async () => {
-    if (cur.kind === 'decision' && !confirm(`Close this question from ${cur.agent || 'an agent'} without answering? The agent is told it is no longer wanted.\n\n${cur.text}`)) return;
-    await cross(null);
-  });
+  guarded(dismiss, () => cross(null));
   return {
     el,
     update(it, done) {
       cur = it; onDone = done;
-      const dec = it.kind === 'decision', live = !!it.choices;  // live: a dialog open in the agent's terminal
-      setText(kind, dec ? 'question' : live ? 'in its terminal' : 'needs you'); setCls(kind, 'ib-kind ' + (dec ? 'dec' : 'need'));
+      const dec = it.kind === 'decision', live = !!it.choices, blk = dec && !!it.blocking;  // live: a dialog open in the agent's terminal
+      setText(kind, blk ? 'attestation' : dec ? 'question' : live ? 'in its terminal' : 'needs you');
+      setCls(kind, 'ib-kind ' + (blk ? 'att' : dec ? 'dec' : 'need'));
+      pausedTag.hidden = !it.pause_dispatch;
+      cancelBtn.hidden = !blk;
       setText(who, it.source || it.agent || 'someone'); setAttr(who, 'title', it.id);
       adopt.hidden = it.project !== 'unsorted';
       if (!adopt.hidden) projectOptions(adoptSel, 'a project…');
@@ -2568,10 +2571,13 @@ function inboxRow() {
       txt.hidden = send.hidden = live || !(dec || it.agent);  // a terminal choice takes one of its options; a notice can be replied to
       setText(send, dec ? 'Answer' : 'Reply');
       setAttr(txt, 'placeholder', dec ? ((it.options || []).length ? 'or type an answer… (Enter)' : 'Type your answer… (Enter)') : 'Reply to the agent… (Enter)');
+      dismiss.hidden = blk;  // blocking attestation uses explicit Ignore (exit 124) and Cancel (exit 2)
       setText(dismiss, dec ? 'Dismiss' : live ? 'Hide' : 'Acknowledge');
       setAttr(dismiss, 'title', dec ? 'Close the question without answering; the agent is told it is no longer wanted'
         : live ? 'Cross it off here; the agent keeps waiting in its terminal until someone answers' : 'Cross it off; the agent is told you saw it');
-      setCls(el, 'ib-item ' + (dec ? 'dec' : 'need'));
+      setAttr(ignore, 'title', blk ? 'Detected erasure: tell agent IGNORED (exit 124) so it fails closed'
+        : 'Just remove it from the inbox: the agent is told nothing and keeps doing what it was doing');
+      setCls(el, 'ib-item ' + (dec ? 'dec' : 'need') + (blk ? ' blocking' : ''));
     },
   };
 }
@@ -2651,6 +2657,8 @@ function makeInbox() {
 /* ---------- compact auto-dismissing modal for incoming `sb ask` decisions ---------- */
 function makeAskModal() {
   const kind = h('span', { class: 'ask-badge', text: 'Question' });
+  const pausedPill = h('span', { class: 'ask-paused', text: 'DISPATCH PAUSED', hidden: true, title: 'New dispatches for this project/agent are held until you answer (running GPU jobs keep running)' });
+  const timer = h('span', { class: 'ask-timer', hidden: true });
   const who = h('span', { class: 'ask-who' });
   const proj = h('span', { class: 'ask-proj' });
   const age = h('span', { class: 'ask-age' });
@@ -2661,9 +2669,10 @@ function makeAskModal() {
   const txt = h('input', { type: 'text', class: 'ask-input', 'aria-label': 'Custom answer', autocomplete: 'off', placeholder: 'Or type a custom answer… (Enter)' });
   const send = h('button', { class: 'btn primary small ask-send', type: 'submit', text: 'Send' });
   const dismiss = h('button', { class: 'pbtn ask-dismiss', type: 'button', text: 'Dismiss', title: 'Close the question without answering; the agent is told it is no longer wanted' });
-  const form = h('form', { class: 'ask-form' }, txt, send, dismiss);
+  const cancelBtn = h('button', { class: 'pbtn ask-cancel', type: 'button', text: 'Cancel', hidden: true, title: 'Explicit stop: tell the agent CANCELLED (exit 2)' });
+  const form = h('form', { class: 'ask-form' }, txt, send, dismiss, cancelBtn);
   const dialog = h('dialog', { id: 'ask-modal', class: 'ask-modal', 'aria-label': 'Agent question', tabindex: '-1' },
-    h('div', { class: 'ask-head' }, kind, who, proj, age, h('span', { class: 'spacer' }), count, later),
+    h('div', { class: 'ask-head' }, kind, pausedPill, timer, who, proj, age, h('span', { class: 'spacer' }), count, later),
     question,
     opts,
     form);
@@ -2676,32 +2685,51 @@ function makeAskModal() {
     if (Array.isArray(saved)) for (const id of saved) snoozed.add(id);
   } catch (e) { /* ignore storage errors */ }
   const handled = new Set();  // answered or dismissed locally; prevents poll races from reopening
-  let seeded = false, queue = [], cur = null, busy = false;
+  let seeded = false, queue = [], cur = null, busy = false, countdownTimer = null, expiryTicked = null;
 
   function saveSnoozed() {
     try { sessionStorage.setItem('sb.ask.snoozed', JSON.stringify([...snoozed].slice(-200))); } catch (e) { /* ignore */ }
   }
+  function stopCountdown() {
+    if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
+  }
+  function updateCountdown() {
+    if (!cur || !cur.blocking || !cur.expires_at) {
+      timer.hidden = true;
+      stopCountdown();
+      return;
+    }
+    const expMs = parseTime(cur.expires_at);
+    if (!expMs) { timer.hidden = true; return; }
+    const left = Math.max(0, Math.ceil((expMs - (Date.now() + clockSkew)) / 1000));
+    timer.hidden = false;
+    setText(timer, left > 0 ? `${left}s left` : 'expiring…');
+    setCls(timer, 'ask-timer' + (left <= 15 ? ' urgent' : ''));
+    if (left === 0 && expiryTicked !== cur.id) {
+      expiryTicked = cur.id;
+      tick();
+    }
+  }
   function closeModal() {
     cur = null;
+    stopCountdown();
     if (dialog.open) dialog.close();
   }
   function setBusy(on) {
     busy = on;
-    txt.disabled = send.disabled = dismiss.disabled = later.disabled = on;
+    txt.disabled = send.disabled = dismiss.disabled = cancelBtn.disabled = later.disabled = on;
     for (const b of opts.querySelectorAll('button')) b.disabled = on;
   }
   function optLetter(i) {
     return i < 26 ? String.fromCharCode(65 + i) : String(i + 1);
   }
-  async function submitAnswer(answer) {
-    if (!cur || busy) return;
-    const dec = cur;
+  async function finishAction(dec, path, body, label) {
     setBusy(true);
     try {
-      const r = await api('POST', `/inbox/${enc(dec.id)}/done`, { answer: answer || undefined, from: 'owner' });
+      const r = await api('POST', path, body);
       handled.add(dec.id);
       txt.value = '';
-      toast(r.state === 'answered' ? `Answered ${dec.agent || ''}: ${answer}` : r.state === 'dismissed' ? 'Dismissed' : `Already ${r.state}`);
+      toast(label(r));
       queue = queue.filter((x) => x.id !== dec.id);
       if (INBOX && INBOX.markDone) INBOX.markDone(dec.id);
       setBusy(false);
@@ -2712,6 +2740,22 @@ function makeAskModal() {
       toast(err.message, 'err');
     }
   }
+  async function submitAnswer(answer, quiet) {
+    if (!cur || busy) return;
+    const dec = cur;
+    await finishAction(dec, `/inbox/${enc(dec.id)}/done`,
+      { answer: answer || undefined, from: 'owner', quiet: !!quiet },
+      (r) => (r.state === 'answered' ? `Answered ${dec.agent || ''}: ${answer}`
+        : r.state === 'ignored' ? 'Ignored (detected erasure)'
+        : r.state === 'dismissed' ? 'Dismissed' : `Already ${r.state}`));
+  }
+  async function submitCancel() {
+    if (!cur || busy) return;
+    const dec = cur;
+    await finishAction(dec, `/decisions/${enc(dec.id)}/cancel`,
+      { from: 'owner' },
+      (r) => (r.state === 'cancelled' ? `Cancelled ${dec.agent || ''}` : `Already ${r.state}`));
+  }
   function snoozeCurrent() {
     if (!cur || busy) return;
     snoozed.add(cur.id);
@@ -2721,7 +2765,13 @@ function makeAskModal() {
   }
   function renderCurrent(dec) {
     const same = cur && cur.id === dec.id;
+    const isBlock = !!dec.blocking;
     cur = dec;
+    setCls(dialog, 'ask-modal' + (isBlock ? ' blocking' : ''));
+    setAttr(dialog, 'aria-label', isBlock ? 'Human attestation check' : 'Agent question');
+    setText(kind, isBlock ? 'Attestation' : 'Question');
+    setCls(kind, 'ask-badge' + (isBlock ? ' blocking' : ''));
+    pausedPill.hidden = !dec.pause_dispatch;
     setText(who, dec.agent || 'agent');
     setAttr(who, 'title', dec.id);
     const pid = dec.project || 'unsorted';
@@ -2731,6 +2781,13 @@ function makeAskModal() {
     count.hidden = queue.length <= 1;
     setText(count, `1 / ${queue.length}`);
     setText(question, dec.question || '');
+    setText(dismiss, isBlock ? 'Ignore' : 'Dismiss');
+    setAttr(dismiss, 'title', isBlock ? 'Detected erasure: tell agent IGNORED (exit 124) so it fails closed'
+      : 'Close the question without answering; the agent is told it is no longer wanted');
+    cancelBtn.hidden = !isBlock;
+    setText(later, isBlock ? 'Minimize' : 'Later');
+    setAttr(later, 'title', isBlock ? 'Minimize to Inbox while inspecting terminals (countdown continues)'
+      : 'Keep in Inbox and close popup (Esc)');
     const list = Array.isArray(dec.options) ? dec.options : [];
     if (!same) {
       opts.replaceChildren(...list.map((opt, i) => {
@@ -2744,6 +2801,10 @@ function makeAskModal() {
     }
     opts.hidden = !list.length;
     setAttr(txt, 'placeholder', list.length ? 'Or type a custom answer… (Enter)' : 'Type your answer… (Enter)');
+    updateCountdown();
+    if (isBlock && dec.expires_at && !countdownTimer) {
+      countdownTimer = setInterval(updateCountdown, 1000);
+    }
     if (!dialog.open) {
       dialog.showModal();
       if (list.length) dialog.focus({ preventScroll: true });
@@ -2755,7 +2816,8 @@ function makeAskModal() {
     renderCurrent(queue[0]);
   }
   later.addEventListener('click', snoozeCurrent);
-  dismiss.addEventListener('click', () => submitAnswer(null));
+  dismiss.addEventListener('click', () => submitAnswer(null, !!(cur && cur.blocking)));
+  cancelBtn.addEventListener('click', submitCancel);
   form.addEventListener('submit', (e) => {
     e.preventDefault();
     const a = txt.value.trim();
@@ -2763,7 +2825,7 @@ function makeAskModal() {
     submitAnswer(a);
   });
   dialog.addEventListener('cancel', (e) => { e.preventDefault(); snoozeCurrent(); });
-  dialog.addEventListener('click', (e) => { if (e.target === dialog) snoozeCurrent(); });
+  dialog.addEventListener('click', (e) => { if (e.target === dialog && !(cur && cur.blocking)) snoozeCurrent(); });
 
   return {
     el: dialog,
@@ -2775,6 +2837,7 @@ function makeAskModal() {
         seeded = true;
         const nowMs = Date.now() + clockSkew;
         for (const d of decs) {
+          if (d.blocking) continue;  // never auto-snooze a live blocking attestation check
           const t = parseTime(d.created_at);
           if (t && nowMs - t > FRESH_MS) snoozed.add(d.id);
         }
@@ -2782,9 +2845,9 @@ function makeAskModal() {
       }
       const pending = decs
         .filter((d) => !handled.has(d.id) && !snoozed.has(d.id))
-        .sort((a, b) => (a.created_at || '').localeCompare(b.created_at || ''));
+        .sort((a, b) => ((b.blocking ? 1 : 0) - (a.blocking ? 1 : 0)) || (a.created_at || '').localeCompare(b.created_at || ''));
       if (cur && !pending.some((d) => d.id === cur.id)) cur = null;
-      if (cur) {
+      if (cur && !( !cur.blocking && pending.length && pending[0].blocking )) {
         const current = pending.find((d) => d.id === cur.id);
         queue = [current, ...pending.filter((d) => d.id !== cur.id)];
       } else {

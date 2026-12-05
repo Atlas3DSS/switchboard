@@ -192,6 +192,10 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(jobs.mem_hold_mib(98304, 7680, iso(now - 60), now), 98304, "still settling: declaration")
         self.assertEqual(jobs.mem_hold_mib(98304, 7680, iso(now - 7200), now), 9728, "settled: peak + 2 GiB")
         self.assertEqual(jobs.mem_hold_mib(98304, 40960, iso(now - 7200), now), 51200, "settled: peak x1.25")
+        # Bare CUDA context or inter-model dip never collapses a large GPU reservation
+        self.assertEqual(jobs.gpu_hold_mib(90112, 550, True), 90112)
+        self.assertEqual(jobs.gpu_hold_mib(90112, 0, True), 90112)
+        self.assertEqual(jobs.gpu_hold_mib(50000, 10000, True), 12500)
         self.assertEqual(jobs.mem_hold_mib(32768, 30000, iso(now - 7200), now), 32768, "never above the declaration")
         cfg = self.cfg(["q"])
         rows = {"q": fake_row("q", avail_mib=60 * 1024)}  # 60 GiB available - 8 reserve = 52 GiB before holds

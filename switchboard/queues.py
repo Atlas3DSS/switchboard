@@ -510,6 +510,9 @@ def claim(store, project, actor, pool=None, kind=None, max_priority=None, item_i
     if not claimer:
         raise ValueError("claimed_by actor is required")
     lease_s = max(60, min(int(lease_s or DEFAULT_LEASE_S), MAX_LEASE_S))
+    from . import inbox
+    if inbox.dispatch_paused(store, project=project, agent=claimer):
+        return None
     with store.lock:
         cands = _runnable_candidates(store, project, pool=pool, kind=kind, max_priority=max_priority, item_id=item_id)
         if not cands:

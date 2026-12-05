@@ -271,5 +271,299 @@ class ExpireTests(unittest.TestCase):
         self.assertNotIn(n_old["id"], remaining)
 
 
+class BlockingAttestationTests(unittest.TestCase):
+    """sb ask --block [--timeout N] [--pause-dispatch]: 3-state fail-closed human attestation + dispatch hold."""
+
+    def _start_server(self, h):
+        import threading
+        from http.server import ThreadingHTTPServer
+        from switchboard import hub as hubmod
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), hubmod.make_handler(h))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        port = srv.server_port
+        old_hosts = hubmod.ALLOWED_HOSTS
+        hubmod.ALLOWED_HOSTS = {f"127.0.0.1:{port}"}
+        return srv, port, old_hosts
+
+    def _req(self, port, method, path, body=None, headers=None):
+        import http.client
+        import json
+
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+        hdrs = {"Host": f"127.0.0.1:{port}"}
+        if body is not None:
+            hdrs["Content-Type"] = "application/json"
+        if headers:
+            hdrs.update(headers)
+        c.request(method, path, json.dumps(body) if body is not None else None, hdrs)
+        r = c.getresponse()
+        return r.status, json.loads(r.read().decode())
+
+    def test_blocking_ask_bypasses_lead_routing_and_validates_flags(self):
+        from switchboard import hub as hubmod
+
+        h = new_hub()
+        h.s.add_agent({"id": "a2", "project": "alpha", "title": "a2", "provider": "claude", "account": "one",
+                       "mode": "terminal", "session_id": None, "cwd": TMP, "state": "idle"})
+        h.s.upsert_project({"id": "alpha", "lead": "a1"})
+        srv, port, old_hosts = self._start_server(h)
+        try:
+            # pause_dispatch without blocking is rejected
+            st, err = self._req(port, "POST", "/api/decisions",
+                                {"agent": "a1", "question": "Bad?", "pause_dispatch": True})
+            self.assertEqual(st, 400, err)
+            # non-lead worker blocking attestation bypasses lead routing and lands in owner inbox/overview
+            st, d = self._req(port, "POST", "/api/decisions",
+                              {"agent": "a2", "question": "Approve gate?", "options": ["Yes", "No"],
+                               "blocking": True, "timeout": 30, "pause_dispatch": True})
+            self.assertEqual(st, 200, d)
+            self.assertEqual(d["state"], "open")
+            self.assertTrue(d["blocking"])
+            self.assertTrue(d["pause_dispatch"])
+            self.assertIsNotNone(d["expires_at"])
+            self.assertNotIn("routed_to", d)
+            ov_decs = [x for x in h.overview()["decisions"] if x["id"] == d["id"]]
+            self.assertEqual(len(ov_decs), 1)
+            self.assertTrue(ov_decs[0]["blocking"])
+            self.assertTrue(ov_decs[0]["pause_dispatch"])
+            ib_items = [x for x in inbox.items(h)["items"] if x["id"] == d["id"]]
+            self.assertEqual(len(ib_items), 1)
+            self.assertTrue(ib_items[0]["blocking"])
+            self.assertTrue(ib_items[0]["pause_dispatch"])
+        finally:
+            hubmod.ALLOWED_HOSTS = old_hosts
+            srv.shutdown()
+            srv.server_close()
+
+    def test_blocking_wait_answered_ignored_timeout_and_cancelled(self):
+        import threading
+        import time
+        from switchboard import hub as hubmod
+
+        h = new_hub()
+        srv, port, old_hosts = self._start_server(h)
+        try:
+            # 1. ANSWERED (hub-stamped, wakes immediately, no duplicate chat message enqueued)
+            st, d1 = self._req(port, "POST", "/api/decisions",
+                               {"agent": "a1", "question": "Proceed?", "options": ["Yes", "No"],
+                                "blocking": True, "timeout": 30})
+            self.assertEqual(st, 200)
+            got = {}
+
+            def waiter(did):
+                got["res"] = self._req(port, "GET", f"/api/decisions/{did}/wait?timeout=10")
+
+            th = threading.Thread(target=waiter, args=(d1["id"],))
+            th.start()
+            time.sleep(0.1)
+            st_a, ans = self._req(port, "POST", f"/api/inbox/{d1['id']}/done", {"answer": "Yes", "from": "owner"})
+            self.assertEqual((st_a, ans["state"]), (200, "answered"))
+            th.join(timeout=5)
+            self.assertFalse(th.is_alive())
+            wst, wout = got["res"]
+            self.assertEqual(wst, 200)
+            self.assertEqual(wout["status"], "ANSWERED")
+            self.assertEqual(wout["token"], "ANSWERED:Yes")
+            self.assertEqual(wout["choice"], "Yes")
+            self.assertEqual(wout["answered_by"], "owner")
+            self.assertEqual(wout["exit_code"], 0)
+            self.assertIsNotNone(wout["answered_at"])
+            self.assertEqual(h.s.messages("a1"), [], "blocking attestation does not enqueue duplicate terminal mail")
+
+            # 2. IGNORED via owner Ignore click
+            st, d2 = self._req(port, "POST", "/api/decisions",
+                               {"agent": "a1", "question": "Ignore me?", "options": ["A", "B"],
+                                "blocking": True, "timeout": 30})
+            self.assertEqual(st, 200)
+            got.clear()
+            th = threading.Thread(target=waiter, args=(d2["id"],))
+            th.start()
+            time.sleep(0.1)
+            st_i, ign = self._req(port, "POST", f"/api/inbox/{d2['id']}/done", {"quiet": True, "from": "owner"})
+            self.assertEqual((st_i, ign["state"]), (200, "ignored"))
+            th.join(timeout=5)
+            self.assertFalse(th.is_alive())
+            self.assertEqual((got["res"][0], got["res"][1]["status"], got["res"][1]["exit_code"], got["res"][1]["timed_out"]),
+                             (200, "IGNORED", 124, False))
+
+            # 3. IGNORED via timeout (Detected Erasure)
+            st, d3 = self._req(port, "POST", "/api/decisions",
+                               {"agent": "a1", "question": "No response?", "options": ["A", "B"],
+                                "blocking": True, "timeout": 1})
+            self.assertEqual(st, 200)
+            wst3, wout3 = self._req(port, "GET", f"/api/decisions/{d3['id']}/wait?timeout=5")
+            self.assertEqual(wst3, 200)
+            self.assertEqual((wout3["status"], wout3["token"], wout3["exit_code"], wout3["timed_out"]),
+                             ("IGNORED", "IGNORED", 124, True))
+            self.assertEqual(h.s.decision(d3["id"])["state"], "ignored")
+            self.assertEqual(inbox.items(h)["count"], 0, "timed-out blocking decision clears its notification")
+
+            # 4. CANCELLED via explicit stop
+            st, d4 = self._req(port, "POST", "/api/decisions",
+                               {"agent": "a1", "question": "Cancel me?", "options": ["A", "B"],
+                                "blocking": True, "timeout": 30})
+            self.assertEqual(st, 200)
+            got.clear()
+            th = threading.Thread(target=waiter, args=(d4["id"],))
+            th.start()
+            time.sleep(0.1)
+            st_c, can = self._req(port, "POST", f"/api/decisions/{d4['id']}/cancel", {"from": "owner"})
+            self.assertEqual((st_c, can["state"]), (200, "cancelled"))
+            th.join(timeout=5)
+            self.assertFalse(th.is_alive())
+            self.assertEqual((got["res"][0], got["res"][1]["status"], got["res"][1]["token"], got["res"][1]["exit_code"]),
+                             (200, "CANCELLED", "CANCELLED", 2))
+        finally:
+            hubmod.ALLOWED_HOSTS = old_hosts
+            srv.shutdown()
+            srv.server_close()
+
+    def test_pause_dispatch_holds_new_dispatches_never_kills_running_jobs_and_releases(self):
+        import json
+        from unittest import mock
+        from switchboard import jobs, queues
+        from switchboard.store import iso_from_epoch
+        import time
+
+        h = new_hub()
+        queues.init(h.s)
+        queues.enqueue(h.s, "alpha", {"title": "alpha-work", "pool": "gpu", "key": "k-a", "command": "echo a"})
+        queues.enqueue(h.s, "beta", {"title": "beta-work", "pool": "gpu", "key": "k-b", "command": "echo b"})
+        # Seed one already-running GPU job and one queued job on alpha
+        h.s.x("INSERT INTO jobs(id,name,project,agent,host,unit,cwd,argv,threads,mem_mib,gpu_mib,hours,state,reason,created_at,started_at) "
+              "VALUES('job-run','gpu-live','alpha','a1','local','sb-job-run.service',?,?,4,4096,24000,2,'running','running',?,?)",
+              (TMP, json.dumps(["sleep", "60"]), now(), now()))
+        h.s.x("INSERT INTO jobs(id,name,project,agent,host,unit,cwd,argv,threads,mem_mib,gpu_mib,hours,state,reason,created_at) "
+              "VALUES('job-q','gpu-queued','alpha','a1',NULL,'sb-job-q.service',?,?,4,4096,24000,2,'queued','waiting',?)",
+              (TMP, json.dumps(["echo", "hi"]), now()))
+
+        did = new_id("d")
+        exp = iso_from_epoch(time.time() + 120)
+        h.s.x("INSERT INTO decisions(id,project,agent,question,options,created_at,blocking,pause_dispatch,expires_at) "
+              "VALUES(?,?,?,?,?,?,1,1,?)", (did, "alpha", "a1", "Safe to continue?", '["yes","no"]', now(), exp))
+
+        # Active pause holds alpha dispatches, never beta
+        self.assertIsNotNone(inbox.dispatch_paused(h.s, project="alpha"))
+        self.assertIsNone(inbox.dispatch_paused(h.s, project="beta"))
+        with self.assertRaises(ValueError) as ctx:
+            h.dispatch({"project": "alpha", "task": "fix bug"})
+        self.assertIn("dispatch paused", str(ctx.exception))
+        self.assertIsNone(queues.claim(h.s, "alpha", "mgr-a"))
+        beta_item = queues.claim(h.s, "beta", "mgr-b")
+        self.assertIsNotNone(beta_item)
+        # jobs.launch_queued holds alpha's queued job without touching its running GPU job
+        cfg = {"hosts": [{"name": "local", "ssh": None, "order": 1}], "jobs": {}}
+        with mock.patch.object(jobs, "_launch_one") as m_launch:
+            jobs.launch_queued(h, cfg=cfg)
+            m_launch.assert_not_called()
+        self.assertEqual(h.s.one("SELECT state FROM jobs WHERE id='job-run'")["state"], "running")
+        qrow = h.s.one("SELECT state, reason FROM jobs WHERE id='job-q'")
+        self.assertEqual(qrow["state"], "queued")
+        self.assertIn("dispatch paused", qrow["reason"])
+        # Answering releases the hold immediately
+        h.answer(did, "yes", by="owner")
+        self.assertIsNone(inbox.dispatch_paused(h.s, project="alpha"))
+        alpha_item = queues.claim(h.s, "alpha", "mgr-a")
+        self.assertIsNotNone(alpha_item)
+        self.assertEqual(h.s.one("SELECT state FROM jobs WHERE id='job-run'")["state"], "running")
+
+    def test_agent_cannot_spoof_owner_attestation_but_can_cancel_own(self):
+        from unittest import mock
+        from switchboard import barrier, hub as hubmod
+
+        h = new_hub()
+        srv, port, old_hosts = self._start_server(h)
+        try:
+            # Agent a1 files a blocking attestation
+            with mock.patch.object(barrier, "identify", return_value=barrier.Caller(999, "a1", False, False)):
+                st, d = self._req(port, "POST", "/api/decisions",
+                                  {"question": "Confirm?", "options": ["Yes", "No"], "blocking": True, "timeout": 30},
+                                  headers={"X-Switchboard-Agent": "a1"})
+                self.assertEqual(st, 200, d)
+                # a1 CANNOT answer or resolve its own human attestation
+                st_ans, _ = self._req(port, "POST", f"/api/decisions/{d['id']}/answer", {"answer": "Yes"},
+                                      headers={"X-Switchboard-Agent": "a1"})
+                self.assertEqual(st_ans, 409)
+                st_done, _ = self._req(port, "POST", f"/api/inbox/{d['id']}/done", {"answer": "Yes"},
+                                       headers={"X-Switchboard-Agent": "a1"})
+                self.assertEqual(st_done, 409)
+            # Another project's agent b1 CANNOT read/wait or cancel a1's decision
+            with mock.patch.object(barrier, "identify", return_value=barrier.Caller(998, "b1", False, False)):
+                st_b, _ = self._req(port, "POST", f"/api/decisions/{d['id']}/cancel", {},
+                                    headers={"X-Switchboard-Agent": "b1"})
+                self.assertEqual(st_b, 409)
+            # a1 CAN cancel its own blocking decision (e.g. on SIGINT cleanup)
+            with mock.patch.object(barrier, "identify", return_value=barrier.Caller(999, "a1", False, False)):
+                st_c, can = self._req(port, "POST", f"/api/decisions/{d['id']}/cancel", {"reason": "caller stopped"},
+                                      headers={"X-Switchboard-Agent": "a1"})
+                self.assertEqual((st_c, can["state"]), (200, "cancelled"))
+        finally:
+            hubmod.ALLOWED_HOSTS = old_hosts
+            srv.shutdown()
+            srv.server_close()
+
+    def test_sb_cli_ask_block_end_to_end(self):
+        import json
+        import signal
+        import subprocess
+        import threading
+        import time
+        from switchboard import hub as hubmod
+
+        sb_bin = os.path.join(os.path.dirname(HERE), "bin", "sb")
+        h = new_hub()
+        srv, port, old_hosts = self._start_server(h)
+        env = {k: v for k, v in os.environ.items() if k not in ("SB_AGENT", "SB_HUB")}
+        env["SB_HUB"] = f"http://127.0.0.1:{port}"
+        env["SB_AGENT"] = "a1"
+        try:
+            # 1. Answered -> ANSWERED:B (exit 0)
+            p1 = subprocess.Popen([sys.executable, sb_bin, "ask", "--block", "--timeout", "15",
+                                   "--options", "A,B,C", "Pick one?"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+            for _ in range(50):
+                decs = h.s.decisions(open_only=True)
+                if decs:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(len(decs), 1)
+            h.answer(decs[0]["id"], "B", by="owner")
+            out1, err1 = p1.communicate(timeout=10)
+            self.assertEqual(p1.returncode, 0, err1)
+            self.assertEqual(out1.strip(), "ANSWERED:B")
+
+            # 2. Timeout -> IGNORED (exit 124) with --json
+            p2 = subprocess.run([sys.executable, sb_bin, "ask", "--block", "--timeout", "1", "--json",
+                                 "--options", "Yes,No", "Timeout test?"],
+                                capture_output=True, text=True, env=env, timeout=10)
+            self.assertEqual(p2.returncode, 124, p2.stderr)
+            j2 = json.loads(p2.stdout)
+            self.assertEqual((j2["status"], j2["token"], j2["timed_out"], j2["exit_code"]),
+                             ("IGNORED", "IGNORED", True, 124))
+
+            # 3. SIGINT -> CANCELLED (exit 2) and releases dispatch hold
+            p3 = subprocess.Popen([sys.executable, sb_bin, "ask", "--block", "--timeout", "30",
+                                   "--pause-dispatch", "--options", "Go,Stop", "Interrupt test?"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+            for _ in range(50):
+                decs = h.s.decisions(open_only=True)
+                if decs:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(len(decs), 1)
+            self.assertIsNotNone(inbox.dispatch_paused(h.s, project="alpha"))
+            p3.send_signal(signal.SIGINT)
+            out3, err3 = p3.communicate(timeout=10)
+            self.assertEqual(p3.returncode, 2, err3)
+            self.assertEqual(out3.strip(), "CANCELLED")
+            self.assertEqual(h.s.decision(decs[0]["id"])["state"], "cancelled")
+            self.assertIsNone(inbox.dispatch_paused(h.s, project="alpha"))
+        finally:
+            hubmod.ALLOWED_HOSTS = old_hosts
+            srv.shutdown()
+            srv.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

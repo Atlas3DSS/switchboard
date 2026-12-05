@@ -190,10 +190,17 @@ def thread_hold(declared, cpu_s, started_at, now=None):
     return min(declared, max(1, math.ceil(cpu_s / ran * CPU_HEADROOM)))
 
 
+GPU_MIN_REALIZED_MIB = 1024       # ignore bare CUDA init context or inter-model zero-VRAM dips
+GPU_MIN_REALIZED_FRACTION = 0.15
+
+
 def gpu_hold_mib(held, realized, settled):
     """VRAM booked on a card once every job holding it has run GPU_SETTLE_S: what is really there x1.25 (at least
-    +2 GiB), never above the declarations. Before that, or with no reading, the declarations."""
+    +2 GiB), never above the declarations. Before that, with no reading, or when only a bare CUDA context /
+    inter-model dip is visible (< max(1 GiB, 15% of held)), keep the declarations."""
     if not settled or realized is None:
+        return held
+    if realized < min(held, max(GPU_MIN_REALIZED_MIB, int(held * GPU_MIN_REALIZED_FRACTION))):
         return held
     return min(held, max(int(realized * GPU_HEADROOM), realized + GPU_HEADROOM_MIB))
 
@@ -625,6 +632,11 @@ def launch_queued(hub, cfg=None, only=None):
             # stale board_id None submitted the job twice, leaving a lease nobody acquires at the head of the board
             row = hub.s.one("SELECT * FROM jobs WHERE id=?", (snapshot,))
             if row and row["state"] == "queued":
+                from . import inbox
+                hold = inbox.dispatch_paused(hub.s, project=row.get("project"), agent=row.get("agent"))
+                if hold:
+                    _set(hub, row["id"], reason=f"dispatch paused awaiting human attestation {hold['id']}")
+                    continue
                 _launch_one(hub, cfg, dict(row), rows, avail, hostmap, launched)
         finally:
             with _launching_lock:

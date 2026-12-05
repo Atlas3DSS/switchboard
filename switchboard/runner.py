@@ -223,6 +223,9 @@ class Runner:
             proj = self.s.project(agent["project"]) if agent.get("project") else None
             if proj and proj.get("paused"):
                 continue
+            from . import inbox
+            if inbox.dispatch_paused(self.s, project=agent.get("project"), agent=agent["id"]):
+                continue
             ok, why = self.can_start(agent)
             if not ok:
                 continue

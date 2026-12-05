@@ -547,6 +547,9 @@ def dispatch(hub, only_pool=None):
             if not free_cards:
                 continue
         for t in queued:
+            from . import inbox
+            if inbox.dispatch_paused(hub.s, project=t.get("project"), agent=t.get("agent")):
+                continue
             status, _ = _dep_status(hub, t)
             if status != "ready":
                 continue

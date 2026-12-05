@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 
 _ID = r"[\w.-]+"
 _ROUTES = {
-    "GET": rf"""/api/overview /api/whoami /api/fleet /api/vast /api/credits /api/work /api/work/\d+ /api/orphans /api/inbox /api/jobs /api/jobs/[\w-]+ /api/helpers
+    "GET": rf"""/api/overview /api/whoami /api/fleet /api/vast /api/credits /api/work /api/work/\d+ /api/orphans /api/inbox /api/decisions/{_ID} /api/decisions/{_ID}/wait /api/jobs /api/jobs/[\w-]+ /api/helpers
         /api/chains /api/chains/\d+ /api/autopilot /api/autopilot/results
         /api/ledger/{_ID} /api/ledger/{_ID}/(?:render|verify|lessons|proposals)
         /api/branches /api/branches/{_ID}
@@ -35,7 +35,7 @@ _ROUTES = {
         /api/projects/{_ID}/queue /api/projects/{_ID}/queue/claim
         /api/projects/{_ID}/queue/\d+/(?:start|heartbeat|done|fail|cancel|pause|resume|release|retry)
         /api/agents /api/dispatch /api/notifications /api/notes /api/summon
-        /api/helpers /api/attest /api/decisions /api/inbox/{_ID}/done /api/reply
+        /api/helpers /api/attest /api/decisions /api/decisions/{_ID}/cancel /api/inbox/{_ID}/done /api/reply
         /api/agents/{_ID}/(?:interrupt|clear|compact|relaunch|start|stop|account)""",
     "PATCH": rf"/api/work/\d+ /api/projects/{_ID} /api/projects/{_ID}/queue/\d+ /api/agents/{_ID}",
     "DELETE": rf"/api/work/\d+ /api/agents/{_ID}",

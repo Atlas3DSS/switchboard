@@ -96,6 +96,7 @@ import http.client
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -114,16 +115,16 @@ class HubAway(Exception):
         self.code = code
 
 
-def call(method, path, body=None, retries=0, soft=False):
+def call(method, path, body=None, retries=0, soft=False, timeout=30):
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(HUB + path, data=data, method=method, headers={"Content-Type": "application/json", "X-Switchboard-Agent": me()})
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read())
     except urllib.error.HTTPError as e:
         if retries and e.code in (502, 503, 504):
             time.sleep(1)
-            return call(method, path, body, retries - 1, soft)
+            return call(method, path, body, retries - 1, soft, timeout=timeout)
         try:
             msg = json.loads(e.read()).get("error")
         except ValueError:
@@ -134,7 +135,7 @@ def call(method, path, body=None, retries=0, soft=False):
     except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as e:
         if retries:
             time.sleep(1)
-            return call(method, path, body, retries - 1, soft)
+            return call(method, path, body, retries - 1, soft, timeout=timeout)
         if soft:
             raise HubAway(str(e))
         sys.exit(f"sb: hub not reachable at {HUB} ({e}); is switchboard.service running?")
@@ -1169,6 +1170,12 @@ def inbox_cmd(args):
         print(f"{r['id']}: filed under {r['project']}" + (f"; {r['source']} lands there from now on"
               + (f" ({r['moved'] - 1} more moved)" if r["moved"] > 1 else "") if r.get("source") else ""))
         return 0
+    if args.action == "cancel":
+        if not args.arg:
+            sys.exit("sb: sb inbox cancel <id>")
+        r = call("POST", f"/api/decisions/{args.arg}/cancel", {"from": me(), "reason": args.answer or ""})
+        print(f"{r['id']}: {r['kind']} {r['state']}" + (f" ({r['answer']})" if r.get("answer") else ""))
+        return 0
     if args.action in ("done", "ignore"):
         if not args.arg:
             sys.exit(f"sb: sb inbox {args.action} <id>" + (' ["answer"]' if args.action == "done" else ""))
@@ -1190,11 +1197,85 @@ def inbox_cmd(args):
             print(f"== {cur} ({res['by_project'].get(cur, 0)})")
         age = x.get("age_s")
         age_s = f"{age // 86400}d" if age and age >= 86400 else (f"{age // 3600}h" if age and age >= 3600 else f"{(age or 0) // 60}m")
-        print(f"{x['id']:<22} {x['kind']:<8} {age_s:>4}  {x['agent'] or '-'}: {x['text'][:160]}")
+        tags = (" [ATTEST]" if x.get("blocking") else "") + (" [PAUSED]" if x.get("pause_dispatch") else "")
+        print(f"{x['id']:<22} {x['kind']:<8} {age_s:>4}  {x['agent'] or '-'}:{tags} {x['text'][:160]}")
         if x.get("options"):
             print(f"{'':<22} options: {' | '.join(x['options'])}")
     print(f"{res['count']} waiting; sb inbox done <id> [\"answer\"] crosses one off")
     return 0
+
+
+class _AskCancelled(BaseException):
+    pass
+
+
+def ask_cmd(args):
+    opts = [o.strip() for o in args.options.split(",") if o.strip()]
+    if args.pause_dispatch and not args.block:
+        sys.exit("sb ask: --pause-dispatch requires --block")
+    if not args.block:
+        d = call("POST", "/api/decisions", {"agent": me(), "project": args.project, "question": args.question,
+                                            "options": opts})
+        if d.get("routed_to"):
+            print(f"{d['id']} routed to project lead {d['routed_to']} (only the lead escalates to the owner); "
+                  f"the reply arrives as a message to {me()}")
+        else:
+            print(f"{d['id']} filed for the owner; the answer arrives as a message to {me()}")
+        return 0
+    if args.timeout <= 0:
+        sys.exit("sb ask: --timeout must be > 0")
+    d = call("POST", "/api/decisions", {"agent": me(), "project": args.project, "question": args.question,
+                                        "options": opts, "blocking": True, "timeout": args.timeout,
+                                        "pause_dispatch": bool(args.pause_dispatch)})
+    did = d["id"]
+
+    def emit(out):
+        if args.json:
+            print(json.dumps(out))
+        else:
+            print(out["token"])
+        return int(out["exit_code"])
+
+    def on_sig(signum, _frame):
+        raise _AskCancelled(f"signal {signum}")
+
+    prev_int = signal.signal(signal.SIGINT, on_sig)
+    prev_term = signal.signal(signal.SIGTERM, on_sig)
+    deadline = time.time() + float(args.timeout) + 2.0
+    try:
+        while True:
+            rem = deadline - time.time()
+            if rem <= 0:
+                break
+            chunk = max(0.5, min(20.0, rem))
+            try:
+                out = call("GET", f"/api/decisions/{did}/wait?timeout={chunk:.2f}", soft=True, timeout=chunk + 10.0)
+            except HubAway as e:
+                if e.code == 404:
+                    break
+                if time.time() >= deadline:
+                    break
+                time.sleep(0.5)
+                continue
+            if out.get("status") in ("ANSWERED", "IGNORED", "CANCELLED"):
+                return emit(out)
+        return emit({"status": "IGNORED", "token": "IGNORED", "choice": None, "id": did, "state": "ignored",
+                     "project": d.get("project"), "agent": d.get("agent"), "blocking": True,
+                     "pause_dispatch": bool(args.pause_dispatch), "reason": "timeout", "timed_out": True,
+                     "exit_code": 124})
+    except (_AskCancelled, KeyboardInterrupt):
+        try:
+            call("POST", f"/api/decisions/{did}/cancel", {"from": me(), "reason": "cancelled by caller"},
+                 soft=True, timeout=5)
+        except HubAway:
+            pass
+        return emit({"status": "CANCELLED", "token": "CANCELLED", "choice": None, "id": did, "state": "cancelled",
+                     "project": d.get("project"), "agent": d.get("agent"), "blocking": True,
+                     "pause_dispatch": bool(args.pause_dispatch), "reason": "cancelled by caller", "timed_out": False,
+                     "exit_code": 2})
+    finally:
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
 
 
 def unhalt_cmd(args):
@@ -1508,8 +1589,8 @@ def main():
     ad.add_argument("--mem", type=float, default=0.0)
     ad.add_argument("--gpu", type=float)
     ib = sub.add_parser("inbox")
-    ib.add_argument("action", nargs="?", default="list", choices=["list", "done", "ignore", "adopt"])
-    ib.add_argument("arg", nargs="?", help="the item id (done, ignore)")
+    ib.add_argument("action", nargs="?", default="list", choices=["list", "done", "ignore", "cancel", "adopt"])
+    ib.add_argument("arg", nargs="?", help="the item id (done, ignore, cancel)")
     ib.add_argument("answer", nargs="?", help="the answer (done); none dismisses or acknowledges; ignore tells the agent nothing")
     ib.add_argument("--project")
     ib.add_argument("--json", action="store_true")
@@ -1517,6 +1598,13 @@ def main():
     a.add_argument("question")
     a.add_argument("--options", default="")
     a.add_argument("--project")
+    a.add_argument("--block", action="store_true",
+                   help="wait for 1-click owner attestation (ANSWERED:<choice> exit 0, IGNORED exit 124, CANCELLED exit 2)")
+    a.add_argument("--timeout", type=float, default=90.0,
+                   help="timeout in seconds when using --block (default 90)")
+    a.add_argument("--pause-dispatch", action="store_true",
+                   help="hold new dispatches for this project/agent while waiting (never kills running jobs; requires --block)")
+    a.add_argument("--json", action="store_true", help="emit JSON outcome (with --block)")
     r = sub.add_parser("reply")
     r.add_argument("turn")
     r.add_argument("text")
@@ -1926,10 +2014,7 @@ def main():
     elif args.cmd == "inbox":
         return inbox_cmd(args)
     elif args.cmd == "ask":
-        opts = [o.strip() for o in args.options.split(",") if o.strip()]
-        d = call("POST", "/api/decisions", {"agent": me(), "project": args.project, "question": args.question,
-                                            "options": opts})
-        print(f"{d['id']} filed for the owner; the answer arrives as a message to {me()}")
+        return ask_cmd(args)
     elif args.cmd == "reply":
         call("POST", "/api/reply", {"turn": args.turn, "body": args.text})
         print("reply recorded")

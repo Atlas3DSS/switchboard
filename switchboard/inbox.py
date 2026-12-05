@@ -12,6 +12,145 @@ from .store import epoch, now
 
 NEED_TTL_S = 24 * 3600  # non-decision need notices older than 24h auto-expire
 WAITING_GRACE_S = 30  # avoid racing a brand-new waiting notice while a terminal settles
+DEFAULT_BLOCK_TIMEOUT_S = 90
+MAX_BLOCK_TIMEOUT_S = 3600
+MAX_WAIT_CHUNK_S = 25.0
+
+
+def _wake(hub):
+    fn = getattr(hub, "wake_decisions", None)
+    if fn:
+        fn()
+
+
+def expire_blocking(hub, now_s=None):
+    """Expire open blocking decisions whose deadline passed into detected-erasure state 'ignored'. Returns count."""
+    now_s = time.time() if now_s is None else now_s
+    rows = hub.s.q("SELECT id, agent, expires_at FROM decisions WHERE state='open' AND expires_at IS NOT NULL")
+    cleared = 0
+    for r in rows:
+        exp = epoch(r.get("expires_at"))
+        if not exp or exp > now_s:
+            continue
+        cur = hub.s.x(
+            "UPDATE decisions SET state='ignored', answer='timeout', answered_at=?, answered_by='timeout' "
+            "WHERE id=? AND state='open'",
+            (now(), r["id"]),
+        )
+        if cur.rowcount == 1:
+            hub.ack(where="idem=?", args=(f"decision:{r['id']}",))
+            if r.get("agent") and hub.s.agent(r["agent"]):
+                hub.s.event(r["agent"], "system", f"human attestation {r['id']} timed out (IGNORED)")
+            cleared += 1
+    if cleared:
+        _wake(hub)
+    return cleared
+
+
+def dispatch_paused(store, project=None, agent=None, now_s=None):
+    """Return the active open decision holding new dispatches for this project or agent, or None."""
+    now_s = time.time() if now_s is None else now_s
+    rows = store.q("SELECT id, project, agent, question, expires_at FROM decisions "
+                   "WHERE state='open' AND pause_dispatch=1 ORDER BY created_at")
+    for r in rows:
+        exp = epoch(r.get("expires_at"))
+        if exp and exp <= now_s:
+            continue
+        if project and r.get("project") and r["project"] == project:
+            return r
+        if agent and r.get("agent") and r["agent"] == agent:
+            return r
+    return None
+
+
+def decision_outcome(d):
+    """Map a decision row to the 3-state fail-closed human-attestation contract (ANSWERED/IGNORED/CANCELLED or OPEN)."""
+    st = d.get("state") or "open"
+    base = {
+        "id": d["id"],
+        "state": st,
+        "project": d.get("project"),
+        "agent": d.get("agent"),
+        "blocking": bool(d.get("blocking")),
+        "pause_dispatch": bool(d.get("pause_dispatch")),
+        "created_at": d.get("created_at"),
+        "expires_at": d.get("expires_at"),
+        "answered_at": d.get("answered_at"),
+        "answered_by": d.get("answered_by"),
+    }
+    if st == "open":
+        return {**base, "status": "OPEN", "token": None, "choice": None, "reason": None,
+                "timed_out": False, "exit_code": None}
+    if st == "answered":
+        choice = d.get("answer") or ""
+        clean = " ".join(choice.splitlines()).strip()
+        return {**base, "status": "ANSWERED", "token": f"ANSWERED:{clean}", "choice": choice, "reason": None,
+                "timed_out": False, "exit_code": 0}
+    if st == "cancelled":
+        return {**base, "status": "CANCELLED", "token": "CANCELLED", "choice": None,
+                "reason": d.get("answer") or "cancelled", "timed_out": False, "exit_code": 2}
+    timed_out = d.get("answered_by") == "timeout" or d.get("answer") == "timeout"
+    return {**base, "status": "IGNORED", "token": "IGNORED", "choice": None,
+            "reason": d.get("answer") or st, "timed_out": timed_out, "exit_code": 124}
+
+
+def cancel_decision(hub, did, by="owner", reason=None):
+    """Explicitly cancel an open decision (CANCELLED, exit 2) and release any dispatch hold."""
+    d = hub.s.decision(did)
+    if not d:
+        raise LookupError(did)
+    if d["state"] != "open":
+        return {"kind": "decision", "id": did, "state": d["state"], "answer": d.get("answer"),
+                "answered_by": d.get("answered_by")}
+    why = (reason or "").strip() or f"cancelled by {by}"
+    cur = hub.s.x(
+        "UPDATE decisions SET state='cancelled', answer=?, answered_at=?, answered_by=? WHERE id=? AND state='open'",
+        (why, now(), by, did),
+    )
+    if cur.rowcount == 1:
+        hub.ack(where="idem=?", args=(f"decision:{did}",))
+        if d.get("agent") and hub.s.agent(d["agent"]):
+            hub.s.event(d["agent"], "system", f"decision {did} cancelled by {by}")
+        _wake(hub)
+    cur_d = hub.s.decision(did)
+    return {"kind": "decision", "id": did, "state": cur_d["state"], "answer": cur_d.get("answer"),
+            "answered_by": cur_d.get("answered_by")}
+
+
+def wait_decision(hub, did, timeout=20.0):
+    """Long-poll one decision until it leaves 'open' or the bounded wait chunk elapses. Returns decision_outcome()."""
+    if not hub.s.decision(did):
+        raise LookupError(did)
+    wait_s = max(0.0, min(float(timeout), MAX_WAIT_CHUNK_S))
+    deadline = time.time() + wait_s
+    cond = getattr(hub, "_decision_cond", None)
+    while True:
+        gen = getattr(hub, "_decision_gen", 0)
+        expire_blocking(hub)
+        d = hub.s.decision(did)
+        if not d:
+            raise LookupError(did)
+        if d["state"] != "open":
+            return decision_outcome(d)
+        now_s = time.time()
+        exp = epoch(d.get("expires_at")) if d.get("expires_at") else 0.0
+        if exp and exp <= now_s:
+            continue  # expire_blocking on next iteration will close it atomically
+        rem = deadline - now_s
+        if exp:
+            rem = min(rem, exp - now_s)
+        if rem <= 0:
+            if exp and exp <= time.time() + 0.005:
+                time.sleep(max(0.0, exp - time.time()))
+                continue
+            return decision_outcome(d)
+        if cond is not None:
+            with cond:
+                if getattr(hub, "_decision_gen", 0) != gen:
+                    continue
+                cond.wait(timeout=min(rem, 1.0) if not exp else rem)
+        else:
+            time.sleep(min(rem, 0.05))
 
 
 def expire(hub, now_s=None):
@@ -20,14 +159,15 @@ def expire(hub, now_s=None):
     Returns the number of items cleared."""
     now_s = time.time() if now_s is None else now_s
     agents = {a["id"]: a for a in hub.s.agents(include_gone=True)}
-    cleared = 0
+    cleared = expire_blocking(hub, now_s=now_s)
     # 1. Open decisions whose asking agent is gone
     for d in hub.s.decisions(open_only=True):
         a = agents.get(d.get("agent"))
         if a and a.get("gone"):
-            hub.s.x("UPDATE decisions SET state='dismissed', answer='expired: agent gone', answered_at=? WHERE id=?",
+            hub.s.x("UPDATE decisions SET state='dismissed', answer='expired: agent gone', answered_at=?, answered_by='expired' WHERE id=?",
                     (now(), d["id"]))
             hub.ack(where="idem=?", args=(f"decision:{d['id']}",))
+            _wake(hub)
             cleared += 1
     # 2. Open need notifications (excluding decision echoes, which follow their decision row)
     from . import antigravity, discovery
@@ -162,6 +302,7 @@ def route_notify(hub, agent_id, text, level="need", idem=None, project=None):
 
 
 def items(hub, project=None):
+    expire_blocking(hub)
     agents = {a["id"]: a for a in hub.s.agents(include_gone=True)}
 
     def proj_of(row):
@@ -173,7 +314,9 @@ def items(hub, project=None):
         if project and p != project:
             continue
         out.append({"kind": "decision", "id": d["id"], "project": p, "agent": d["agent"], "text": d["question"],
-                    "options": d["options"], "created_at": d["created_at"]})
+                    "options": d["options"], "created_at": d["created_at"],
+                    "blocking": bool(d.get("blocking")), "pause_dispatch": bool(d.get("pause_dispatch")),
+                    "expires_at": d.get("expires_at")})
     for n in hub.s.q("SELECT * FROM notifications WHERE acked_at IS NULL AND level='need' ORDER BY created_at DESC"):
         n = dict(n)
         if (n.get("idem") or "").startswith("decision:"):
@@ -201,6 +344,7 @@ def items(hub, project=None):
 
 def badge(hub):
     """For /api/overview: how many items wait, per project (cheap)."""
+    expire_blocking(hub)
     counts = {}
     for d in hub.s.q("SELECT project, agent FROM decisions WHERE state='open'"):
         counts[d["project"] or "unsorted"] = counts.get(d["project"] or "unsorted", 0) + 1
@@ -229,28 +373,37 @@ def _pick(answer, options):
     return hits[0] if len(hits) == 1 else None
 
 
-def done(hub, iid, answer=None, by="owner", quiet=False):
-    """Cross one item off. A decision with an answer is answered; without one it is dismissed. A terminal choice with
-    an answer is made in the terminal. A need is acked, or replied to when an answer comes with it; the agent that
-    filed it hears either (an ack only while it runs: nothing is started just to be told). quiet: the item just goes,
-    the agent is told nothing (the owner lets it lie)."""
+def done(hub, iid, answer=None, by="owner", quiet=False, cancel=False):
+    """Cross one item off. A decision with an answer is answered; with cancel=True it is cancelled; without either it
+    is dismissed/ignored. A terminal choice with an answer is made in the terminal. A need is acked, or replied to when
+    an answer comes with it; the agent that filed it hears either (an ack only while it runs: nothing is started just to
+    be told). quiet: the item just goes, the agent is told nothing (the owner lets it lie)."""
     d = hub.s.decision(iid)
     if d:
         if d["state"] != "open":
-            return {"kind": "decision", "id": iid, "state": d["state"], "answer": d.get("answer")}
+            return {"kind": "decision", "id": iid, "state": d["state"], "answer": d.get("answer"),
+                    "answered_by": d.get("answered_by")}
+        if cancel:
+            return cancel_decision(hub, iid, by=by)
         if answer:
-            hub.answer(iid, answer)
-            return {"kind": "decision", "id": iid, "state": "answered", "answer": answer}
-        hub.s.x("UPDATE decisions SET state='dismissed', answer=?, answered_at=? WHERE id=?",
-                (f"{'ignored' if quiet else 'dismissed'} by {by}", now(), iid))
+            hub.answer(iid, answer, by=by)
+            return {"kind": "decision", "id": iid, "state": "answered", "answer": answer, "answered_by": by}
+        new_state = "ignored" if (d.get("blocking") and quiet) else "dismissed"
+        hub.s.x("UPDATE decisions SET state=?, answer=?, answered_at=?, answered_by=? WHERE id=? AND state='open'",
+                (new_state, f"{'ignored' if quiet else 'dismissed'} by {by}", now(), by, iid))
         hub.ack(where="idem=?", args=(f"decision:{iid}",))
+        _wake(hub)
+        if d.get("blocking"):
+            if d["agent"] and hub.s.agent(d["agent"]):
+                hub.s.event(d["agent"], "system", f"human attestation {iid} {'ignored' if quiet else 'dismissed'} by {by}")
+            return {"kind": "decision", "id": iid, "state": "ignored" if quiet else "dismissed", "answered_by": by}
         if quiet:
-            return {"kind": "decision", "id": iid, "state": "ignored"}
+            return {"kind": "decision", "id": iid, "state": "ignored", "answered_by": by}
         if d["agent"] and hub.s.agent(d["agent"]):
             hub.s.enqueue(d["agent"], f"Owner closed your question {iid} without answering it (\"{d['question'][:200]}\"): "
                                       "treat it as no longer wanted; ask again only if it still matters.",
                           frm="owner", idem=f"dismiss:{iid}")
-        return {"kind": "decision", "id": iid, "state": "dismissed"}
+        return {"kind": "decision", "id": iid, "state": "dismissed", "answered_by": by}
     n = hub.s.one("SELECT * FROM notifications WHERE id=?", (iid,))
     if not n:
         raise LookupError(iid)

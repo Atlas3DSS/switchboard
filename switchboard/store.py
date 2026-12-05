@@ -61,7 +61,8 @@ CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state, host);
 CREATE INDEX IF NOT EXISTS jobs_board ON jobs(board_id);
 CREATE TABLE IF NOT EXISTS decisions (
   id TEXT PRIMARY KEY, project TEXT, agent TEXT, question TEXT, options TEXT DEFAULT '[]',
-  state TEXT DEFAULT 'open', answer TEXT, created_at TEXT, answered_at TEXT);
+  state TEXT DEFAULT 'open', answer TEXT, created_at TEXT, answered_at TEXT,
+  blocking INTEGER DEFAULT 0, pause_dispatch INTEGER DEFAULT 0, expires_at TEXT, answered_by TEXT);
 CREATE TABLE IF NOT EXISTS work (
   id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT, title TEXT NOT NULL, detail TEXT DEFAULT '',
   status TEXT DEFAULT 'todo', priority INTEGER DEFAULT 2, agent TEXT, created_by TEXT,
@@ -166,7 +167,9 @@ class Store:
                 self.db.execute(f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
         for table, adds in (("memory_sessions", (("outline", "TEXT"), ("messages", "INTEGER"), ("last_tail", "TEXT"))),
                             ("memory", (("notes_through", "INTEGER DEFAULT 0"),)),
-                            ("work", (("check_cmd", "TEXT"), ("check_by", "TEXT"), ("review_after", "TEXT"))),):
+                            ("work", (("check_cmd", "TEXT"), ("check_by", "TEXT"), ("review_after", "TEXT"))),
+                            ("decisions", (("blocking", "INTEGER DEFAULT 0"), ("pause_dispatch", "INTEGER DEFAULT 0"),
+                                           ("expires_at", "TEXT"), ("answered_by", "TEXT"))),):
             have = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
             for col, decl in adds:
                 if col not in have:
@@ -409,6 +412,8 @@ class Store:
         r = self.one("SELECT * FROM decisions WHERE id=?", (did,))
         if r:
             r["options"] = json.loads(r["options"] or "[]")
+            r["blocking"] = bool(r.get("blocking"))
+            r["pause_dispatch"] = bool(r.get("pause_dispatch"))
         return r
 
     def decisions(self, project=None, open_only=False):
