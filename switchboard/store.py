@@ -166,7 +166,7 @@ class Store:
                 self.db.execute(f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
         for table, adds in (("memory_sessions", (("outline", "TEXT"), ("messages", "INTEGER"), ("last_tail", "TEXT"))),
                             ("memory", (("notes_through", "INTEGER DEFAULT 0"),)),
-                            ("work", (("check_cmd", "TEXT"), ("check_by", "TEXT"))),):
+                            ("work", (("check_cmd", "TEXT"), ("check_by", "TEXT"), ("review_after", "TEXT"))),):
             have = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
             for col, decl in adds:
                 if col not in have:

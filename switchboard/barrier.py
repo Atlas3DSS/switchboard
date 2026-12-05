@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 
 _ID = r"[\w.-]+"
 _ROUTES = {
-    "GET": rf"""/api/overview /api/whoami /api/fleet /api/vast /api/credits /api/work /api/work/\d+ /api/inbox /api/jobs /api/jobs/[\w-]+ /api/helpers
+    "GET": rf"""/api/overview /api/whoami /api/fleet /api/vast /api/credits /api/work /api/work/\d+ /api/orphans /api/inbox /api/jobs /api/jobs/[\w-]+ /api/helpers
         /api/chains /api/chains/\d+ /api/autopilot /api/autopilot/results
         /api/ledger/{_ID} /api/ledger/{_ID}/(?:render|verify|lessons|proposals)
         /api/branches /api/branches/{_ID}

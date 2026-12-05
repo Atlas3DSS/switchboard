@@ -322,6 +322,9 @@ def _check(hub, b):
         out["check_cmd"] = b["check"].strip() or None
         if out["check_cmd"] and len(out["check_cmd"]) > 1000:
             raise ValueError("a check is one command of at most 1000 characters; put anything longer in a script")
+    if "review_after" in b:
+        from . import orphans
+        out["review_after"] = orphans.parse_review_after(b["review_after"])
     return out
 
 
@@ -356,7 +359,7 @@ def work_item(hub, wid):
 def work_add(hub, b):
     frm = b.get("from") or "owner"
     w = _check(hub, {"title": b.get("title"), **{k: b[k] for k in ("detail", "project", "agent", "priority", "status",
-                                                                    "check") if k in b}})
+                                                                    "check", "review_after") if k in b}})
     if "project" not in b:  # an agent's item belongs to its own project
         me = hub.s.agent(frm) if frm != "owner" else None
         w["project"] = me["project"] if me and me.get("role") != "desk" else None
@@ -364,10 +367,10 @@ def work_add(hub, b):
         raise ValueError("a new item is todo, doing or blocked")
     t = now()
     cur = hub.s.x("INSERT INTO work(project,title,detail,status,priority,agent,created_by,created_at,updated_at,"
-                  "check_cmd,check_by) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                  "check_cmd,check_by,review_after) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                   (w.get("project"), w["title"], w.get("detail") or "", w.get("status") or "todo",
                    w.get("priority") or 2, w.get("agent"), frm, t, t, w.get("check_cmd"),
-                   frm if w.get("check_cmd") else None))
+                   frm if w.get("check_cmd") else None, w.get("review_after")))
     return work_item(hub, cur.lastrowid)
 
 
@@ -398,6 +401,8 @@ def work_update(hub, wid, b):
         return cur
     if "status" in upd and upd["status"] != cur["status"]:
         upd["done_at"] = now() if upd["status"] in ("done", "dropped") else None
+        if upd["status"] in ("done", "dropped"):
+            upd["review_after"] = None
     upd["updated_at"] = now()
     cols = ", ".join(f"{k}=?" for k in upd)
     hub.s.x(f"UPDATE work SET {cols} WHERE id=?", (*upd.values(), cur["id"]))
@@ -422,10 +427,12 @@ def work_nudge(hub, running=None):
         if time.time() - (nudged.get(aid) or 0) < NUDGE_EVERY_S:
             continue
         lead = a.get("project") and hub.lead_of(a["project"]) == aid
-        items = [w for w in work_list(hub, agent=aid)["items"] if epoch(w["updated_at"]) < cutoff]
+        now_s = time.time()
+        _due = lambda w: epoch(w["updated_at"]) < cutoff and not (w.get("review_after") and epoch(w["review_after"]) > now_s)
+        items = [w for w in work_list(hub, agent=aid)["items"] if _due(w)]
         if lead:
             items += [w for w in work_list(hub, project=a["project"])["items"]
-                      if not w["agent"] and epoch(w["updated_at"]) < cutoff]
+                      if not w["agent"] and _due(w)]
         if not items:
             continue
         lines = "\n".join(f"#{w['id']} [{w['status']}, {int((time.time() - epoch(w['updated_at'])) // 86400)}d] "

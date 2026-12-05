@@ -15,7 +15,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import accounts, autoclear, autopilot, barrier, boardwatch, branches, chains, claims, config, credits, discovery, exhausted, fleet, ghost, handoff, helpers, hosts, inbox, ingine, insights, jobs, kill, leasedecay, ledger, memory, nodes, omni, queues, rewind, team, terminals, trace, vast, phone, retention, sessions, shared, sources, transcript, ws
+from . import accounts, autoclear, autopilot, barrier, boardwatch, branches, chains, claims, config, credits, discovery, exhausted, fleet, ghost, handoff, helpers, hosts, inbox, ingine, insights, jobs, kill, leasedecay, ledger, memory, nodes, omni, orphans, queues, rewind, team, terminals, trace, vast, phone, retention, sessions, shared, sources, transcript, ws
 from .runner import Runner
 from .terminals import PROVIDERS, NeedsConfirm, Terminals, is_fable
 from .store import STATE, Store, epoch, iso_from_epoch, new_id, now, save_upload, upload_path
@@ -964,6 +964,7 @@ class Hub:
                           (self.index_sessions, 120), (self.fleet_tick, hosts.PROBE_S),
                           (lambda: memory.tick(self), 5), (lambda: memory.idle_sweep(self), memory.IDLE_EVERY_S),
                           (lambda: retention.sweep(self), retention.EVERY_S), (lambda: fleet.work_nudge(self), 600),
+                          (lambda: orphans.tick(self), orphans.TICK_EVERY_S),
                           (self.insights.tick, 30), (lambda: leasedecay.tick(self), leasedecay.EVERY_S)):
             threading.Thread(target=self.loop, args=(fn, every), daemon=True).start()
         self.vast.start_loop()
@@ -1642,7 +1643,8 @@ class Hub:
             return d
         self.s.x("UPDATE decisions SET state='answered', answer=?, answered_at=? WHERE id=?", (answer, now(), did))
         self.ack(where="idem=?", args=(f"decision:{did}",))
-        if d["agent"] and self.s.agent(d["agent"]):
+        acted = orphans.handle_answer(self, did, answer)
+        if not acted and d["agent"] and self.s.agent(d["agent"]):
             self.s.enqueue(d["agent"], f"Owner answered your question {did} (\"{d['question']}\"): {answer}",
                            frm="owner", idem=f"answer:{did}")
         return self.s.decision(did)
@@ -2122,7 +2124,7 @@ def make_handler(hub):
                     me = None
                 if me:
                     qs["from"] = viewer
-                    if path in ("/api/work", "/api/inbox", "/api/messages", "/api/jobs"):
+                    if path in ("/api/work", "/api/orphans", "/api/inbox", "/api/messages", "/api/jobs"):
                         if qs.get("project"):
                             hub.context_scope(viewer, pid=qs["project"])
                         qs["project"] = me["project"]
@@ -2167,6 +2169,10 @@ def make_handler(hub):
                     return 200, {"broadcasts": fleet.broadcasts(hub, float(qs.get("hours", 24)))}
                 if path == "/api/work":
                     return 200, fleet.work_list(hub, qs.get("project"), qs.get("status", "open"), qs.get("agent"))
+                if path == "/api/orphans":
+                    pd = int(qs["paused_days"]) if qs.get("paused_days") else orphans.DEFAULT_PAUSED_DAYS
+                    sd = int(qs["stale_days"]) if qs.get("stale_days") else orphans.DEFAULT_STALE_WORK_DAYS
+                    return 200, orphans.scan(hub, project=qs.get("project") or None, paused_days=pd, stale_work_days=sd)
                 m = re.fullmatch(r"/api/work/(\d+)", path)
                 if m:
                     return 200, fleet.work_item(hub, m.group(1))
@@ -2531,6 +2537,8 @@ def make_handler(hub):
                     return 200, fleet.broadcast(hub, b)
                 if path == "/api/work":
                     return 200, fleet.work_add(hub, b)
+                if path == "/api/orphans/prompt":
+                    return 200, orphans.prompt_if_due(hub, force=bool(b.get("force")), project=b.get("project") or None)
                 if path == "/api/fleet/halt":  # sb halt: flag every host, stop tracked jobs, --workloads disables matches
                     return 200, hosts.halt(hub, b.get("from") or "owner", b.get("reason") or "", b.get("hosts") or None,
                                            bool(b.get("workloads")))

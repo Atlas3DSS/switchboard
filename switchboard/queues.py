@@ -105,6 +105,9 @@ def init(store):
     """Create canonical project_queue tables and indexes idempotently."""
     with store.lock:
         store.db.executescript(SCHEMA)
+        cols = {r[1] for r in store.db.execute("PRAGMA table_info(project_queue)")}
+        if "review_after" not in cols:
+            store.db.execute("ALTER TABLE project_queue ADD COLUMN review_after TEXT")
 
 
 def _jobj(raw):
@@ -232,6 +235,7 @@ def _item_view(store, r, dep_map=None):
         "result_summary": r["result_summary"] or "",
         "last_error": r["last_error"] or "",
         "notes": r["notes"] or "",
+        "review_after": r["review_after"] if "review_after" in r.keys() else None,
         "created_at": r["created_at"],
         "updated_at": r["updated_at"],
         "started_at": r["started_at"],
@@ -416,6 +420,8 @@ def enqueue(store, project, b, actor="owner"):
     max_runs = int(b["max_runs"]) if b.get("max_runs") not in (None, "") else None
     max_attempts = max(1, min(int(b.get("max_attempts") or 3), 20))
     notes = (b.get("notes") or "").strip()[:2000]
+    from . import orphans
+    review_after = orphans.parse_review_after(b.get("review_after")) if "review_after" in b else None
     requested_by = (b.get("requested_by") or actor or "owner").strip()[:80]
     initial_state = "paused" if b.get("paused") else "queued"
     ts = now()
@@ -434,11 +440,11 @@ def enqueue(store, project, b, actor="owner"):
                        depends_on=?, command=?, cwd=?, payload_json=?, resources_json=?, soak=?, max_runs=?,
                        requested_by=?, claimed_by=NULL, claimed_at=NULL, lease_until=NULL, job_id=NULL,
                        attempts=0, max_attempts=?, result_path='', result_summary='', last_error='',
-                       notes=?, updated_at=?, started_at=NULL, finished_at=NULL
+                       notes=?, review_after=?, updated_at=?, started_at=NULL, finished_at=NULL
                        WHERE id=?""",
                     (title, pool, kind, priority, initial_state, work_item, depends_on, command, cwd,
                      json.dumps(payload, ensure_ascii=False), json.dumps(resources, ensure_ascii=False),
-                     soak, max_runs, requested_by, max_attempts, notes, ts, existing["id"]),
+                     soak, max_runs, requested_by, max_attempts, notes, review_after, ts, existing["id"]),
                 )
                 store.db.commit()
                 _log_event(store, project, existing["id"], actor, "re_enqueued", f"key={key} pool={pool} p{priority}")
@@ -450,11 +456,11 @@ def enqueue(store, project, b, actor="owner"):
         cur = store.db.execute(
             """INSERT INTO project_queue(project,key,title,pool,kind,priority,state,work_item,depends_on,
                command,cwd,payload_json,resources_json,soak,max_runs,runs_done,requested_by,attempts,
-               max_attempts,notes,created_at,updated_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,0,?,?,?,?)""",
+               max_attempts,notes,review_after,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,0,?,?,?,?,?)""",
             (project, key, title, pool, kind, priority, initial_state, work_item, depends_on,
              command, cwd, json.dumps(payload, ensure_ascii=False), json.dumps(resources, ensure_ascii=False),
-             soak, max_runs, requested_by, max_attempts, notes, ts, ts),
+             soak, max_runs, requested_by, max_attempts, notes, review_after, ts, ts),
         )
         iid = cur.lastrowid
         store.db.commit()
@@ -584,6 +590,10 @@ def update_item(store, project, item_id, b, actor="owner"):
         if b.get("append_note") and cur["notes"]:
             note = (cur["notes"] + "\n" + note)[:2000]
         cols.append("notes=?"); args.append(note); changes.append("notes")
+    if "review_after" in b:
+        from . import orphans
+        rev = orphans.parse_review_after(b["review_after"])
+        cols.append("review_after=?"); args.append(rev); changes.append(f"review_after={rev or 'clear'}")
     if not cols:
         return _item_view(store, cur)
     cols.append("updated_at=?"); args.append(now())
@@ -690,21 +700,27 @@ def transition(store, project, item_id, action, b=None, actor="owner"):
     elif action == "pause":
         if st in TERMINAL_STATES:
             raise ValueError(f"cannot pause terminal item #{item_id} ({st})")
-        store.x("UPDATE project_queue SET state='paused', updated_at=? WHERE id=?", (ts, int(item_id)))
-        _log_event(store, project, item_id, actor, "paused", note)
+        if "review_after" in b:
+            from . import orphans
+            rev = orphans.parse_review_after(b["review_after"])
+            store.x("UPDATE project_queue SET state='paused', review_after=?, updated_at=? WHERE id=?", (rev, ts, int(item_id)))
+            _log_event(store, project, item_id, actor, "paused", (note + (f" [review {rev[:10]}]" if rev else "")).strip())
+        else:
+            store.x("UPDATE project_queue SET state='paused', updated_at=? WHERE id=?", (ts, int(item_id)))
+            _log_event(store, project, item_id, actor, "paused", note)
 
     elif action == "resume":
         if st != "paused":
             raise ValueError(f"item #{item_id} is not paused ({st})")
         next_st = "running" if cur["job_id"] else "queued"
-        store.x("UPDATE project_queue SET state=?, updated_at=? WHERE id=?", (next_st, ts, int(item_id)))
+        store.x("UPDATE project_queue SET state=?, review_after=NULL, updated_at=? WHERE id=?", (next_st, ts, int(item_id)))
         _log_event(store, project, item_id, actor, "resumed", f"-> {next_st}" + (f" ({note})" if note else ""))
 
     elif action == "cancel":
         if st == "cancelled":
             return _item_view(store, cur)
         store.x(
-            "UPDATE project_queue SET state='cancelled', lease_until=NULL, finished_at=?, last_error=?, updated_at=? WHERE id=?",
+            "UPDATE project_queue SET state='cancelled', review_after=NULL, lease_until=NULL, finished_at=?, last_error=?, updated_at=? WHERE id=?",
             (ts, note or cur["last_error"] or "", ts, int(item_id)),
         )
         _log_event(store, project, item_id, actor, "cancelled", note)
