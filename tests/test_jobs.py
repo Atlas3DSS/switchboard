@@ -75,9 +75,9 @@ def fake_row(name, threads=32, cores=16, load=0.0, avail_mib=100 * 1024, gpus=()
             "probed_at": "2026-01-01T00:00:00Z"}
 
 
-def gpu(uuid_, free, display=False):
-    return {"uuid": uuid_, "name": "card", "vram_total_mib": free + 1000, "vram_used_mib": 1000, "display": display,
-            "util": 0, "procs": []}
+def gpu(uuid_, free, display=False, cc=None, name="card"):
+    return {"uuid": uuid_, "name": name, "vram_total_mib": free + 1000, "vram_used_mib": 1000, "display": display,
+            "compute_cap": cc, "util": 0, "procs": []}
 
 
 class PlacementTests(unittest.TestCase):
@@ -116,10 +116,14 @@ class PlacementTests(unittest.TestCase):
     def test_ram_short_warns_but_does_not_block_a_gpu_job(self):
         cfg = self.cfg(["b"])
         rows = {"b": fake_row("b", avail_mib=9 * 1024, gpus=[gpu("T", 24000)])}
-        job = self.job(mem_mib=20480, gpu_mib=20480)
-        h, g, why = jobs.place(self.h, cfg, job, rows)
+        dip = self.job(mem_mib=6144, gpu_mib=20480)
+        h, g, why = jobs.place(self.h, cfg, dip, rows)
         self.assertEqual((h["name"], g["uuid"]), ("b", "T"))
-        self.assertIn("warning: b: RAM 1024 MiB free, need 20480", job["ram_warn"])
+        self.assertIn("warning: b: RAM 1024 MiB free, need 6144", dip["ram_warn"])
+        too_big = self.job(mem_mib=20480, gpu_mib=20480)
+        h2, g2, why2 = jobs.place(self.h, cfg, too_big, rows)
+        self.assertIsNone(h2)
+        self.assertIn("physical RAM 9216 MiB available, need 20480", why2)
 
     def test_display_gpu_avoided_then_used_as_fallback_never_under_never(self):
         cfg = self.cfg(["desk", "box"], display_gpu="avoid")
@@ -283,6 +287,95 @@ class PlacementTests(unittest.TestCase):
         rows = {"a": fake_row("a"), "b": fake_row("b")}
         h, g, why = jobs.place(self.h, cfg, self.job(host_pref="b"), rows)
         self.assertEqual(h["name"], "b")
+
+    def test_min_cc_and_exclude_host_capability_routing(self):
+        self.assertEqual(hosts.parse_cc("7.0"), 70)
+        self.assertEqual(hosts.parse_cc("sm_89"), 89)
+        self.assertEqual(hosts.parse_cc("120"), 120)
+        cfg = self.cfg(["pool-v100", "pool-ada", "workstation"])
+        rows = {
+            "pool-v100": fake_row("pool-v100", gpus=[gpu("GPU-v100", 30000, cc=70, name="Tesla V100-PCIE-32GB")]),
+            "pool-ada": fake_row("pool-ada", gpus=[gpu("GPU-4090", 22000, cc=89, name="NVIDIA GeForce RTX 4090")]),
+            "workstation": fake_row("workstation", gpus=[gpu("GPU-6000", 90000, cc=120, name="NVIDIA RTX PRO 6000 Blackwell")]),
+        }
+        h, g, why = jobs.place(self.h, cfg, self.job(gpu_mib=16000), rows)
+        self.assertEqual((h["name"], g["uuid"]), ("pool-v100", "GPU-v100"))
+        h, g, why = jobs.place(self.h, cfg, self.job(gpu_mib=16000, min_cc=80), rows)
+        self.assertEqual((h["name"], g["uuid"]), ("pool-ada", "GPU-4090"))
+        h, g, why = jobs.place(self.h, cfg, self.job(gpu_mib=16000, min_cc=120), rows)
+        self.assertEqual((h["name"], g["uuid"]), ("workstation", "GPU-6000"))
+        h, g, why = jobs.place(self.h, cfg, self.job(gpu_mib=16000, exclude_hosts=["pool-v100"]), rows)
+        self.assertEqual((h["name"], g["uuid"]), ("pool-ada", "GPU-4090"))
+        h, g, why = jobs.place(self.h, cfg, self.job(gpu_mib=16000, min_cc=130), rows)
+        self.assertIsNone(h)
+        self.assertIn("sm>=130", why)
+
+    def test_ram_aware_gpu_placement_hard_floor_and_strict_ram(self):
+        cfg = self.cfg(["workstation", "pool-v100"])
+        rows = {
+            "workstation": fake_row("workstation", avail_mib=6 * 1024, gpus=[gpu("GPU-3090", 22000, cc=86)]),
+            "pool-v100": fake_row("pool-v100", avail_mib=200 * 1024, gpus=[gpu("GPU-v100", 30000, cc=70)]),
+        }
+        j = self.job(gpu_mib=16000, mem_mib=4096)
+        h, g, why = jobs.place(self.h, cfg, j, rows)
+        self.assertEqual(h["name"], "pool-v100")
+        self.assertIsNone(j.get("ram_warn"))
+
+        j2 = self.job(gpu_mib=16000, mem_mib=4096, host_pref="workstation")
+        h, g, why = jobs.place(self.h, cfg, j2, rows)
+        self.assertEqual(h["name"], "workstation")
+        self.assertIn("warning: workstation: RAM", j2.get("ram_warn") or "")
+
+        j3 = self.job(gpu_mib=16000, mem_mib=4096, host_pref="workstation", strict_ram=1)
+        h, g, why = jobs.place(self.h, cfg, j3, rows)
+        self.assertIsNone(h)
+        self.assertIn("(strict)", why)
+
+        rows_oom = {"workstation": fake_row("workstation", avail_mib=3584, gpus=[gpu("GPU-3090", 22000, cc=86)])}
+        j4 = self.job(gpu_mib=16000, mem_mib=6144, host_pref="workstation", project="alpha")
+        h, g, why = jobs.place(self.h, cfg, j4, rows_oom)
+        self.assertIsNone(h)
+        self.assertIn("physical RAM 3584 MiB available, need 6144", why)
+
+    def test_unpinned_board_queued_job_spills_to_idle_host(self):
+        cfg = self.cfg(["pool-v100", "workstation"])
+        rows = {
+            "pool-v100": fake_row("pool-v100", avail_mib=200 * 1024, gpus=[gpu("GPU-v100", 30000, cc=70)]),
+            "workstation": fake_row("workstation", avail_mib=20 * 1024, gpus=[gpu("GPU-3090", 2000, cc=86)]),
+        }
+        self.h.s.x("INSERT INTO jobs(id,name,project,agent,host,unit,cwd,argv,threads,mem_mib,gpu_mib,hours,state,"
+                   "created_at,host_pref,board_id,board_host) VALUES('job-sp','spill','alpha','a1',NULL,"
+                   "'sb-job-job-sp.service','/tmp','[\"true\"]',2,2048,16000,1,'queued','2026-01-01T00:00:00Z',"
+                   "NULL,'gpu-old-ws','workstation')")
+        job = jobs._row(self.h, "job-sp")
+        cancelled, submitted = [], []
+        with mock.patch.object(jobs.placers, "wb_cancel", side_effect=lambda h, c, bid, r="": (cancelled.append((h["name"], bid)), (True, ""))[1]), \
+                mock.patch.object(jobs.placers, "wb_submit", side_effect=lambda h, c, j, pin: (submitted.append(h["name"]), ("gpu-new-pool", None))[1]), \
+                mock.patch.object(jobs.placers, "wb_acquire", return_value=(False, None, "GPU workboard: queued: test")):
+            jobs._launch_one(self.h, cfg, job, rows, {"gpu_workboard": "/bin/true", "cpu_run": None}, {}, [])
+        self.assertEqual(cancelled, [("workstation", "gpu-old-ws")])
+        self.assertEqual(submitted, ["pool-v100"])
+        updated = jobs._row(self.h, "job-sp")
+        self.assertEqual((updated["board_id"], updated["board_host"]), ("gpu-new-pool", "pool-v100"))
+
+    def test_idle_pool_alerts_flags_idle_v100s_under_pressure(self):
+        hviews = [
+            {"name": "pool-v100", "reachable": True, "tracked": [],
+             "capacity": {"free_ram_gib": 420.0, "ram_available_gib": 436.0,
+                          "gpus": [{"name": "Tesla V100-PCIE-32GB", "util": 0, "vram_total_mib": 32768,
+                                    "vram_free_mib": 32000, "compute_cap": 70}] * 7}},
+            {"name": "workstation", "reachable": True, "tracked": [{"id": "j1", "gpu_mib": 22000}],
+             "capacity": {"free_ram_gib": 0.0, "ram_available_gib": 3.6,
+                          "gpus": [{"name": "RTX 3090", "util": 85, "vram_total_mib": 24576,
+                                    "vram_free_mib": 4000, "compute_cap": 86}]}},
+        ]
+        queued = [{"id": "jq1", "host_pref": "workstation", "gpu_mib": 24576}]
+        alerts = hosts.idle_pool_alerts(hviews, queued)
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]["host"], "pool-v100")
+        self.assertEqual(alerts[0]["idle_gpus"], 7)
+        hviews[1]["capacity"]["free_ram_gib"] = 20.0
+        self.assertEqual(hosts.idle_pool_alerts(hviews, []), [])
 
 
 class SubmitValidationTests(unittest.TestCase):

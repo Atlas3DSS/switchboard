@@ -66,7 +66,10 @@ def view(r):
     v["adopted"] = bool(r.get("adopted"))
     v["protected"] = bool(r.get("protected"))
     v["no_stall_kill"] = bool(r.get("no_stall_kill"))
-    v["board_id"], v["lane"], v["placer"] = r.get("board_id"), r.get("lane"), r.get("placer")
+    v["strict_ram"] = bool(r.get("strict_ram"))
+    v["min_cc"] = r.get("min_cc")
+    v["exclude_hosts"] = json.loads(r.get("exclude_hosts") or "[]")
+    v["board_id"], v["board_host"], v["lane"], v["placer"] = r.get("board_id"), r.get("board_host"), r.get("lane"), r.get("placer")
     v["gpu_pin"] = r.get("gpu_pin")
     v["cpus"] = json.loads(r.get("cpus") or "null")
     v["argv"] = json.loads(r.get("argv") or "[]")
@@ -101,6 +104,16 @@ def submit(hub, b):
         raise ValueError("--lane is batch or interactive")
     protected = 1 if b.get("protected") else 0
     no_stall_kill = 1 if (b.get("no_stall_kill") or b.get("remote_driver")) else 0
+    strict_ram = 1 if b.get("strict_ram") else 0
+    min_cc = hosts.parse_cc(b.get("min_cc")) if b.get("min_cc") not in (None, "") else None
+    if min_cc is not None and not gpu_mib:
+        raise ValueError("--min-cc needs --gpu (minimum CUDA compute capability, e.g. 80, 86, 89, 120)")
+    raw_excl = b.get("exclude_hosts") or []
+    if isinstance(raw_excl, str):
+        raw_excl = [x.strip() for x in raw_excl.split(",") if x.strip()]
+    if not isinstance(raw_excl, list) or not all(isinstance(x, str) for x in raw_excl):
+        raise ValueError("--exclude-host must be host name(s)")
+    exclude_hosts = sorted({x.strip() for x in raw_excl if x.strip()})
     gpu_pin = (b.get("gpu_uuid") or "").strip() or None
     if gpu_pin and not gpu_mib:
         raise ValueError("--gpu-uuid needs --gpu (the VRAM the job holds on that card)")
@@ -117,17 +130,21 @@ def submit(hub, b):
     host_pref = b.get("host") or None
     if host_pref:
         hosts.host(cfg, host_pref)  # raises LookupError
+        if host_pref in exclude_hosts:
+            raise ValueError(f"--host {host_pref} conflicts with --exclude-host {host_pref}")
+    for eh in exclude_hosts:
+        hosts.host(cfg, eh)  # raises LookupError if unknown host
     state, halted = hosts.halt_state(hub), hosts.halted_hosts(hub, cfg)
-    if state and (host_pref in halted if host_pref else not [h for h in cfg["hosts"] if h["name"] not in halted]):
-        where = f"on {host_pref}" if host_pref else "on every host"
+    if state and (host_pref in halted if host_pref else not [h for h in cfg["hosts"] if h["name"] not in halted and h["name"] not in exclude_hosts]):
+        where = f"on {host_pref}" if host_pref else "on every eligible host"
         raise ValueError(f"HALT raised by {state['by']} at {state['at']} {where}: {state.get('reason') or 'no reason'}; "
                          "nothing launches there until `sb unhalt`")
     jid = new_id("job")
     hub.s.x("INSERT INTO jobs(id,name,project,agent,host,unit,cwd,argv,threads,mem_mib,gpu_mib,hours,state,reason,"
-            "created_at,host_pref,lane,protected,gpu_pin,no_stall_kill) VALUES(?,?,?,?,NULL,?,?,?,?,?,?,?,'queued','not placed yet',"
-            "?,?,?,?,?,?)",
+            "created_at,host_pref,lane,protected,gpu_pin,no_stall_kill,min_cc,exclude_hosts,strict_ram) "
+            "VALUES(?,?,?,?,NULL,?,?,?,?,?,?,?,'queued','not placed yet',?,?,?,?,?,?,?,?,?)",
             (jid, name, project, agent, f"sb-job-{jid}.service", cwd, json.dumps(argv), threads, mem_mib, gpu_mib,
-             hours, now(), host_pref, lane, protected, gpu_pin, no_stall_kill))
+             hours, now(), host_pref, lane, protected, gpu_pin, no_stall_kill, min_cc, json.dumps(exclude_hosts), strict_ram))
     launch_queued(hub, cfg, only=jid)
     return view(_row(hub, jid))
 
@@ -319,8 +336,18 @@ def _place(hub, cfg, job, rows, board, cut):
     over = budget_check(hub, cfg, job)
     if over:
         return None, None, over
-    candidates = [h for h in cfg["hosts"] if not job["host_pref"] or h["name"] == job["host_pref"]]
-    reasons, fallback = [], None
+    excl = job.get("exclude_hosts") or []
+    if isinstance(excl, str):
+        excl = json.loads(excl or "[]")
+    excl_set = set(excl)
+    min_cc = job.get("min_cc")
+    strict_ram = bool(job.get("strict_ram"))
+    candidates = [h for h in cfg["hosts"]
+                  if (not job["host_pref"] or h["name"] == job["host_pref"]) and h["name"] not in excl_set]
+    reasons = []
+    ram_fallback = None      # (h, card, ram_warn)
+    disp_fallback = None     # (h, card, ram_warn)
+    board_fallback = None    # (h, card, ram_warn, board_only_why)
     for h in candidates:
         if h["name"] in cfg.get("halted", ()):
             reasons.append(f"{h['name']}: HALT raised")
@@ -340,14 +367,14 @@ def _place(hub, cfg, job, rows, board, cut):
         per_core = (cap["threads"] // cap["cores"]) if cap["cores"] else 1
         busy = max(int(round((cap["load"] or [0])[0] or 0)), held["threads"])
         free_threads = max(0, cap["threads"] - h["reserve"]["cores"] * per_core - busy)
-        free_mem = max(0, ((cap["ram_available_gib"] or 0) * 1024) - h["reserve"]["ram_gib"] * 1024 - held["mem_unrealized_mib"])
+        avail_mem = ((cap["ram_available_gib"] or 0) * 1024) - held["mem_unrealized_mib"]
+        free_mem = max(0, avail_mem - h["reserve"]["ram_gib"] * 1024)
         if free_threads < job["threads"] and not cut:
             reasons.append(f"{h['name']}: {free_threads} threads free, need {job['threads']}")
             continue
+        host_ram_warn = None
         if free_mem < job["mem_mib"]:
             short = f"{h['name']}: RAM {int(free_mem)} MiB free, need {job['mem_mib']}"
-            # the first-tier project is never blocked by a lack of RAM: it
-            # places anyway; its launch asks fleet-priority on that host to stop lower tiers until the RAM is there
             if not job["gpu_mib"] and tier(cfg, job.get("project")) == 0 and \
                     (cap["ram_available_gib"] or 0) * 1024 >= job["mem_mib"] * 0.25:
                 job["ram_warn"] = "warning (fleet-priority frees RAM): " + short
@@ -355,36 +382,57 @@ def _place(hub, cfg, job, rows, board, cut):
             if not job["gpu_mib"]:
                 reasons.append(short)
                 continue
-            # for a GPU job RAM is a warning, never a blocker; a free card is not held for RAM
-            job["ram_warn"] = "warning: " + short
+            if strict_ram:
+                reasons.append(f"{h['name']}: RAM {int(free_mem)} MiB free (strict), need {job['mem_mib']}")
+                continue
+            if avail_mem < job["mem_mib"]:
+                if tier(cfg, job.get("project")) == 0 and (cap["ram_available_gib"] or 0) * 1024 >= job["mem_mib"] * 0.25:
+                    host_ram_warn = "warning (fleet-priority frees RAM): " + short
+                else:
+                    reasons.append(f"{h['name']}: physical RAM {int(max(0, avail_mem))} MiB available, need {job['mem_mib']}")
+                    continue
+            else:
+                host_ram_warn = "warning: " + short
         if not job["gpu_mib"]:
             return h, None, None
         pin = job.get("gpu_pin")
         if pin and pin not in [g["uuid"] for g in cap["gpus"]]:
             reasons.append(f"{h['name']}: no card {pin}")
             continue
+        cc_ok = lambda g: not min_cc or (g.get("compute_cap") or 0) >= min_cc
         cards = [g for g in cap["gpus"] if g["vram_free_mib"] is not None and (not pin or g["uuid"] == pin)
-                 and g["vram_free_mib"] - held["gpu_unrealized"].get(g["uuid"], 0) >= job["gpu_mib"]]
+                 and cc_ok(g) and g["vram_free_mib"] - held["gpu_unrealized"].get(g["uuid"], 0) >= job["gpu_mib"]]
         if cfg["jobs"]["display_gpu"] == "never":
             cards = [g for g in cards if not g["display"]]
         cards.sort(key=lambda g: -(g["vram_free_mib"] - held["gpu_unrealized"].get(g["uuid"], 0)))
         plain = [g for g in cards if not g["display"]]
-        if plain:
+        if plain and not host_ram_warn:
             return h, plain[0], None
-        if cards and fallback is None:
-            fallback = (h, cards[0])
+        if plain and ram_fallback is None:
+            ram_fallback = (h, plain[0], host_ram_warn)
+        if cards and not plain and disp_fallback is None:
+            disp_fallback = (h, cards[0], host_ram_warn)
+        cc_note = f"sm>={min_cc} and " if min_cc else ""
         why = f"{h['name']}: " + (f"card {pin} lacks" if pin else "no " + ("non-display " if cards else "") + "GPU with") \
-            + f" {job['gpu_mib']} MiB free"
-        reasons.append(why)
-        if board and (job.get("lane") == "interactive" or cuts_in(cfg, job) == "priority project") and fallback is None:
+            + f" {cc_note}{job['gpu_mib']} MiB free"
+        if not plain:
+            reasons.append(why)
+        if board and (job.get("lane") == "interactive" or cuts_in(cfg, job) == "priority project") and board_fallback is None:
             pool = [g for g in cap["gpus"] if g["vram_free_mib"] is not None and (not pin or g["uuid"] == pin)
-                    and (cfg["jobs"]["display_gpu"] != "never" or not g["display"])]
+                    and cc_ok(g) and (cfg["jobs"]["display_gpu"] != "never" or not g["display"])]
             if pool:
                 pool.sort(key=lambda g: (g["display"], -(g["vram_free_mib"] - held["gpu_unrealized"].get(g["uuid"], 0))))
-                job["board_only"] = why
-                fallback = (h, pool[0])
-    if fallback:
-        return fallback[0], fallback[1], None
+                board_fallback = (h, pool[0], host_ram_warn, why)
+    if ram_fallback:
+        job["ram_warn"] = ram_fallback[2]
+        return ram_fallback[0], ram_fallback[1], None
+    if disp_fallback:
+        job["ram_warn"] = disp_fallback[2]
+        return disp_fallback[0], disp_fallback[1], None
+    if board_fallback:
+        job["ram_warn"] = board_fallback[2]
+        job["board_only"] = board_fallback[3]
+        return board_fallback[0], board_fallback[1], None
     return None, None, "; ".join(reasons) or "no host matches"
 
 
@@ -474,6 +522,14 @@ def _launch_one(hub, cfg, job, rows, avail, hostmap, launched):
         _set(hub, job["id"], reason=why)
         return
     if gpu and avail["gpu_workboard"] and job.get("adopted", 0) == 0:
+        old_host_name = job.get("board_host")
+        if (job.get("board_id") and old_host_name and old_host_name != h["name"]
+                and not job.get("host_pref") and not job.get("gpu_pin") and not job.get("board_only")):
+            old_h = next((x for x in cfg["hosts"] if x["name"] == old_host_name), None)
+            if old_h:
+                placers.wb_cancel(old_h, cfg, job["board_id"], f"spilled to idle host {h['name']}")
+            job["board_id"], job["board_host"] = None, None
+            _set(hub, job["id"], board_id=None, board_host=None)
         if not job.get("board_id"):
             # The inventory chooses a host; the board chooses the card at admission.
             # Pinning this snapshot's UUID strands queued work when another card frees up; only a card the
@@ -488,8 +544,8 @@ def _launch_one(hub, cfg, job, rows, avail, hostmap, launched):
                 _set(hub, job["id"], reason=why)
                 return
             else:
-                job["board_id"] = bid
-                _set(hub, job["id"], board_id=bid, placer="gpu-workboard")
+                job["board_id"], job["board_host"] = bid, h["name"]
+                _set(hub, job["id"], board_id=bid, board_host=h["name"], placer="gpu-workboard")
         if job.get("board_id"):
             ok, assigned, why = placers.wb_acquire(h, cfg, job["board_id"])
             if not ok:

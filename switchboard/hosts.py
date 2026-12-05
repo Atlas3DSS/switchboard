@@ -206,6 +206,54 @@ def _rates(prev, cur):
     return {"units_cpu_pct": rates}
 
 
+_CC_NAME_HINTS = (
+    ("blackwell", 120), ("pro 6000", 120), ("5090", 120), ("5080", 120),
+    ("b300", 103), ("b200", 100), ("b100", 100),
+    ("h200", 90), ("h100", 90),
+    ("4090", 89), ("4080", 89), ("l40", 89), ("ada", 89),
+    ("3090", 86), ("3080", 86), ("a6000", 86), ("a5000", 86), ("a40", 86),
+    ("a100", 80), ("t4", 75), ("2080", 75), ("v100", 70), ("p100", 60),
+)
+
+
+def parse_cc(val):
+    """Parse a CUDA compute capability ('8.6', '86', 'sm_89', 'sm120', 120) into an int (e.g. 86, 120)."""
+    if val is None or val == "":
+        return None
+    if isinstance(val, int) and not isinstance(val, bool):
+        n = val * 10 if 1 <= val <= 19 else val
+        if 10 <= n <= 999:
+            return n
+        raise ValueError(f"--min-cc out of range: {val!r}")
+    s = str(val).strip().lower()
+    if s.startswith("sm_"):
+        s = s[3:]
+    elif s.startswith("sm"):
+        s = s[2:]
+    if "." in s:
+        a, _, b = s.partition(".")
+        if a.isdigit() and b.isdigit() and len(b) == 1:
+            n = int(a) * 10 + int(b)
+            if 10 <= n <= 999:
+                return n
+        raise ValueError(f"invalid --min-cc {val!r} (examples: 70, 80, 8.6, sm_89, 120)")
+    if s.isdigit():
+        n = int(s)
+        n = n * 10 if 1 <= n <= 19 else n
+        if 10 <= n <= 999:
+            return n
+    raise ValueError(f"invalid --min-cc {val!r} (examples: 70, 80, 8.6, sm_89, 120)")
+
+
+def _infer_cc(name):
+    """Fallback compute capability from GPU model name only when probe.py has not yet reported compute_cap."""
+    low = (name or "").lower()
+    for token, cc in _CC_NAME_HINTS:
+        if token in low:
+            return cc
+    return None
+
+
 # ---------- views ----------
 def capacity(h, doc):
     cpu, mem = doc.get("cpu") or {}, doc.get("memory") or {}
@@ -219,9 +267,10 @@ def capacity(h, doc):
     gpus = []
     for g in doc.get("gpus") or []:
         free = None if g.get("vram_total_mib") is None else g["vram_total_mib"] - (g.get("vram_used_mib") or 0)
+        cc = g.get("compute_cap") if g.get("compute_cap") is not None else _infer_cc(g.get("name"))
         gpus.append({"uuid": g["uuid"], "name": g["name"], "index": g.get("index"), "display": g.get("display"),
                      "util": g.get("util"), "temp_c": g.get("temp_c"), "vram_total_mib": g.get("vram_total_mib"),
-                     "vram_used_mib": g.get("vram_used_mib"), "vram_free_mib": free,
+                     "vram_used_mib": g.get("vram_used_mib"), "vram_free_mib": free, "compute_cap": cc,
                      "procs": g.get("procs") or []})
     return {"threads": threads, "cores": cores, "load": cpu.get("load"), "free_threads": free_threads,
             "ram_total_gib": None if mem.get("total_mib") is None else round(mem["total_mib"] / 1024, 1),
@@ -288,17 +337,78 @@ def host_view(cfg, h, row, agent_pids=None, tracked=None):
     return v
 
 
+def idle_pool_alerts(host_views, queued=()):
+    """Alert when a host's GPU pool sits completely idle while another host has queued GPU work or RAM pressure."""
+    queued_gpu = [j for j in (queued or []) if j.get("gpu_mib")]
+    busy_hosts = {}
+    for j in queued_gpu:
+        key = j.get("host_pref") or "fleet"
+        busy_hosts[key] = busy_hosts.get(key, 0) + 1
+    ram_pressed = []
+    idle_pools = []
+    for h in host_views or []:
+        if not h.get("reachable"):
+            continue
+        c = h.get("capacity") or {}
+        gpus = c.get("gpus") or []
+        if (c.get("free_ram_gib") is not None and c["free_ram_gib"] <= 0.5) and (
+                busy_hosts.get(h["name"]) or any(j.get("gpu_mib") for j in (h.get("tracked") or []))):
+            ram_pressed.append((h["name"], c.get("ram_available_gib")))
+        if not gpus:
+            continue
+        if any(j.get("gpu_mib") for j in (h.get("tracked") or [])):
+            continue
+        all_idle = all(
+            (g.get("util") or 0) <= 5
+            and g.get("vram_total_mib")
+            and (g.get("vram_free_mib") or 0) >= 0.85 * g["vram_total_mib"]
+            for g in gpus
+        )
+        if all_idle:
+            idle_pools.append((h["name"], gpus, c.get("free_ram_gib")))
+    if not idle_pools or (not queued_gpu and not ram_pressed):
+        return []
+    pressure_parts = [f"{name} ({n} queued GPU)" for name, n in sorted(busy_hosts.items())]
+    for name, avail in ram_pressed:
+        if name not in busy_hosts:
+            pressure_parts.append(f"{name} ({avail}G RAM avail)")
+        else:
+            pressure_parts = [p + f", {avail}G RAM avail" if p.startswith(name + " ") else p for p in pressure_parts]
+    pressure = "; ".join(pressure_parts)
+    alerts = []
+    for name, gpus, free_ram in idle_pools:
+        if name in busy_hosts and len(busy_hosts) == 1 and not ram_pressed:
+            continue
+        model = (gpus[0].get("name") or "GPU").replace("NVIDIA ", "")
+        cc = gpus[0].get("compute_cap")
+        cc_s = f", sm_{cc}" if cc else ""
+        ram_s = f", {free_ram}G RAM free" if free_ram is not None else ""
+        alerts.append({
+            "kind": "idle_gpu_pool",
+            "host": name,
+            "idle_gpus": len(gpus),
+            "model": model,
+            "compute_cap": cc,
+            "free_ram_gib": free_ram,
+            "pressure": pressure,
+            "text": (f"IDLE POOL: {name} has {len(gpus)}/{len(gpus)} GPUs idle ({model}{cc_s}{ram_s}) "
+                     f"while {pressure} (omit --host or use --min-cc / --exclude-host to spill)"),
+        })
+    return alerts
+
+
 def fleet_view(hub):
     from . import jobs
     cfg = load_config()
     rows = {r["name"]: r for r in hub.s.q("SELECT * FROM hosts")}
     agent_pids = jobs.terminal_pids(hub)
+    queued = jobs.unplaced(hub)
+    hviews = [host_view(cfg, h, rows.get(h["name"]), agent_pids, jobs.for_host(hub, h["name"])) for h in cfg["hosts"]]
     return {"ts": now(), "config": {"path": cfg["path"], "exists": cfg["exists"], "jobs": cfg["jobs"],
                                     "budgets": cfg["budgets"], "protected_units": cfg["protected_units"],
                                     "workload_units": cfg["workload_units"]},
             "probe_s": PROBE_S, "halt": halt_state(hub), "placers": jobs.placers_view(hub, cfg),
-            "queued": jobs.unplaced(hub),
-            "hosts": [host_view(cfg, h, rows.get(h["name"]), agent_pids, jobs.for_host(hub, h["name"])) for h in cfg["hosts"]]}
+            "queued": queued, "alerts": idle_pool_alerts(hviews, queued), "hosts": hviews}
 
 
 def summary(hub):
@@ -315,11 +425,12 @@ def summary(hub):
                     "free_threads": c.get("free_threads"), "free_ram_gib": c.get("free_ram_gib"),
                     "ram_total_gib": c.get("ram_total_gib"),
                     "gpus": [{"name": g["name"], "free_mib": g["vram_free_mib"], "total_mib": g["vram_total_mib"],
-                              "util": g["util"], "display": g["display"]} for g in c.get("gpus") or []],
+                              "util": g["util"], "display": g["display"], "compute_cap": g.get("compute_cap")}
+                             for g in c.get("gpus") or []],
                     "xorg_cpu_pct": (h.get("desktop_metrics") or {}).get("xorg_cpu_pct"),
                     "xorg_wakeups_s": (h.get("desktop_metrics") or {}).get("xorg_wakeups_s"),
                     "jobs": len(h.get("tracked") or []), "untracked": len(h.get("untracked") or [])})
-    return {"hosts": out, "halt": v["halt"], "config_exists": v["config"]["exists"]}
+    return {"hosts": out, "alerts": v.get("alerts") or [], "halt": v["halt"], "config_exists": v["config"]["exists"]}
 
 
 # ---------- halt ----------

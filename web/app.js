@@ -2634,6 +2634,7 @@ function makeInbox() {
   return {
     el: card,
     show,
+    markDone(id) { refetch(id); },
     scope(newPid) { if (newPid === pid) return; pid = newPid; data = null; render(); if (lastOv) this.update(lastOv); fetchItems(true); },
     update(ov) {  // every poll: the badge from overview.inbox, and a refetch while the card is open
       lastOv = ov;
@@ -2643,6 +2644,153 @@ function makeInbox() {
       setAttr(btn, 'title', n ? `${n} request${n === 1 ? '' : 's'} wait${n === 1 ? 's' : ''} for you${pid ? ' on ' + projName(pid) : ''}${ib.count > n ? ` (${ib.count} across all projects)` : ''}` : 'Requests agents filed for you: questions to answer and needs to acknowledge');
       setCls(btn, 'pbtn tb-inbox' + (n ? ' has' : ''));
       fetchItems(false);
+    },
+  };
+}
+
+/* ---------- compact auto-dismissing modal for incoming `sb ask` decisions ---------- */
+function makeAskModal() {
+  const kind = h('span', { class: 'ask-badge', text: 'Question' });
+  const who = h('span', { class: 'ask-who' });
+  const proj = h('span', { class: 'ask-proj' });
+  const age = h('span', { class: 'ask-age' });
+  const count = h('span', { class: 'ask-count', hidden: true });
+  const later = h('button', { class: 'pbtn ask-later', type: 'button', text: 'Later', title: 'Keep in Inbox and close popup (Esc)' });
+  const question = h('div', { class: 'ask-q' });
+  const opts = h('div', { class: 'ask-opts' });
+  const txt = h('input', { type: 'text', class: 'ask-input', 'aria-label': 'Custom answer', autocomplete: 'off', placeholder: 'Or type a custom answer… (Enter)' });
+  const send = h('button', { class: 'btn primary small ask-send', type: 'submit', text: 'Send' });
+  const dismiss = h('button', { class: 'pbtn ask-dismiss', type: 'button', text: 'Dismiss', title: 'Close the question without answering; the agent is told it is no longer wanted' });
+  const form = h('form', { class: 'ask-form' }, txt, send, dismiss);
+  const dialog = h('dialog', { id: 'ask-modal', class: 'ask-modal', 'aria-label': 'Agent question', tabindex: '-1' },
+    h('div', { class: 'ask-head' }, kind, who, proj, age, h('span', { class: 'spacer' }), count, later),
+    question,
+    opts,
+    form);
+  document.body.append(dialog);
+
+  const FRESH_MS = 5 * 60 * 1000;
+  const snoozed = new Set();
+  try {
+    const saved = JSON.parse(sessionStorage.getItem('sb.ask.snoozed') || '[]');
+    if (Array.isArray(saved)) for (const id of saved) snoozed.add(id);
+  } catch (e) { /* ignore storage errors */ }
+  const handled = new Set();  // answered or dismissed locally; prevents poll races from reopening
+  let seeded = false, queue = [], cur = null, busy = false;
+
+  function saveSnoozed() {
+    try { sessionStorage.setItem('sb.ask.snoozed', JSON.stringify([...snoozed].slice(-200))); } catch (e) { /* ignore */ }
+  }
+  function closeModal() {
+    cur = null;
+    if (dialog.open) dialog.close();
+  }
+  function setBusy(on) {
+    busy = on;
+    txt.disabled = send.disabled = dismiss.disabled = later.disabled = on;
+    for (const b of opts.querySelectorAll('button')) b.disabled = on;
+  }
+  function optLetter(i) {
+    return i < 26 ? String.fromCharCode(65 + i) : String(i + 1);
+  }
+  async function submitAnswer(answer) {
+    if (!cur || busy) return;
+    const dec = cur;
+    setBusy(true);
+    try {
+      const r = await api('POST', `/inbox/${enc(dec.id)}/done`, { answer: answer || undefined, from: 'owner' });
+      handled.add(dec.id);
+      txt.value = '';
+      toast(r.state === 'answered' ? `Answered ${dec.agent || ''}: ${answer}` : r.state === 'dismissed' ? 'Dismissed' : `Already ${r.state}`);
+      queue = queue.filter((x) => x.id !== dec.id);
+      if (INBOX && INBOX.markDone) INBOX.markDone(dec.id);
+      setBusy(false);
+      showNext();
+      tick();
+    } catch (err) {
+      setBusy(false);
+      toast(err.message, 'err');
+    }
+  }
+  function snoozeCurrent() {
+    if (!cur || busy) return;
+    snoozed.add(cur.id);
+    saveSnoozed();
+    queue = queue.filter((x) => x.id !== cur.id);
+    showNext();
+  }
+  function renderCurrent(dec) {
+    const same = cur && cur.id === dec.id;
+    cur = dec;
+    setText(who, dec.agent || 'agent');
+    setAttr(who, 'title', dec.id);
+    const pid = dec.project || 'unsorted';
+    setText(proj, pid === 'unsorted' ? 'No project' : projName(pid));
+    setText(age, ago(dec.created_at));
+    setAttr(age, 'title', absTime(dec.created_at));
+    count.hidden = queue.length <= 1;
+    setText(count, `1 / ${queue.length}`);
+    setText(question, dec.question || '');
+    const list = Array.isArray(dec.options) ? dec.options : [];
+    if (!same) {
+      opts.replaceChildren(...list.map((opt, i) => {
+        const b = h('button', { class: 'btn ask-opt', type: 'button', title: `Choose ${optLetter(i)}: ${opt}` },
+          h('span', { class: 'ask-key', text: optLetter(i) }),
+          h('span', { class: 'ask-opt-label', text: opt }));
+        b.addEventListener('click', () => submitAnswer(opt));
+        return b;
+      }));
+      txt.value = '';
+    }
+    opts.hidden = !list.length;
+    setAttr(txt, 'placeholder', list.length ? 'Or type a custom answer… (Enter)' : 'Type your answer… (Enter)');
+    if (!dialog.open) {
+      dialog.showModal();
+      if (list.length) dialog.focus({ preventScroll: true });
+      else txt.focus({ preventScroll: true });
+    }
+  }
+  function showNext() {
+    if (!queue.length) { closeModal(); return; }
+    renderCurrent(queue[0]);
+  }
+  later.addEventListener('click', snoozeCurrent);
+  dismiss.addEventListener('click', () => submitAnswer(null));
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const a = txt.value.trim();
+    if (!a) { txt.focus(); return; }
+    submitAnswer(a);
+  });
+  dialog.addEventListener('cancel', (e) => { e.preventDefault(); snoozeCurrent(); });
+  dialog.addEventListener('click', (e) => { if (e.target === dialog) snoozeCurrent(); });
+
+  return {
+    el: dialog,
+    update(ov) {
+      const decs = (ov && Array.isArray(ov.decisions) ? ov.decisions : []).filter((d) => d && d.state === 'open');
+      const liveIds = new Set(decs.map((d) => d.id));
+      for (const id of [...handled]) if (!liveIds.has(id)) handled.delete(id);
+      if (!seeded) {
+        seeded = true;
+        const nowMs = Date.now() + clockSkew;
+        for (const d of decs) {
+          const t = parseTime(d.created_at);
+          if (t && nowMs - t > FRESH_MS) snoozed.add(d.id);
+        }
+        saveSnoozed();
+      }
+      const pending = decs
+        .filter((d) => !handled.has(d.id) && !snoozed.has(d.id))
+        .sort((a, b) => (a.created_at || '').localeCompare(b.created_at || ''));
+      if (cur && !pending.some((d) => d.id === cur.id)) cur = null;
+      if (cur) {
+        const current = pending.find((d) => d.id === cur.id);
+        queue = [current, ...pending.filter((d) => d.id !== cur.id)];
+      } else {
+        queue = pending;
+      }
+      if (!busy) showNext();
     },
   };
 }
@@ -2756,6 +2904,7 @@ function setOnline(on) {
 }
 let tickTimer = null, ticking = false, firstLoad = true, ovEtag = null, ovSameTicks = 0;
 const INBOX = makeInbox();
+const ASK_MODAL = makeAskModal();
 const HALT = haltBanner();
 $('#stale-banner').after(HALT.el);  // the HALT banner sits under the stale-code banner, above the page
 async function tick() {
@@ -2813,6 +2962,7 @@ async function tick() {
     S.code = ov.code;
     HALT.update(ov.fleet && ov.fleet.halt);
     INBOX.update(ov);
+    ASK_MODAL.update(ov);
     const agents = [...S.agents.values()];
     setText($('#tb-sum'), `${agents.filter((a) => a.running).length} running · ${agents.filter((a) => a.state === 'busy').length} working`);
     if (firstLoad) {  // a link to another project's agent opens it on its own project

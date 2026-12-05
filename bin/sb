@@ -437,6 +437,8 @@ def fleet_cmd(args):
             print(f"HALT raised by {h['by']} at {h['at']}: {h['reason'] or 'no reason'}  (hosts: {', '.join(h['hosts']) or '-'}"
                   + (f"; still pending: {', '.join(h['pending'])}" if h.get("pending") else "") + ")")
         print("\n".join(fleet_lines(res["hosts"])))
+        for al in res.get("alerts") or []:
+            print(al.get("text") or str(al))
         pl = res.get("placers") or {}
         wb = pl.get("workboard")
         if wb and not wb.get("error"):
@@ -530,6 +532,12 @@ def run_cmd(args):
         b["gpu_mib"] = int(args.gpu * 1024)
     if args.gpu_uuid:
         b["gpu_uuid"] = args.gpu_uuid
+    if args.min_cc:
+        b["min_cc"] = args.min_cc
+    if args.exclude_host:
+        b["exclude_hosts"] = args.exclude_host
+    if args.strict_ram:
+        b["strict_ram"] = True
     if args.project:
         b["project"] = args.project
     b["lane"], b["protected"] = args.lane, args.protected
@@ -1394,6 +1402,9 @@ def main():
     rn.add_argument("--mem", type=float, default=2.0, help="GiB")
     rn.add_argument("--gpu", type=float, help="VRAM in GiB")
     rn.add_argument("--gpu-uuid", help="pin to this card: passed unchanged to the gpu-workboard's submit (needs --gpu)")
+    rn.add_argument("--min-cc", help="minimum CUDA compute capability for --gpu (e.g. 70, 80, 8.6, sm_89, 120)")
+    rn.add_argument("--exclude-host", action="append", help="exclude this host from placement (repeatable)")
+    rn.add_argument("--strict-ram", action="store_true", help="require reserve-clear RAM even on GPU jobs (do not dip into host RAM reserve)")
     rn.add_argument("--hours", type=float, default=12.0)
     rn.add_argument("--cwd")
     rn.add_argument("--project")
@@ -1544,6 +1555,31 @@ def main():
     cr.add_argument("--json", action="store_true")
     st = sub.add_parser("status")
     st.add_argument("id")
+    stg = sub.add_parser("stage")
+    stg.add_argument("track_dir", help="sealed track directory with SHA256SUMS.txt")
+    stg.add_argument("--staging-dir", required=True, help="clean staging output directory")
+    stg.add_argument("--receipt", required=True, help="JSON audit receipt file")
+    stg.add_argument("--target", choices=("public", "vault"), default="public")
+    stg.add_argument("--private-term", action="append", default=[])
+    stg.add_argument("--json", action="store_true")
+    rt = sub.add_parser("route")
+    rt.add_argument("--category", choices=("schema_fix", "num_audit", "lint_scan", "bugfix", "sabotage"))
+    rt.add_argument("--active-v100", type=int, default=0)
+    rt.add_argument("--mtp-off", action="store_true")
+    rt.add_argument("--c-verify", type=float, default=1.0)
+    rt.add_argument("--difficulty", type=float, default=0.35)
+    rt.add_argument("--lane", default="default")
+    rt.add_argument("--priority", default="P1")
+    rt.add_argument("--audit", action="store_true")
+    rt.add_argument("--author-family", default="")
+    rt.add_argument("--table", action="store_true", help="print V100 Pareto routing table & runtime invariants")
+    rt.add_argument("--json", action="store_true")
+    ck = sub.add_parser("checkpoint")
+    ck.add_argument("action", choices=("board", "digest", "rollback"), default="board", nargs="?")
+    ck.add_argument("--db", default=os.path.expanduser("~/.local/state/switchboard/v2_checkpoints.db"))
+    ck.add_argument("--lane", default="default")
+    ck.add_argument("--target-seq", type=int, default=None)
+    ck.add_argument("--json", action="store_true")
     raw_argv = sys.argv[1:]
     queue_cmd_tail = []
     if raw_argv and raw_argv[0] in ("queue", "chain") and "--" in raw_argv[1:]:
@@ -2054,6 +2090,81 @@ def main():
         print(r["note"])
     elif args.cmd == "credits":
         return credits_cmd(args)
+    elif args.cmd == "stage":
+        from dataclasses import asdict
+        from pathlib import Path
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        from switchboard import v2_stage
+        rec = json.loads(Path(args.receipt).read_text(encoding="utf-8"))
+        receipt = v2_stage.AuditReceipt(
+            track_id=rec["track_id"], track_dir=Path(args.track_dir),
+            audit_verdict=rec["audit_verdict"],
+            vault_clearance=rec.get("vault_clearance", ""),
+            public_clearance=rec.get("public_clearance", ""),
+            author_agent=rec["author_agent"], auditor_agent=rec["auditor_agent"],
+            author_family=rec["author_family"], auditor_family=rec["auditor_family"],
+            summary=rec.get("summary", ""), metrics=dict(rec.get("metrics") or {}),
+        )
+        res = v2_stage.stage_audited_track(
+            receipt, Path(args.staging_dir), extra_private_terms=tuple(args.private_term or ()),
+        )
+        ok = res.push_go_public if args.target == "public" else res.push_go_vault
+        if args.json:
+            print(json.dumps(asdict(res), indent=1))
+        else:
+            print(f"stage {res.track_id}: target={args.target} ok={ok} verified_files={res.verified_file_count} "
+                  f"(llm_tokens={res.llm_tokens_used}, {res.elapsed_ms:.2f} ms)")
+            for r in res.blocking_reasons:
+                print(f"  BLOCK: {r}")
+        return 0 if ok else 1
+    elif args.cmd == "route":
+        from dataclasses import asdict
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        from switchboard import v2_router
+        if args.table:
+            out = {"pareto_routing": v2_router.V100_PARETO_ROUTING, "invariants": v2_router.AGENTX_V100_INVARIANTS}
+            print(json.dumps(out, indent=1))
+            return 0
+        if args.category:
+            res = v2_router.route_category(
+                args.category, active_v100_wip=args.active_v100,
+                mtp_enabled=not args.mtp_off, c_verify=args.c_verify,
+            )
+            print(json.dumps(res, indent=1) if args.json else
+                  f"{res['category']}: {res['decision']} -> {res['tier']} (v100_cap={res['v100_wip_cap']})"
+                  + (f"  {res['reason']}" if res.get("reason") else ""))
+            return 0
+        rtr = v2_router.SwitchboardV2Router(v2_router.calibrated_fleet_tiers())
+        dec = rtr.route(v2_router.RouteTask(
+            task_id="cli-route", lane=args.lane, difficulty=args.difficulty, priority=args.priority,
+            command_text=f"cli:{args.lane}:{args.difficulty}", is_audit=args.audit,
+            author_family=args.author_family,
+        ))
+        print(json.dumps(asdict(dec), indent=1) if args.json else
+              f"{dec.decision}: tier={dec.selected_tier_id} family={dec.selected_model_family} ({dec.reason})")
+        return 0 if dec.decision == "ROUTE" else 1
+    elif args.cmd == "checkpoint":
+        from pathlib import Path
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        from switchboard import v2_checkpoint, v2_router
+        store = v2_checkpoint.CheckpointStore(Path(args.db))
+        try:
+            snap = v2_router.SwitchboardV2Router(v2_router.calibrated_fleet_tiers()).snapshot_state()
+            if args.action == "rollback":
+                if args.target_seq is None:
+                    sys.exit("sb checkpoint rollback --target-seq N [--db PATH]")
+                res = store.rollback_to(args.target_seq)
+                print(json.dumps(res, indent=1))
+                return 0 if res.get("rolled_back") or res.get("status") == "ROLLED_BACK" else 1
+            if args.action == "digest":
+                res = v2_checkpoint.build_lead_digest(store, snap)
+                print(json.dumps(res, indent=1) if args.json else res["digest_text"])
+                return 0
+            res = v2_checkpoint.render_transparent_board(store, snap)
+            print(json.dumps(res, indent=1))
+            return 0
+        finally:
+            store.close()
     elif args.cmd == "status":
         print(json.dumps(call("GET", f"/api/messages/{args.id}"), indent=1))
     return 0

@@ -105,12 +105,22 @@ def _nvidia_smi_wedged():
     return False
 
 
+def _cc(s):
+    """Parse nvidia-smi compute_cap (e.g. '8.6' -> 86, '12.0' -> 120), or None."""
+    s = (s or "").strip()
+    if "." in s:
+        a, _, b = s.partition(".")
+        if a.isdigit() and b.isdigit():
+            return int(a) * 10 + int(b)
+    return int(s) if s.isdigit() else None
+
+
 def gpus():
     if _nvidia_smi_wedged():
         ERRORS.append("nvidia-smi: wedged in D-state (GPU driver hung; skipped to avoid piling up processes)")
         return []
     rc, out = run(["nvidia-smi", "--query-gpu=index,uuid,name,memory.total,memory.used,utilization.gpu,"
-                   "temperature.gpu,display_active", "--format=csv,noheader,nounits"], 12)
+                   "temperature.gpu,display_active,compute_cap", "--format=csv,noheader,nounits"], 12)
     if rc != 0 or not (out or "").strip():
         return []
     cards = []
@@ -120,7 +130,8 @@ def gpus():
             continue
         cards.append({"index": _num(f[0]), "uuid": f[1], "name": f[2], "vram_total_mib": _num(f[3]),
                       "vram_used_mib": _num(f[4]), "util": _num(f[5]), "temp_c": _num(f[6]),
-                      "display": f[7].lower() == "enabled", "procs": []})
+                      "display": f[7].lower() == "enabled", "compute_cap": _cc(f[8]) if len(f) >= 9 else None,
+                      "procs": []})
     by_uuid = {c["uuid"]: c for c in cards}
     rc, out = run(["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,process_name,used_memory",
                    "--format=csv,noheader,nounits"], 12)
