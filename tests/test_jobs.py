@@ -196,6 +196,7 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(jobs.gpu_hold_mib(90112, 550, True), 90112)
         self.assertEqual(jobs.gpu_hold_mib(90112, 0, True), 90112)
         self.assertEqual(jobs.gpu_hold_mib(50000, 10000, True), 12500)
+        self.assertEqual(jobs.gpu_hold_mib(50000, 10000, True, steady=False), 50000, "climbing VRAM never shrinks hold")
         self.assertEqual(jobs.mem_hold_mib(32768, 30000, iso(now - 7200), now), 32768, "never above the declaration")
         cfg = self.cfg(["q"])
         rows = {"q": fake_row("q", avail_mib=60 * 1024)}  # 60 GiB available - 8 reserve = 52 GiB before holds
@@ -474,6 +475,26 @@ class SubmitValidationTests(unittest.TestCase):
         self.assertEqual(v["hosts"][0]["tracked"], [])
         jobs.stop(self.h, j["id"], "a1")
         self.assertEqual(hosts.fleet_view(self.h)["queued"], [])
+
+    def test_static_infeasibility_rejected_at_submit(self):
+        # Seed a probed host with 62 GiB RAM and one 23 GiB SM86 GPU
+        doc = json.loads(fake_row("here", avail_mib=32 * 1024, gpus=[gpu("GPU-24", 22000, cc=86)])["doc"])
+        doc["memory"]["total_mib"] = 62 * 1024
+        self.h.s.x("INSERT OR REPLACE INTO hosts(name,cfg,doc,probed_at,ok,error,ms) VALUES(?,?,?,?,1,NULL,10)",
+                   ("here", "{}", json.dumps(doc), "2026-12-05T00:00:00Z"))
+        # Request 72 GiB RAM on a 62 GiB host -> statically infeasible, never queued
+        with self.assertRaises(ValueError) as cm_r:
+            jobs.submit(self.h, {"name": "too-ram", "argv": ["true"], "mem_mib": 72 * 1024, "agent": "a1"})
+        self.assertIn("statically infeasible", str(cm_r.exception))
+        # Request 40 GiB VRAM on a 23 GiB card -> statically infeasible, never queued
+        with self.assertRaises(ValueError) as cm_v:
+            jobs.submit(self.h, {"name": "too-vram", "argv": ["true"], "mem_mib": 1024, "gpu_mib": 40 * 1024, "agent": "a1"})
+        self.assertIn("statically infeasible", str(cm_v.exception))
+        # Request SM120 on a host with only SM86 -> statically infeasible, never queued
+        with self.assertRaises(ValueError) as cm_cc:
+            jobs.submit(self.h, {"name": "too-cc", "argv": ["true"], "mem_mib": 1024, "gpu_mib": 8 * 1024, "min_cc": 120, "agent": "a1"})
+        self.assertIn("statically infeasible", str(cm_cc.exception))
+        self.assertEqual(self.h.s.q("SELECT id FROM jobs"), [])
 
 
 class LaunchOutcomeTests(unittest.TestCase):

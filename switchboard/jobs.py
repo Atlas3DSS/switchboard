@@ -143,6 +143,49 @@ def submit(hub, b):
         where = f"on {host_pref}" if host_pref else "on every eligible host"
         raise ValueError(f"HALT raised by {state['by']} at {state['at']} {where}: {state.get('reason') or 'no reason'}; "
                          "nothing launches there until `sb unhalt`")
+    # Invariant (1): static infeasibility reject at submit (fail fast, never queue an impossible job).
+    eligible_cfg = [h for h in cfg["hosts"]
+                    if (not host_pref or h["name"] == host_pref) and h["name"] not in exclude_hosts]
+    if eligible_cfg:
+        hrows = {r["name"]: r for r in hub.s.q("SELECT name, doc, ok FROM hosts")}
+        probed = []
+        for hc in eligible_cfg:
+            hr = hrows.get(hc["name"])
+            if hr and hr["ok"] and hr["doc"]:
+                try:
+                    probed.append((hc, hosts.capacity(hc, json.loads(hr["doc"]))))
+                except (ValueError, KeyError, TypeError):
+                    pass
+        if probed:
+            pnames = [hc["name"] for hc, _ in probed]
+            ram_totals = [int((cap.get("ram_total_gib") or 0) * 1024) for _, cap in probed if (cap.get("ram_total_gib") or 0) > 0]
+            if ram_totals and mem_mib > max(ram_totals):
+                raise ValueError(
+                    f"statically infeasible: --mem {mem_mib / 1024:.1f} GiB exceeds maximum host total RAM "
+                    f"{max(ram_totals) / 1024:.1f} GiB across eligible hosts ({', '.join(pnames)})"
+                )
+            if gpu_mib:
+                matching_gpus = []
+                for _, cap in probed:
+                    for g in cap.get("gpus") or []:
+                        if gpu_pin and g.get("uuid") != gpu_pin:
+                            continue
+                        if min_cc and (g.get("compute_cap") or 0) < min_cc:
+                            continue
+                        if g.get("vram_total_mib"):
+                            matching_gpus.append(g)
+                if matching_gpus:
+                    max_vram = max(int(g["vram_total_mib"]) for g in matching_gpus)
+                    if gpu_mib > max_vram:
+                        raise ValueError(
+                            f"statically infeasible: --gpu {gpu_mib / 1024:.1f} GiB exceeds maximum card VRAM "
+                            f"{max_vram / 1024:.1f} GiB across eligible hosts ({', '.join(pnames)})"
+                        )
+                elif len(probed) == len(eligible_cfg):
+                    detail = f" (gpu={gpu_pin})" if gpu_pin else (f" (sm>={min_cc})" if min_cc else "")
+                    raise ValueError(
+                        f"statically infeasible: no eligible host ({', '.join(pnames)}) has a matching GPU{detail}"
+                    )
     jid = new_id("job")
     hub.s.x("INSERT INTO jobs(id,name,project,agent,host,unit,cwd,argv,threads,mem_mib,gpu_mib,hours,state,reason,"
             "created_at,host_pref,lane,protected,gpu_pin,no_stall_kill,min_cc,exclude_hosts,strict_ram) "
@@ -192,13 +235,16 @@ def thread_hold(declared, cpu_s, started_at, now=None):
 
 GPU_MIN_REALIZED_MIB = 1024       # ignore bare CUDA init context or inter-model zero-VRAM dips
 GPU_MIN_REALIZED_FRACTION = 0.15
+GPU_STEADY_S = 5 * 60             # require 5 min of non-climbing VRAM before downward shrinkage
+GPU_STEADY_CLIMB_RATIO = 1.05
 
 
-def gpu_hold_mib(held, realized, settled):
-    """VRAM booked on a card once every job holding it has run GPU_SETTLE_S: what is really there x1.25 (at least
-    +2 GiB), never above the declarations. Before that, with no reading, or when only a bare CUDA context /
-    inter-model dip is visible (< max(1 GiB, 15% of held)), keep the declarations."""
-    if not settled or realized is None:
+def gpu_hold_mib(held, realized, settled, steady=True):
+    """VRAM booked on a card once every job holding it has run GPU_SETTLE_S AND held steady without climbing:
+    what is really there x1.25 (at least +2 GiB), never above the declarations. Before that, with no reading,
+    while VRAM is still climbing during cold weight load, or when only a bare CUDA context / inter-model dip is
+    visible (< max(1 GiB, 15% of held)), keep the declarations."""
+    if not settled or not steady or realized is None:
         return held
     if realized < min(held, max(GPU_MIN_REALIZED_MIB, int(held * GPU_MIN_REALIZED_FRACTION))):
         return held
@@ -239,9 +285,23 @@ def reserved(hub, host, doc=None):
                 unsettled.add(r["gpu_uuid"])
             seen = vram_by_pid.get((r["gpu_uuid"], r["pid"]), 0) if r["pid"] else 0
             attributed[r["gpu_uuid"]] = attributed.get(r["gpu_uuid"], 0) + seen
+    steady_map = hub.__dict__.setdefault("_gpu_steady", {})
+    now_t = time.time()
+    for key in [k for k in steady_map if k[0] == host and k[1] not in res["gpu"]]:
+        steady_map.pop(key, None)
     for uuid, held in res["gpu"].items():
         realized = attributed.get(uuid) or min(held, used_by_card.get(uuid, 0))
-        res["gpu_unrealized"][uuid] = max(0, gpu_hold_mib(held, realized, uuid not in unsettled) - realized)
+        min_loaded = min(held, max(GPU_MIN_REALIZED_MIB, int(held * GPU_MIN_REALIZED_FRACTION)))
+        steady_ok = False
+        if realized >= min_loaded:
+            st = steady_map.get((host, uuid))
+            if not st or realized > st["mib"] * GPU_STEADY_CLIMB_RATIO:
+                steady_map[(host, uuid)] = {"since": now_t, "mib": realized}
+            else:
+                steady_ok = (now_t - st["since"]) >= GPU_STEADY_S
+        else:
+            steady_map.pop((host, uuid), None)
+        res["gpu_unrealized"][uuid] = max(0, gpu_hold_mib(held, realized, uuid not in unsettled, steady=steady_ok) - realized)
     return res
 
 
@@ -369,6 +429,10 @@ def _place(hub, cfg, job, rows, board, cut):
             continue
         if not row["ok"]:
             reasons.append(f"{h['name']}: unreachable ({row['error']})")
+            continue
+        pressure = (getattr(hub, "_host_pressure", None) or {}).get(h["name"])
+        if pressure and pressure.get("tripped") and tier(cfg, job.get("project")) != 0:
+            reasons.append(f"{h['name']}: host pressure tripped ({pressure.get('reason') or 'low RAM/swap'})")
             continue
         doc = json.loads(row["doc"])
         cap = hosts.capacity(h, doc)

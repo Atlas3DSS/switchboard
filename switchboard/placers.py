@@ -72,7 +72,7 @@ def _wb(h, cfg, args, timeout=60):
     return rc, data, (text or err.strip())[-600:]
 
 
-VALUE_FLAGS = {"--project", "--label", "--vram-gib", "--duration-min", "--lane", "--gpu", "--note"}
+VALUE_FLAGS = {"--project", "--label", "--vram-gib", "--ram-gib", "--duration-min", "--lane", "--gpu", "--note"}
 
 
 def _drop_flags(args, bad):
@@ -93,6 +93,8 @@ def wb_submit(h, cfg, job, gpu_uuid):
             "--vram-gib", f"{job['gpu_mib'] / 1024:.2f}", "--duration-min", str(max(1, int(job["hours"] * 60))),
             "--lane", job.get("lane") or "batch", "--gpu", gpu_uuid or "any", "--json",
             "--note", f"switchboard job {job['id']} ({job['agent']})"]
+    if job.get("mem_mib") and int(job["mem_mib"]) > 0:
+        args += ["--ram-gib", f"{int(job['mem_mib']) / 1024:.2f}"]
     if job.get("protected"):
         args.append("--protected")
     rc, data, text = _wb(h, cfg, args)
@@ -168,6 +170,8 @@ def wb_status(cfg):
              "lane": j.get("lane"), "host": j.get("target_host") or j.get("lease_owner_host"),
              "uuid": j.get("assigned_uuid"), "reason": j.get("decision_reason"),
              "work_changed": j.get("work_changed_epoch"),
+             "ready_since": j.get("ready_since_epoch"), "acquire_attempt": j.get("acquire_attempt_epoch"),
+             "requested_mib": j.get("requested_mib"), "requested_ram_mib": j.get("requested_ram_mib"),
              "unit": j.get("unit_name"), "parent_id": j.get("parent_job_id"),
              "pid": j.get("pid"), "note": j.get("note")}
             for j in data.get("jobs") or [] if (j.get("status") or "") not in ("completed", "failed", "released", "cancelled")]
@@ -175,7 +179,9 @@ def wb_status(cfg):
     # (unclaimed requeues expire). Kept apart so the Fleet panel does not count it and wb_job_status still finds it.
     jobs = [j for j in rows if j["status"] != "preempted"]
     return {"available": True, "observed_at": data.get("observed_at"), "coordinator": data.get("coordinator"),
-            "cards": cards, "jobs": jobs, "preempted": [j for j in rows if j["status"] == "preempted"]}
+            "cards": cards, "hosts": (data.get("fleet") or {}).get("hosts") or {},
+            "watchdog": data.get("watchdog") or {},
+            "jobs": jobs, "preempted": [j for j in rows if j["status"] == "preempted"]}
 
 
 def wb_job_status(cfg, board_id):
