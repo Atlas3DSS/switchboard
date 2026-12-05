@@ -358,6 +358,30 @@ class PlacementTests(unittest.TestCase):
         updated = jobs._row(self.h, "job-sp")
         self.assertEqual((updated["board_id"], updated["board_host"]), ("gpu-new-pool", "pool-v100"))
 
+    def test_abandoned_cancelled_board_id_auto_resubmits_when_ram_clears(self):
+        cfg = self.cfg(["workstation"])
+        rows = {"workstation": fake_row("workstation", avail_mib=24 * 1024, gpus=[gpu("GPU-6000", 90000, cc=120)])}
+        self.h.s.x("INSERT INTO jobs(id,name,project,agent,host,unit,cwd,argv,threads,mem_mib,gpu_mib,hours,state,"
+                   "created_at,host_pref,board_id,board_host) VALUES('job-reap','reap-heal','alpha','a1',NULL,"
+                   "'sb-job-job-reap.service','/tmp','[\"true\"]',4,6144,80000,1,'queued','2026-01-01T00:00:00Z',"
+                   "'workstation','gpu-dead-1','workstation')")
+        job = jobs._row(self.h, "job-reap")
+        calls = []
+        def fake_acq(h, c, bid):
+            calls.append(("acq", bid))
+            if bid == "gpu-dead-1":
+                return False, None, "GPU workboard: job gpu-dead-1 is cancelled, not queued"
+            return False, None, "GPU workboard: queued: insufficient_card_vram"
+        with mock.patch.object(jobs.placers, "wb_acquire", side_effect=fake_acq), \
+                mock.patch.object(jobs.placers, "wb_submit", side_effect=lambda h, c, j, pin: (calls.append(("sub", h["name"])), ("gpu-fresh-2", None))[1]):
+            jobs._launch_one(self.h, cfg, job, rows, {"gpu_workboard": "/bin/true", "cpu_run": None}, {}, [])
+        self.assertEqual(calls, [("acq", "gpu-dead-1"), ("sub", "workstation"), ("acq", "gpu-fresh-2")])
+        updated = jobs._row(self.h, "job-reap")
+        self.assertEqual((updated["board_id"], updated["board_host"]), ("gpu-fresh-2", "workstation"))
+        self.assertIn("insufficient_card_vram", updated["reason"])
+        self.assertIsNone(jobs.BOARD_DEAD_RE.search("job gpu-x is running, not queued"))
+        self.assertIsNone(jobs.BOARD_DEAD_RE.search("job gpu-x is leased, not queued"))
+
     def test_idle_pool_alerts_flags_idle_v100s_under_pressure(self):
         hviews = [
             {"name": "pool-v100", "reachable": True, "tracked": [],

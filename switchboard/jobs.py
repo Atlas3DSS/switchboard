@@ -25,6 +25,10 @@ _launching, _launching_lock = set(), threading.Lock()  # jobs a launch_queued ca
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,40}$")
 UNIT_RE = re.compile(r"^[A-Za-z0-9_.@:\\-]+\.(service|scope)$")
+BOARD_DEAD_RE = re.compile(
+    r"(?:is (?:cancelled|released|expired|completed|failed), not queued|unknown job |must be acquired from its target host)",
+    re.I,
+)
 OPEN = ("queued", "running", "stopping")
 FINAL = ("finished", "failed", "stopped", "lost", "refused", "preempted")
 LOST_AFTER_S = 3 * hosts.PROBE_S + 10
@@ -548,6 +552,16 @@ def _launch_one(hub, cfg, job, rows, avail, hostmap, launched):
                 _set(hub, job["id"], board_id=bid, board_host=h["name"], placer="gpu-workboard")
         if job.get("board_id"):
             ok, assigned, why = placers.wb_acquire(h, cfg, job["board_id"])
+            if not ok and BOARD_DEAD_RE.search(why or ""):
+                job["board_id"], job["board_host"] = None, None
+                _set(hub, job["id"], board_id=None, board_host=None)
+                bid, sub_why = placers.wb_submit(h, cfg, job, job.get("gpu_pin"))
+                if not bid:
+                    _set(hub, job["id"], reason=sub_why or why)
+                    return
+                job["board_id"], job["board_host"] = bid, h["name"]
+                _set(hub, job["id"], board_id=bid, board_host=h["name"], placer="gpu-workboard")
+                ok, assigned, why = placers.wb_acquire(h, cfg, bid)
             if not ok:
                 _set(hub, job["id"], reason=why)
                 return
