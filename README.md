@@ -667,3 +667,7 @@ hub whose agents run `tests/fake_cli.py`.
 MIT. See [LICENSE](LICENSE). The page vendors xterm.js and qrcode-generator (MIT, `web/vendor/`), and the Insights,
 Context and Team views follow the layout of [bowenliang123/dsh-context](https://github.com/bowenliang123/dsh-context)
 (Apache-2.0).
+
+---
+
+*Open frontier questions & prior-art calls: [nulspec.com/questions](https://nulspec.com/questions/) · Minimal Viable Corpus v1.1 (`btih:6bb952396faccd6d30d9b3e5b76d51b30582cc0b`) — pointers to earlier work or concrete counterexamples are welcome.*
