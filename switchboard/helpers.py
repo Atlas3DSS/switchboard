@@ -96,6 +96,8 @@ def start(hub, b):
                                  "permission_mode": parent.get("permission_mode"), "effort": None})
         if view["id"] != hid:
             raise RuntimeError(f"helper id {hid} was taken")
+        if b.get("blind") and hasattr(hub, "set_blind"):
+            hub.set_blind(hid, True)
     except Exception:
         if not s.agent(hid):
             s.x("DELETE FROM helpers WHERE id=?", (hid,))  # nothing was made: release the reservation

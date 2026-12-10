@@ -1603,6 +1603,7 @@ function makePane(idx, pid, view) {
   rewBtn.onclick = () => { if (id) openRewind(id); };
   const rdrBtn = h('button', { class: 'pbtn', type: 'button', text: '↻', title: 'Force-redraw this terminal (clears display glitches without interrupting the agent)', hidden: true });
   rdrBtn.onclick = () => redrawPane();
+  const blindBtn = h('button', { class: 'pbtn blind-btn', type: 'button', text: 'Blind', title: 'Blind Curtain: mask all PTY & transcript text and show only owner-required interactive prompts', hidden: true });
   // the attest box: this agent must back any "done" with sb attest, and every request it gets says so (claims.py)
   const attBox = h('input', { type: 'checkbox' });
   const attLbl = h('label', { class: 'pn-attest', hidden: true, title: 'Attest: this agent must run sb attest (the hub checks its evidence and asks "are you sure?") before it reports work as done. Every request it gets says so, and a report with no receipt is sent back.' }, attBox, h('span', { text: 'attest' }));
@@ -1617,7 +1618,7 @@ function makePane(idx, pid, view) {
   const mks = markSet(true);
   const renBtn = h('button', { class: 'pbtn rn-btn', type: 'button', text: '✎', title: 'Rename this panel (no relaunch; the id other agents write to stays the same)', hidden: true });
   renBtn.onclick = () => renameInline(picker.el, cur);
-  const hdr = h('div', { class: 'pn-h' }, num, dot, picker.el, renBtn, mks.el, st, conn, queueBtn, note, h('span', { class: 'spacer' }), meta, attLbl, ctxBtn, memBtn, rewBtn, rdrBtn);
+  const hdr = h('div', { class: 'pn-h' }, num, dot, picker.el, renBtn, mks.el, st, conn, queueBtn, note, h('span', { class: 'spacer' }), meta, blindBtn, attLbl, ctxBtn, memBtn, rewBtn, rdrBtn);
   const rcHead = h('span', { class: 'rc-head' });
   const rcBody = h('div', { class: 'rc-body', hidden: true });
   const rcMore = h('button', { class: 'pbtn', type: 'button', text: 'Details' });
@@ -1664,13 +1665,121 @@ function makePane(idx, pid, view) {
   const ovMsg = h('div', { class: 'ov-msg' });
   const ovBtn = h('button', { class: 'btn primary', type: 'button' });
   const overlay = h('div', { class: 'ovl', hidden: true }, h('div', { class: 'ov-box' }, ovMsg, ovBtn));
-  const el = h('section', { class: 'pane', hidden: true }, hdr, recap, h('div', { class: 'termwrap' }, box, overlay));
+  const bcStatus = h('div', { class: 'bc-status' });
+  const bcPrompt = h('div', { class: 'bc-prompt', hidden: true });
+  const bcActions = h('div', { class: 'bc-actions' });
+  const bcUnmask = h('div', { class: 'bc-unmask', hidden: true });
+  const blindCurtain = h('div', { class: 'blind-curtain', hidden: true },
+    h('div', { class: 'bc-card' },
+      h('div', { class: 'bc-badge', text: 'BLIND CURTAIN · ACTION-ONLY' }),
+      bcStatus, bcPrompt, bcActions, bcUnmask));
+  const el = h('section', { class: 'pane', hidden: true }, hdr, recap, h('div', { class: 'termwrap' }, box, overlay, blindCurtain));
   el.addEventListener('mousedown', () => view.setFocus(idx));
   el.addEventListener('focusin', () => view.setFocus(idx));
   picker.el.addEventListener('change', () => { if (picker.el.value) view.pick(idx, picker.el.value); });
 
   let term = null, fit = null, ws = null, visible = false, halted = false, retry = 0, retryTimer = null, refused = 0;
-  let ro = null, fitTimer = null, ovKind = null, lastSize = '', killed = false;
+  let ro = null, fitTimer = null, ovKind = null, lastSize = '', killed = false, unmaskPending = false, bcSig = '';
+  const urlBlind = () => {
+    const q = new URLSearchParams(location.search).get('blind');
+    if (q === '1' || q === 'true') return true;
+    const hq = location.hash.includes('?') ? new URLSearchParams(location.hash.split('?')[1]).get('blind') : null;
+    return hq === '1' || hq === 'true';
+  };
+  const isBlind = () => !!(id && ((cur && cur.blind) || urlBlind()));
+  function syncBlindCurtain() {
+    const on = isBlind();
+    blindCurtain.hidden = !on;
+    setAttr(blindBtn, 'aria-pressed', on ? 'true' : 'false');
+    setText(blindBtn, on ? 'Blind ON' : 'Blind');
+    if (!on) {
+      unmaskPending = false;
+      bcUnmask.hidden = true;
+      bcSig = '';
+      box.hidden = false;
+      return;
+    }
+    disconnect();
+    hideOverlay();
+    if (term) term.reset();
+    box.hidden = true;
+    recap.hidden = true;
+    setConn('masked');
+    const a = cur || { id, state: 'stopped' };
+    const ch = a.dialog_choices;
+    const sig = JSON.stringify([a.id, a.state, !!a.running, a.asking || '', ch || null, unmaskPending, urlBlind()]);
+    if (sig === bcSig) return;
+    bcSig = sig;
+    const label = a.asking ? `Waiting on prompt (${a.asking})` : a.running ? `Running (${agentState(a)})` : 'Stopped';
+    setText(bcStatus, `${agentName(a)} · ${label}`);
+    bcPrompt.replaceChildren();
+    bcActions.replaceChildren();
+    if (ch && (ch.options || []).length) {
+      bcPrompt.hidden = false;
+      bcPrompt.append(h('div', { class: 'bc-q', text: ch.question || a.asking || 'Interactive prompt open' }));
+      ch.options.forEach((opt, k) => {
+        const b = h('button', { class: 'btn' + (k === ch.selected ? ' primary' : ''), type: 'button', text: opt });
+        b.onclick = async () => {
+          b.disabled = true;
+          try {
+            const r = await api('POST', `/agents/${enc(id)}/choose`, { index: k });
+            toast(`Selected: ${r.chosen || opt}`);
+            tick();
+          } catch (e) { toast(e.message, 'err'); b.disabled = false; }
+        };
+        bcActions.append(b);
+      });
+    } else if (a.asking) {
+      bcPrompt.hidden = false;
+      bcPrompt.append(h('div', { class: 'bc-q', text: `Prompt open: ${a.asking}. Check Inbox if options do not appear here.` }));
+    } else if (!a.running) {
+      bcPrompt.hidden = false;
+      bcPrompt.append(h('div', { class: 'bc-q', text: 'CLI is stopped. Live PTY & transcript output remain hidden when started.' }));
+      const sb = h('button', { class: 'btn primary', type: 'button', text: 'Start under Blind Curtain' });
+      sb.onclick = async () => {
+        sb.disabled = true;
+        try { await api('POST', `/agents/${enc(id)}/start`, {}); tick(); } catch (e) { toast(e.message, 'err'); sb.disabled = false; }
+      };
+      bcActions.append(sb);
+    } else {
+      bcPrompt.hidden = false;
+      bcPrompt.append(h('div', { class: 'bc-q muted', text: 'No owner-required prompt open. Live terminal and transcript output are masked.' }));
+    }
+    bcUnmask.replaceChildren();
+    bcUnmask.hidden = !unmaskPending;
+    if (unmaskPending) {
+      const revealBtn = h('button', { class: 'btn danger', type: 'button', text: 'Reveal PTY' });
+      const keepBtn = h('button', { class: 'btn', type: 'button', text: 'Keep blind' });
+      revealBtn.onclick = async () => {
+        revealBtn.disabled = true;
+        try {
+          await api('PATCH', `/agents/${enc(id)}`, { blind: false });
+          unmaskPending = false;
+          if (cur) cur = { ...cur, blind: false };
+          syncBlindCurtain();
+          if (visible && !isBlind()) { ensureTerm(); connect(); }
+          tick();
+        } catch (e) { toast(e.message, 'err'); revealBtn.disabled = false; }
+      };
+      keepBtn.onclick = () => { unmaskPending = false; syncBlindCurtain(); };
+      bcUnmask.append(h('span', { text: 'Unmask live PTY & transcript for this tab?' }), revealBtn, keepBtn);
+    }
+  }
+  blindBtn.onclick = async () => {
+    if (!id) return;
+    if (isBlind()) {
+      if (urlBlind() && !(cur && cur.blind)) { toast('URL has ?blind=1 active; remove it from the URL to unmask', 'err'); return; }
+      unmaskPending = !unmaskPending;
+      syncBlindCurtain();
+      return;
+    }
+    try {
+      await api('PATCH', `/agents/${enc(id)}`, { blind: true });
+      if (cur) cur = { ...cur, blind: true };
+      syncBlindCurtain();
+      tick();
+    } catch (e) { toast(e.message, 'err'); }
+  };
 
   function sendJ(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
   function sendSize(force) {
@@ -1779,7 +1888,7 @@ function makePane(idx, pid, view) {
 
   function connect() {
     clearTimeout(retryTimer);
-    if (!visible || ws || killed || !id) return;
+    if (!visible || ws || killed || !id || isBlind()) return;
     halted = false;
     if (ovKind === 'offline' || ovKind === 'empty') hideOverlay();
     const url = `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws/agents/${enc(id)}`;
@@ -1859,18 +1968,21 @@ function makePane(idx, pid, view) {
     const bits = [];
     if (a.exhausted) bits.push(`${exhaustedWord(a)}: ${a.exhausted.reason || ''}`);
     if (a.launch_block) bits.push('blocked: ' + a.launch_block);
-    queueBtn.hidden = !a.queued;
+    const bl = isBlind();
+    queueBtn.hidden = bl || !a.queued;
     renBtn.hidden = !id; mks.update(id && AGENT_CLIS.includes(a.provider) ? a : null);
-    ctxBtn.hidden = !id || !['claude', 'codex'].includes(a.provider);
-    memBtn.hidden = rewBtn.hidden = !id || !AGENT_CLIS.includes(a.provider);
-    rdrBtn.hidden = !id || isOmniAgent(a);
+    blindBtn.hidden = !id;
+    ctxBtn.hidden = bl || !id || !['claude', 'codex'].includes(a.provider);
+    memBtn.hidden = rewBtn.hidden = bl || !id || !AGENT_CLIS.includes(a.provider);
+    rdrBtn.hidden = bl || !id || isOmniAgent(a);
     attLbl.hidden = !id || !AGENT_CLIS.includes(a.provider);
     if (document.activeElement !== attBox) attBox.checked = !!a.attest;
     setText(queueBtn, `${a.queued || 0} pending · View messages`);
-    if (a.queued) bits.push(queueWhy(a));
+    if (a.queued && !bl) bits.push(queueWhy(a));
     if (a.switching && a.switching.note) bits.push(a.switching.note);
     setText(note, bits.join(' · ')); setAttr(note, 'title', bits.join('\n'));
-    paintRecap(id ? a.recap : null);
+    paintRecap(id && !bl ? a.recap : null);
+    syncBlindCurtain();
     setText(meta, !id ? '' : [a.account, a.model ? a.model.replace(/^claude-/, '') : '', a.project !== pid && a.project ? projName(a.project) : ''].filter(Boolean).join(' · '));
   }
 
@@ -1888,15 +2000,18 @@ function makePane(idx, pid, view) {
       if (term) { term.reset(); if (id) window.__sbTerms[id] = term; }
       picker.fill(id); paintState();
       if (!id) showOverlay('empty', 'Pick an agent for this pane.', '', null);
-      if (visible) connect();
+      if (visible && !isBlind()) { ensureTerm(); connect(); }
     },
     update() {
+      const wasBlind = isBlind();
       if (id) {
         const a = S.agents.get(id);
         const wasRunning = cur && cur.running;
         if (a) cur = a;
         /* relaunched elsewhere (account switch, sb send, Start) while we sat on the exit overlay */
-        if (a && visible && a.running && !wasRunning && (ovKind === 'exit' || ovKind === 'stopped')) reconnect();
+        if (visible && !isBlind() && (wasBlind || (a && a.running && !wasRunning && (ovKind === 'exit' || ovKind === 'stopped')))) {
+          ensureTerm(); reconnect();
+        }
       }
       picker.fill(id); paintState();
     },
@@ -1904,6 +2019,7 @@ function makePane(idx, pid, view) {
       el.hidden = false;
       const was = visible;
       visible = true;
+      if (isBlind()) { syncBlindCurtain(); return; }
       ensureTerm();
       if (!was) { if (id) connect(); else showOverlay('empty', 'Pick an agent for this pane.', '', null); }
       requestAnimationFrame(() => {
@@ -2076,9 +2192,10 @@ function tabEl() {
   const name = h('span', { class: 'tab-name' });
   const acct = h('span', { class: 'acct' });
   const mt = modelTag();
+  const bl = h('span', { class: 'tab-blind', text: 'blind', title: 'Blind Curtain active: PTY & transcript masked', hidden: true });
   const rm = h('button', { class: 'tab-x', type: 'button', text: '✕', title: 'Remove from Switchboard (stops its CLI; session files stay on disk)' });
   const mks = markSet(false);
-  const el = h('a', { class: 'tab', role: 'tab', draggable: 'true', title: 'Drag to reorder; double-click the name to rename' }, dot, name, mks.el, acct, mt, rm);
+  const el = h('a', { class: 'tab', role: 'tab', draggable: 'true', title: 'Drag to reorder; double-click the name to rename' }, dot, name, mks.el, bl, acct, mt, rm);
   let cur = null;
   name.addEventListener('dblclick', (e) => { e.preventDefault(); e.stopPropagation(); renameInline(name, cur); });
   /* drag to reorder: the drop position is saved on the hub per project, so every device shows the same order */
@@ -2117,7 +2234,7 @@ function tabEl() {
   });
   return {
     el,
-    update(a) { cur = a; el.dataset.agent = a.id; setAttr(el, 'href', agentHref(a)); setDot(dot, a); setText(name, agentName(a)); mks.update(a); setText(acct, a.account); setModelTag(mt, a); },
+    update(a) { cur = a; el.dataset.agent = a.id; setAttr(el, 'href', agentHref(a)); setDot(dot, a); setText(name, agentName(a)); mks.update(a); bl.hidden = !a.blind; setText(acct, a.account); setModelTag(mt, a); },
   };
 }
 
@@ -2196,8 +2313,11 @@ function projectView(pid, initialAgent) {
   const shBox = h('div', { class: 'sh-list' });
   const shNotes = h('div', { class: 'sh-notes' });
   const shMem = h('div', { class: 'sh-notes' });
-  const shInput = h('input', { type: 'text', placeholder: 'note for every agent on this project', 'aria-label': 'Shared note', autocomplete: 'off' });
-  const shForm = h('form', { class: 'sh-add' }, shInput, h('button', { class: 'btn small', type: 'submit', text: 'Add' }));
+  const shInput = h('input', { type: 'text', placeholder: 'note for every agent on this project (or "ethnographic note -- ...")', 'aria-label': 'Shared note', autocomplete: 'off' });
+  const shEthno = h('input', { type: 'checkbox' });
+  const shEthnoLbl = h('label', { class: 'sh-ethno-opt small', title: 'Tag as owner/author ethnographic note (preserved verbatim across /clear & compaction; zero weight in formal/empirical audit verdicts)' }, shEthno, ' author/ethnographic');
+  const shFieldBtn = h('button', { class: 'btn small', type: 'button', text: '+ Fieldnote', title: 'Atomically append verbatim, unclamped ## Entry N directly to this project\'s ETHNOGRAPHIC_FIELDNOTES.md' });
+  const shForm = h('form', { class: 'sh-add' }, shInput, shEthnoLbl, h('button', { class: 'btn small', type: 'submit', text: 'Add' }), shFieldBtn);
   const shareSec = h('section', { class: 'side-sec' },
     h('div', { class: 'side-h' }, h('h2', { text: 'Shared context' })),
     h('div', { class: 'muted small sh-hint', text: 'Agents pull this with sb context when they need it; nothing is pushed into them.' }),
@@ -2279,8 +2399,16 @@ function projectView(pid, initialAgent) {
         x.asked ? h('div', { class: 'sh-line small' }, h('span', { class: 'muted', text: 'asked ' }), x.asked) : null,
         x.said ? h('div', { class: 'sh-line small' }, h('span', { class: 'muted', text: 'said ' }), x.said) : null)));
       if (!d.agents.length) shBox.replaceChildren(h('div', { class: 'muted small', text: 'No agents yet.' }));
-      shNotes.replaceChildren(...(d.notes.length ? d.notes.map((n) => h('div', { class: 'sh-note small' },
-        h('span', { class: 'muted', text: `${n.agent} · ${ago(n.created_at)} ` }), n.text)) : [h('div', { class: 'muted small', text: 'No notes yet.' })]));
+      const renderNoteRow = (n) => {
+        const isEthno = (n.kind || 'note') === 'ethnographic';
+        return h('div', { class: 'sh-note small' + (isEthno ? ' ethno' : '') },
+          h('span', { class: 'muted', text: `${n.agent} · ${ago(n.created_at)} ` }),
+          isEthno ? h('span', { class: 'ethno-badge', text: 'author/ethnographic · 0 audit weight', title: 'Verbatim owner/author note: context & problem framing only (author != auditor)' }) : null,
+          isEthno ? h('div', { class: 'ethno-text', text: n.text }) : n.text);
+      };
+      const seenNoteIds = new Set((d.notes || []).map((n) => n.id));
+      const allNotes = [...(d.ethnographic_notes || []).filter((n) => !seenNoteIds.has(n.id)), ...(d.notes || [])];
+      shNotes.replaceChildren(...(allNotes.length ? allNotes.map(renderNoteRow) : [h('div', { class: 'muted small', text: 'No notes yet.' })]));
       const mem = await api('GET', `/projects/${enc(pid)}/memory?n=5`);
       shMem.replaceChildren(
         mem.memory ? h('div', { class: 'sh-note small sh-mem', text: mem.memory })
@@ -2296,8 +2424,22 @@ function projectView(pid, initialAgent) {
     e.preventDefault();
     const text = shInput.value.trim();
     if (!text) return;
-    try { await api('POST', '/notes', { project: pid, text }); shInput.value = ''; loadShared(); }
-    catch (err) { toast(err.message, 'err'); }
+    try {
+      await api('POST', '/notes', { project: pid, text, ethnographic: shEthno.checked });
+      shInput.value = ''; shEthno.checked = false; loadShared();
+    } catch (err) { toast(err.message, 'err'); }
+  });
+  shFieldBtn.addEventListener('click', async () => {
+    const text = shInput.value;
+    if (!text.trim()) return;
+    shFieldBtn.disabled = true;
+    try {
+      const r = await api('POST', '/fieldnotes', { project: pid, text });
+      shInput.value = ''; shEthno.checked = false;
+      toast(`Entry ${r.entry} appended (${r.bytes_written}B)`);
+      loadShared();
+    } catch (err) { toast(err.message, 'err'); }
+    finally { shFieldBtn.disabled = false; }
   });
   seg.addEventListener('click', (e) => { const b = e.target.closest('[data-n]'); if (b) setCount(Number(b.dataset.n)); });
   let srcTimer = null, srcGone = false;

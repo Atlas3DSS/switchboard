@@ -5,8 +5,175 @@ the owner gave its project a read grant on that project (projects.reads, `sb rea
 project's context and files, and still may not write, send or act there.
 """
 import json
+import re
 
 from . import barrier, transcript
+from .store import now
+
+NOTE_KINDS = ("note", "ethnographic")
+ETHNOGRAPHIC_NOTE_RX = re.compile(
+    r"^\s*(?:\[\s*)?(?:author\s+note|field\s+note)s?\b",
+    re.I,
+)
+_LEAD_WORDS_RX = re.compile(r"^\s*[\[\(\"'*`]*([a-z]+)\s+([a-z]+)(?:\s+([a-z]+))?", re.I)
+_NOTE_WORDS = frozenset({"note", "notes", "ntoe", "noet"})
+
+
+def _damerau_levenshtein(a, b):
+    """Optimal string alignment (Damerau-Levenshtein) edit distance for short ASCII tokens."""
+    la, lb = len(a), len(b)
+    d = [[0] * (lb + 1) for _ in range(la + 1)]
+    for i in range(la + 1):
+        d[i][0] = i
+    for j in range(lb + 1):
+        d[0][j] = j
+    for i in range(1, la + 1):
+        for j in range(1, lb + 1):
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            best = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost)
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                best = min(best, d[i - 2][j - 2] + 1)
+            d[i][j] = best
+    return d[la][lb]
+
+
+def _is_ethnographic_word(word):
+    w = (word or "").lower()
+    if not (w.startswith(("ethn", "etn")) and 8 <= len(w) <= 16):
+        return False
+    return _damerau_levenshtein(w, "ethnographic") <= 3
+
+
+def is_ethnographic_prefix(text):
+    """True when text starts with an ethnographic/author/field note prefix (tolerating fast-typed transpositions
+    like 'ethnogrpahic note' or 'ethngrnophic note' within Damerau-Levenshtein <= 3 of 'ethnographic')."""
+    s = text or ""
+    if ETHNOGRAPHIC_NOTE_RX.search(s):
+        return True
+    m = _LEAD_WORDS_RX.match(s)
+    if not m:
+        return False
+    w1, w2, w3 = (m.group(1).lower(), m.group(2).lower(), (m.group(3) or "").lower())
+    if _is_ethnographic_word(w1) and w2 in _NOTE_WORDS:
+        return True
+    if w1 in ("owner", "author") and _is_ethnographic_word(w2) and w3 in _NOTE_WORDS:
+        return True
+    return False
+
+
+ETHNOGRAPHIC_POLICY = (
+    "ETHNOGRAPHIC NOTES: `kind=ethnographic` (`ethnographic note -- ...`) stays verbatim across /clear & memory "
+    "for framing only; zero weight in formal/empirical audits (`author != auditor`)."
+)
+
+
+def detect_note_kind(text, explicit_kind=None):
+    """Classify a note as 'ethnographic' (author/owner observation) or standard 'note'."""
+    if explicit_kind:
+        k = str(explicit_kind).strip().lower()
+        if k in ("ethnographic", "author", "author_note", "field"):
+            return "ethnographic"
+        if k == "note":
+            return "note"
+        raise ValueError(f"unknown note kind {explicit_kind!r}; expected 'note' or 'ethnographic'")
+    return "ethnographic" if is_ethnographic_prefix(text) else "note"
+
+
+def normalize_note_text(text, kind="note"):
+    """Preserve exact line breaks verbatim for ethnographic notes (up to 6000 chars); compact standard notes."""
+    raw = (text or "").strip()
+    if not raw:
+        raise ValueError("text is required")
+    if kind == "ethnographic":
+        if len(raw) > 6000:
+            raise ValueError("an ethnographic note is at most 6000 characters; point to a file for more")
+        return raw
+    compact = " ".join(raw.split())
+    if len(compact) > 2000:
+        raise ValueError("a note is at most 2000 characters; point to a file for more")
+    return compact
+
+
+def ethnographic_notes(store, pid, limit=20):
+    """Return recent verbatim owner/author ethnographic notes for project `pid` (oldest -> newest of the newest `limit`)."""
+    if not pid:
+        return []
+    rows = store.q(
+        "SELECT id, project, agent, text, created_at, COALESCE(kind, 'note') AS kind "
+        "FROM notes WHERE project=? AND kind='ethnographic' ORDER BY id DESC LIMIT ?",
+        (pid, max(1, min(int(limit), 100))),
+    )
+    out = []
+    for r in reversed(rows):
+        out.append({**r, "kind": "ethnographic", "audit_weight": 0})
+    return out
+
+
+def record_ethnographic_note(store, pid, text, frm="owner"):
+    """Idempotently store a verbatim ethnographic/author note on `pid`. Returns row id or None if duplicate/empty."""
+    if not pid:
+        return None
+    clean = (text or "").strip()
+    if not clean:
+        return None
+    if len(clean) > 6000:
+        clean = clean[:5997] + "..."
+    recent = store.q(
+        "SELECT id, text FROM notes WHERE project=? AND kind='ethnographic' ORDER BY id DESC LIMIT 20",
+        (pid,),
+    )
+    if any((r.get("text") or "").strip() == clean for r in recent):
+        return None
+    cur = store.x(
+        "INSERT INTO notes(project,agent,kind,text,created_at) VALUES(?,?,?,?,?)",
+        (pid, frm or "owner", "ethnographic", clean, now()),
+    )
+    return cur.lastrowid
+
+
+def ethnographic_notes_block(store, pid, limit=5, max_chars=2200):
+    """Render verbatim ethnographic notes clearly separated from formal/empirical audit verdicts."""
+    rows = ethnographic_notes(store, pid, limit=limit)
+    if not rows:
+        return ""
+    header = (
+        "OWNER ETHNOGRAPHIC / AUTHOR NOTES (verbatim — author != auditor; "
+        "context & problem framing only, ZERO weight in formal/empirical audit verdicts):"
+    )
+    lines = [header]
+    used = len(header)
+    for r in rows:
+        entry = f"- [n{r['id']}, {(r.get('created_at') or '')[:10]}, {r.get('agent') or 'owner'}] {r['text']}"
+        if used + len(entry) + 1 > max_chars and len(lines) > 1:
+            break
+        lines.append(entry)
+        used += len(entry) + 1
+    return "\n".join(lines)
+
+
+def capture_ethnographic_from_transcript(store, pid, path, provider, limit=6):
+    """Auto-capture verbatim owner ethnographic notes typed directly in a terminal session (read-only).
+    Returns list of newly captured verbatim owner note texts."""
+    if not pid or not path:
+        return []
+    chat = transcript.read_chat(path, provider, limit=limit)
+    captured = []
+    for ent in chat.get("entries") or []:
+        if ent.get("role") != "user":
+            continue
+        raw = (ent.get("text") or "").strip()
+        if not raw:
+            continue
+        for frm, _is_reply, body in transcript.senders(raw):
+            if frm is not None:  # skip agent-to-agent [from X via sb] messages
+                continue
+            body = (body or "").strip()
+            if body.startswith(("[sb:", "[sb batch ", "[Switchboard:")):
+                continue
+            if is_ethnographic_prefix(body):
+                if record_ethnographic_note(store, pid, body, frm="owner"):
+                    captured.append(body)
+    return captured
 
 OWNER_RELAY_POLICY = (
     "OWNER AUTHORIZATION THROUGH SWITCHBOARD: when the owner instructs an agent to pass a command "
@@ -105,7 +272,7 @@ def _antigravity_launch_note(agent, pid, grant):
     if src:
         note += (f" You were forked from agent '{src}' as a side agent: do the side task without undoing or redoing "
                  "its work.")
-    return (note + " " + CANONICAL_QUEUE_POLICY + " " + OWNER_RELAY_POLICY
+    return (note + " " + CANONICAL_QUEUE_POLICY + " " + OWNER_RELAY_POLICY + " " + ETHNOGRAPHIC_POLICY
             + " Reply in one short line confirming your agent name and project; wait for your first task before "
               "running commands.")
 
@@ -175,7 +342,7 @@ def launch_note(agent):
         note += (f" You were forked from agent '{src}' as a side agent the owner summoned: the "
                  "conversation above is a copy of its context, and that agent keeps working on its own. Do the "
                  "owner's side task without undoing or redoing its work, and say so if the task would collide with it.")
-    return note + " " + OWNER_RELAY_POLICY
+    return note + " " + OWNER_RELAY_POLICY + " " + ETHNOGRAPHIC_POLICY
 
 
 def _entries(path, provider, n, tools):

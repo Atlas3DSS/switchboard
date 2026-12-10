@@ -18,9 +18,10 @@ WORK_OPEN = ("todo", "doing", "blocked")
 STALE_DAYS = 2  # an open item untouched this long is put to its agent
 NUDGE_EVERY_S = 86400  # at most one work-queue check per agent per day
 NUDGE = ("Switchboard work-queue check: these open items are yours and have not been touched for {days}+ days:\n{items}\n"
-         "For each one, right now: `sb work done <n>` if it is finished, `sb work drop <n> --note \"why\"` if it is no "
-         "longer wanted, otherwise `sb work set <n> --note \"one line on where it stands\"`. Then carry on with what "
-         "you were doing; no reply needed.")
+         "Items untouched for 7+ days auto-collapse to dropped (preserved in --all history). For each one: "
+         "`sb work done <n>` if finished, `sb work drop <n> --note \"why\"` if stale/no longer active, or only "
+         "`sb work set <n> --note \"concrete next step\"` if genuinely active right now (do not keep dormant backlog alive). "
+         "Then carry on; no reply needed.")
 FINAL = ("done", "failed", "interrupted")
 BROADCAST_MAX_S = 86400  # a broadcast nobody finishes answering is closed after a day
 

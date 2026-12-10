@@ -26,15 +26,15 @@ _ROUTES = {
         /api/branches /api/branches/{_ID}
         /api/context /api/projects/{_ID} /api/projects/{_ID}/context /api/memory
         /api/memory/\d+ /api/projects/{_ID}/memory /api/wiki /api/projects/{_ID}/(?:wiki|nodes|queue)
-        /api/projects/{_ID}/queue/(?:next|\d+) /api/agents
+        /api/projects/{_ID}/queue/(?:next|\d+) /api/queue/lull /api/seal /api/seal/receipt /api/fieldnotes /api/tokenrate /api/quota /api/accounts /api/sweeps /api/sweeps/{_ID} /api/collapse /api/collapse/stale /api/agents
         /api/agents/{_ID} /api/agents/{_ID}/(?:context|chat|image|events|queue) /api/messages /api/messages/{_ID}
         /api/uploads/{_ID}""",
     "POST": rf"""/api/uploads /api/messages /api/messages/{_ID}/(?:cancel|retry) /api/work /api/fleet/probe /api/jobs
         /api/jobs/adopt /api/jobs/[\w-]+/stop /api/chains /api/chains/\d+/(?:pause|resume|cancel|retry) /api/chains/pools/{_ID}
         /api/ledger/{_ID}/propose /api/branches
-        /api/projects/{_ID}/queue /api/projects/{_ID}/queue/claim
+        /api/projects/{_ID}/queue /api/projects/{_ID}/queue/claim /api/queue/lull
         /api/projects/{_ID}/queue/\d+/(?:start|heartbeat|done|fail|cancel|pause|resume|release|retry)
-        /api/agents /api/dispatch /api/notifications /api/notes /api/summon
+        /api/agents /api/dispatch /api/notifications /api/notes /api/fieldnotes /api/quota/(?:plan|lease|release|report-429) /api/spawn /api/sweeps /api/sweeps/{_ID}/cancel /api/collapse/wake /api/summon
         /api/helpers /api/attest /api/decisions /api/decisions/{_ID}/cancel /api/inbox/{_ID}/done /api/reply
         /api/agents/{_ID}/(?:interrupt|clear|compact|relaunch|start|stop|account)""",
     "PATCH": rf"/api/work/\d+ /api/projects/{_ID} /api/projects/{_ID}/queue/\d+ /api/agents/{_ID}",

@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS notifications (
 CREATE TABLE IF NOT EXISTS adoptions (
   source TEXT PRIMARY KEY, project TEXT, created_at TEXT);
 CREATE TABLE IF NOT EXISTS notes (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT, agent TEXT, text TEXT, created_at TEXT);
+  id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT, agent TEXT, text TEXT, created_at TEXT,
+  kind TEXT DEFAULT 'note');
 CREATE INDEX IF NOT EXISTS notes_project ON notes(project, id);
 CREATE TABLE IF NOT EXISTS hosts (
   name TEXT PRIMARY KEY, cfg TEXT, doc TEXT, probed_at TEXT, ok INTEGER DEFAULT 0, error TEXT, ms INTEGER);
@@ -167,6 +168,7 @@ class Store:
                 self.db.execute(f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
         for table, adds in (("memory_sessions", (("outline", "TEXT"), ("messages", "INTEGER"), ("last_tail", "TEXT"))),
                             ("memory", (("notes_through", "INTEGER DEFAULT 0"),)),
+                            ("notes", (("kind", "TEXT DEFAULT 'note'"),)),
                             ("work", (("check_cmd", "TEXT"), ("check_by", "TEXT"), ("review_after", "TEXT"))),
                             ("decisions", (("blocking", "INTEGER DEFAULT 0"), ("pause_dispatch", "INTEGER DEFAULT 0"),
                                            ("expires_at", "TEXT"), ("answered_by", "TEXT"))),):

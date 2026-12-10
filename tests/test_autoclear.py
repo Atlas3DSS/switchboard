@@ -230,6 +230,66 @@ class AutoClear(unittest.TestCase):
         memory.recap_seen(self.s, a2["id"], r2["n"])
         self.assertIsNone(memory.recap(self.s, self.s.agent(a2["id"])))
 
+    def test_codex_claim_isolates_simultaneous_helpers_by_agent_tag(self):
+        d = tempfile.mkdtemp()
+        r_a = os.path.join(d, "a.jsonl")
+        r_b = os.path.join(d, "b.jsonl")
+        with open(r_a, "w") as f:
+            f.write(json.dumps({"type": "session_meta", "payload": {"id": "sid-a", "cwd": "/w"}}) + "\n")
+            f.write(json.dumps({"type": "response_item", "payload": {
+                "type": "message", "role": "developer",
+                "content": [{"type": "input_text", "text": "You are agent 'helper-alpha' on project 'p'."}],
+            }}) + "\n")
+        with open(r_b, "w") as f:
+            f.write(json.dumps({"type": "session_meta", "payload": {"id": "sid-b", "cwd": "/w"}}) + "\n")
+            f.write(json.dumps({"type": "response_item", "payload": {
+                "type": "message", "role": "developer",
+                "content": [{"type": "input_text", "text": "You are agent 'helper-beta' on project 'p'."}],
+            }}) + "\n")
+        now_t = time.time()
+        # Beta's rollout is newer (first in newest-first list), yet alpha must claim sid-a, never sid-b
+        rows = [
+            (now_t, r_b, {"id": "sid-b", "cwd": "/w", "timestamp": iso_from_epoch(now_t)}),
+            (now_t - 1, r_a, {"id": "sid-a", "cwd": "/w", "timestamp": iso_from_epoch(now_t - 1)}),
+        ]
+        self.assertEqual(autoclear.codex_claim(self.s, "helper-alpha", rows, ("/w",), now_t - 5), "sid-a")
+        self.assertEqual(autoclear.codex_claim(self.s, "helper-beta", rows, ("/w",), now_t - 5), "sid-b")
+        # A third helper whose own rollout has not appeared yet must NOT claim either sibling's tagged rollout
+        self.assertIsNone(autoclear.codex_claim(self.s, "helper-gamma", rows, ("/w",), now_t - 5))
+
+    def test_codex_last_reply_skips_commentary_until_final_answer_or_task_complete(self):
+        from switchboard import transcript
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "rollout.jsonl")
+        # 1. Mid-turn startup commentary before tool call -> NOT done yet
+        with open(p, "w") as f:
+            f.write(json.dumps({"type": "event_msg", "timestamp": "2026-12-07T06:14:08Z",
+                                "payload": {"type": "task_started"}}) + "\n")
+            f.write(json.dumps({"type": "response_item", "timestamp": "2026-12-07T06:14:09Z",
+                                "payload": {"type": "message", "role": "user",
+                                            "content": [{"type": "input_text", "text": "Run the analysis."}]}}) + "\n")
+            f.write(json.dumps({"type": "response_item", "timestamp": "2026-12-07T06:14:12Z",
+                                "payload": {"type": "message", "role": "assistant", "phase": "commentary",
+                                            "content": [{"type": "output_text", "text": "Checking files now."}]}}) + "\n")
+        self.assertEqual(transcript.last_reply(p, "codex"), ("", None))
+
+        # 2. Tool call running after commentary -> still NOT done
+        with open(p, "a") as f:
+            f.write(json.dumps({"type": "response_item", "timestamp": "2026-12-07T06:14:15Z",
+                                "payload": {"type": "custom_tool_call", "name": "exec"}}) + "\n")
+        self.assertEqual(transcript.last_reply(p, "codex"), ("", None))
+
+        # 3. Final answer + task_complete -> returns final answer ONLY (never commentary)
+        with open(p, "a") as f:
+            f.write(json.dumps({"type": "response_item", "timestamp": "2026-12-07T06:14:25Z",
+                                "payload": {"type": "message", "role": "assistant", "phase": "final_answer",
+                                            "content": [{"type": "output_text", "text": "Final verified result: 42."}]}}) + "\n")
+            f.write(json.dumps({"type": "event_msg", "timestamp": "2026-12-07T06:14:26Z",
+                                "payload": {"type": "task_complete", "last_agent_message": "Final verified result: 42."}}) + "\n")
+        text, ts = transcript.last_reply(p, "codex")
+        self.assertEqual(text, "Final verified result: 42.")
+        self.assertEqual(ts, "2026-12-07T06:14:26Z")
+
 
 if __name__ == "__main__":
     unittest.main()

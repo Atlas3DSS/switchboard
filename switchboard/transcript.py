@@ -226,6 +226,81 @@ def read_chat(path, provider, limit=40, before=None, after=None):
             "latest": entries[-1]["id"] if entries else None}
 
 
+def _codex_last_reply(path):
+    """Newest completed user-facing Codex reply: ignores mid-turn commentary and open unfinished turns."""
+    if not path or not os.path.exists(path):
+        return "", None
+    saw_complete = False
+    parts, ts = [], None
+    for line in _reverse_lines(path, 4 << 20):
+        if '"type"' not in line:
+            continue
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        t = e.get("type")
+        p = e.get("payload") if isinstance(e.get("payload"), dict) else {}
+        pt = p.get("type")
+        ets = e.get("timestamp")
+        if t == "event_msg":
+            if pt == "task_complete":
+                msg = (p.get("last_agent_message") or "").strip()
+                if msg:
+                    return msg[:TEXT_CAP], ets
+                saw_complete = True
+                continue
+            if pt == "task_started":
+                if parts:
+                    break
+                return "", None
+            if pt == "agent_message":
+                if p.get("phase") == "commentary":
+                    continue
+                msg = (p.get("message") or "").strip()
+                if msg:
+                    if ts is None:
+                        ts = ets
+                    if not parts or parts[-1] != msg:
+                        parts.append(msg)
+                continue
+            if pt == "user_message":
+                if parts:
+                    break
+                return "", None
+        elif t == "response_item":
+            if pt == "message" and p.get("role") == "assistant":
+                phase = p.get("phase")
+                if phase == "commentary":
+                    continue
+                content = [c for c in p.get("content") or [] if isinstance(c, dict)]
+                text = "\n".join(c.get("text", "") for c in content if c.get("text")).strip()
+                if not text:
+                    continue
+                if phase == "final_answer":
+                    return text[:TEXT_CAP], ets
+                if ts is None:
+                    ts = ets
+                if not parts or parts[-1] != text:
+                    parts.append(text)
+            elif pt == "message" and p.get("role") == "user":
+                content = [c for c in p.get("content") or [] if isinstance(c, dict)]
+                text = "\n".join(c.get("text", "") for c in content if c.get("text")).strip()
+                if text and not text.startswith(SKIP_USER_PREFIXES):
+                    if parts:
+                        break
+                    if not saw_complete:
+                        return "", None
+            elif pt in ("function_call", "custom_tool_call"):
+                if parts:
+                    break
+                if not saw_complete:
+                    return "", None
+    if not parts:
+        return "", None
+    return "\n\n".join(reversed(parts))[:TEXT_CAP], ts
+
+
 def last_reply(path, provider):
     """(text, ts) of the newest user-facing assistant reply from the transcript tail (joining split trailing text blocks)."""
     if provider == "antigravity" and path:
@@ -234,6 +309,8 @@ def last_reply(path, provider):
     if provider == "atlas-ingine" and path:
         from . import ingine
         return ingine.last_reply(path)
+    if provider == "codex" and path:
+        return _codex_last_reply(path)
     r = read_chat(path, provider, limit=40)
     parts, ts = [], None
     for ent in reversed(r["entries"]):

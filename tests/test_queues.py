@@ -151,6 +151,8 @@ class QueuesTests(unittest.TestCase):
 
     def test_barrier_routes_and_launch_notes(self):
         for method, path in [
+            ("GET", "/api/queue/lull"),
+            ("POST", "/api/queue/lull"),
             ("GET", "/api/projects/chemistry/queue"),
             ("GET", "/api/projects/chemistry/queue/next"),
             ("GET", "/api/projects/chemistry/queue/42"),
@@ -204,6 +206,204 @@ class QueuesTests(unittest.TestCase):
         self.assertIn("g4:g4-bench-1", keys)
         self.assertEqual(keys["g4:g4-bench-1"]["pool"], "colab_g4")
         self.assertEqual(keys["g4:g4-bench-1"]["claimed_by"], "G4-2")
+
+
+class LullKeeperTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.old_state = os.environ.get("SB_STATE")
+        self.old_g4 = queues.G4_QUEUE_DB
+        os.environ["SB_STATE"] = self.tmp.name
+        queues.G4_QUEUE_DB = None
+        self.store = Store(os.path.join(self.tmp.name, "hub.db"))
+        queues.init(self.store)
+        self.notifies = []
+        self.hub = SimpleNamespace(
+            s=self.store,
+            _host_pressure={},
+            lead_of=lambda pid: (self.store.project(pid) or {}).get("lead"),
+            agent_exhausted=lambda ag: None,
+            notify=lambda *a, **kw: self.notifies.append((a, kw)),
+        )
+        self.store.x(
+            "INSERT INTO projects(id,name,archived,paused,lead,updated_at) VALUES(?,?,0,0,?,?)",
+            ("alpha", "Alpha", "alpha-lead", now()),
+        )
+        self.store.x(
+            "INSERT INTO agents(id,project,title,provider,mode,paused,gone,state,role,created_at) VALUES(?,?,?,?,?,0,0,'idle',?,?)",
+            ("alpha-lead", "alpha", "Alpha Lead", "antigravity", "terminal", "lead", now()),
+        )
+        self.store.x(
+            "INSERT INTO agents(id,project,title,provider,mode,paused,gone,state,role,created_at) VALUES(?,?,?,?,?,0,0,'idle',?,?)",
+            ("alpha-fleet-mgr", "alpha", "Fleet Manager", "antigravity", "terminal", "worker", now()),
+        )
+
+    def tearDown(self):
+        self.store.db.close()
+        queues.G4_QUEUE_DB = self.old_g4
+        if self.old_state is None:
+            os.environ.pop("SB_STATE", None)
+        else:
+            os.environ["SB_STATE"] = self.old_state
+        self.tmp.cleanup()
+
+    def _fleet(self, *, rig_util=0, rig_used_mib=100, rig_total_mib=32768, extra_host=False):
+        hosts_list = [{"name": "rig", "reserve": {"cores": 2, "ram_gib": 4}}]
+        rows = {
+            "rig": {
+                "ok": 1,
+                "doc": {
+                    "cpu": {"cores": 16, "threads": 32, "load": [0.5]},
+                    "memory": {"total_mib": 65536, "available_mib": 49152},
+                    "gpus": [
+                        {"uuid": "GPU-RIG-0", "name": "NVIDIA Tesla V100-SXM2-32GB", "index": 0,
+                         "util": rig_util, "vram_total_mib": rig_total_mib, "vram_used_mib": rig_used_mib},
+                    ],
+                },
+            }
+        }
+        if extra_host:
+            hosts_list.append({"name": "box", "reserve": {"cores": 2, "ram_gib": 4}})
+            rows["box"] = {
+                "ok": 1,
+                "doc": {
+                    "cpu": {"cores": 16, "threads": 32, "load": [0.2]},
+                    "memory": {"total_mib": 65536, "available_mib": 40960},
+                    "gpus": [
+                        {"uuid": "GPU-BOX-0", "name": "NVIDIA GeForce RTX 4090", "index": 0,
+                         "util": 0, "vram_total_mib": 24576, "vram_used_mib": 200},
+                    ],
+                },
+            }
+        return {"hosts": hosts_list, "jobs": {}}, rows
+
+    def test_lull_threshold_cooldown_and_quiet_targeting(self):
+        cfg, rows = self._fleet()
+        # Add 4 runnable items + 1 paused + 1 blocked + 1 non-GPU 'any' doc item
+        p_dep = queues.enqueue(self.store, "alpha", {"title": "p20 first", "pool": "rig_v100", "priority": 20}, actor="u")
+        queues.enqueue(self.store, "alpha", {"title": "p10 blocked", "pool": "rig_v100", "priority": 10, "depends_on": p_dep["id"]}, actor="u")
+        queues.enqueue(self.store, "alpha", {"title": "p05 paused", "pool": "rig_v100", "priority": 5, "paused": True}, actor="u")
+        queues.enqueue(self.store, "alpha", {"title": "p30 second", "pool": "rig_v100", "priority": 30}, actor="u")
+        queues.enqueue(self.store, "alpha", {"title": "p40 any gpu", "pool": "any", "priority": 40, "kind": "eval"}, actor="u")
+        queues.enqueue(self.store, "alpha", {"title": "p01 any doc", "pool": "any", "priority": 1, "kind": "doc"}, actor="u")
+        queues.enqueue(self.store, "alpha", {"title": "p50 fourth", "pool": "rig_v100", "priority": 50}, actor="u")
+
+        t0 = 1_700_000_000.0
+        # First observation starts idle clock -> no nudge yet
+        self.assertEqual(queues.lull_tick(self.hub, cfg=cfg, rows=rows, now_s=t0), [])
+        # Still under default 10 min threshold (9m59s)
+        self.assertEqual(queues.lull_tick(self.hub, cfg=cfg, rows=rows, now_s=t0 + 599), [])
+
+        # At 10m01s -> ONE nudge to fleet manager with top 3 runnable items, 0 owner notifications
+        nudges = queues.lull_tick(self.hub, cfg=cfg, rows=rows, now_s=t0 + 601)
+        self.assertEqual(len(nudges), 1)
+        self.assertEqual(nudges[0]["target"], "alpha-fleet-mgr")
+        self.assertEqual(nudges[0]["pool"], "rig_v100")
+        self.assertEqual(len(nudges[0]["items"]), 3)
+        self.assertEqual(self.notifies, [])
+
+        msgs = self.store.q("SELECT * FROM messages WHERE to_agent='alpha-fleet-mgr'")
+        self.assertEqual(len(msgs), 1)
+        body = msgs[0]["body"]
+        self.assertIn("[LULL KEEPER]", body)
+        self.assertIn("p20 first", body)
+        self.assertIn("p30 second", body)
+        self.assertIn("p50 fourth", body)  # exact pool ranks ahead of 'any'
+        self.assertNotIn("p10 blocked", body)
+        self.assertNotIn("p05 paused", body)
+        self.assertNotIn("p01 any doc", body)
+
+        # Within 30m cooldown -> no second nudge even after first message is delivered/finished
+        self.store.x("UPDATE messages SET state='done' WHERE id=?", (msgs[0]["id"],))
+        self.assertEqual(queues.lull_tick(self.hub, cfg=cfg, rows=rows, now_s=t0 + 601 + 1700), [])
+
+        # Cooldown survives fresh hub restart (persisted lull_keeper_last)
+        fresh_hub = SimpleNamespace(
+            s=self.store, _host_pressure={},
+            lead_of=self.hub.lead_of, agent_exhausted=self.hub.agent_exhausted,
+        )
+        fresh_hub._lull_idle_since = {"rig_v100": t0}
+        self.assertEqual(queues.lull_tick(fresh_hub, cfg=cfg, rows=rows, now_s=t0 + 601 + 1750), [])
+
+        # After 30m cooldown elapses -> nudges again; falls back to lead if fleet manager paused
+        self.store.x("UPDATE agents SET paused=1 WHERE id='alpha-fleet-mgr'")
+        n2 = queues.lull_tick(fresh_hub, cfg=cfg, rows=rows, now_s=t0 + 601 + 1805)
+        self.assertEqual(len(n2), 1)
+        self.assertEqual(n2[0]["target"], "alpha-lead")
+
+        # While a [LULL KEEPER] message is still queued on target, do not stack another even past cooldown
+        n3 = queues.lull_tick(fresh_hub, cfg=cfg, rows=rows, now_s=t0 + 601 + 4000)
+        self.assertEqual(n3, [])
+
+    def test_lull_respects_halt_pressure_pause_opt_out_and_pool_matching(self):
+        cfg, rows = self._fleet(extra_host=True)
+        queues.enqueue(self.store, "alpha", {"title": "rig job", "pool": "rig_v100", "priority": 20}, actor="u")
+        queues.enqueue(self.store, "alpha", {"title": "box job", "pool": "box_4090", "priority": 20}, actor="u")
+        queues.enqueue(self.store, "alpha", {"title": "remote colab", "pool": "colab_g4", "priority": 10}, actor="u")
+        t0 = 1_700_010_000.0
+
+        # 1. Global HALT blocks all pools
+        self.store.set_setting("halt", {"scope": "all", "reason": "test"})
+        self.assertEqual(queues.idle_gpu_pools(self.hub, cfg=cfg, rows=rows), {})
+        self.assertEqual(queues.lull_tick(self.hub, cfg=cfg, rows=rows, now_s=t0), [])
+
+        # 2. Host-scoped HALT on 'rig' allows 'box'
+        self.store.set_setting("halt", {"scope": ["rig"], "hosts": ["rig"], "reason": "rig maint"})
+        pools = queues.idle_gpu_pools(self.hub, cfg=cfg, rows=rows)
+        self.assertNotIn("rig_v100", pools)
+        self.assertIn("box_4090", pools)
+        self.store.set_setting("halt", None)
+
+        # 3. Host pressure on 'box' skips 'box'
+        self.hub._host_pressure = {"box": {"tripped": True}}
+        pools = queues.idle_gpu_pools(self.hub, cfg=cfg, rows=rows)
+        self.assertIn("rig_v100", pools)
+        self.assertNotIn("box_4090", pools)
+        self.hub._host_pressure = {}
+
+        # 4. Per-project opt-out suppresses nudge; opt-in re-enables
+        queues.set_lull_config(self.store, {"opt_out_project": "alpha"}, project_scope="alpha")
+        self.hub._lull_idle_since = {"rig_v100": t0 - 900, "box_4090": t0 - 900}
+        self.assertEqual(queues.lull_tick(self.hub, cfg=cfg, rows=rows, now_s=t0), [])
+        queues.set_lull_config(self.store, {"opt_in_project": "alpha"}, project_scope="alpha")
+
+        # 5. Paused project suppresses nudge
+        self.store.x("UPDATE projects SET paused=1 WHERE id='alpha'")
+        self.assertEqual(queues.lull_tick(self.hub, cfg=cfg, rows=rows, now_s=t0), [])
+        self.store.x("UPDATE projects SET paused=0 WHERE id='alpha'")
+
+        # 6. Running GPU job on rig_v100 removes rig_v100 from idle pools and resets its idle timer
+        self.store.x(
+            "INSERT INTO jobs(id,name,project,agent,host,gpu_uuid,gpu_mib,state,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            ("job-rig-busy", "busy", "alpha", "alpha-fleet-mgr", "rig", "GPU-RIG-0", 16384, "running", now()),
+        )
+        pools = queues.idle_gpu_pools(self.hub, cfg=cfg, rows=rows)
+        self.assertNotIn("rig_v100", pools)
+        self.assertIn("box_4090", pools)
+
+        # 7. Running lull_tick now only nudges for box_4090 and clears rig_v100 idle clock
+        nudges = queues.lull_tick(self.hub, cfg=cfg, rows=rows, now_s=t0)
+        self.assertEqual([n["pool"] for n in nudges], ["box_4090"])
+        self.assertNotIn("rig_v100", self.hub._lull_idle_since)
+
+    def test_lull_config_scoping_and_validation(self):
+        # Non-maintainer project agent can opt out/in and set target for own project only
+        c = queues.set_lull_config(self.store, {"opt_out_project": "alpha", "target_project": "alpha", "target_agent": "alpha-lead"}, project_scope="alpha")
+        self.assertIn("alpha", c["opt_out"])
+        self.assertEqual(c["targets"]["alpha"], "alpha-lead")
+        with self.assertRaises(PermissionError):
+            queues.set_lull_config(self.store, {"opt_out_project": "beta"}, project_scope="alpha")
+        with self.assertRaises(PermissionError):
+            queues.set_lull_config(self.store, {"enabled": False}, project_scope="alpha")
+        with self.assertRaises(PermissionError):
+            queues.set_lull_config(self.store, {"lull_minutes": 15}, project_scope="alpha")
+        # Owner / maintainer can update global knobs and clear target
+        c2 = queues.set_lull_config(self.store, {"lull_minutes": 12, "cooldown_minutes": 45, "target_project": "alpha", "target_agent": "auto"})
+        self.assertEqual(c2["lull_minutes"], 12.0)
+        self.assertEqual(c2["cooldown_minutes"], 45.0)
+        self.assertNotIn("alpha", c2["targets"])
+        with self.assertRaises(ValueError):
+            queues.set_lull_config(self.store, {"lull_minutes": 0})
 
 
 if __name__ == "__main__":

@@ -181,7 +181,8 @@ function ctxRing(a, size = 64) {
 /* ---------- the Insights page: #/insights or #/insights/<project> ---------- */
 function insightsView(pid) {
   vizTip();
-  let rng = lsGet('sb.ins.range') || '7d', data = null, timer = null, q = '';
+  let rng = lsGet('sb.ins.range') || '7d', data = null, trData = null, timer = null, q = '';
+  let trHours = Number(lsGet('sb.tr.hours') || 24), trBucket = Number(lsGet('sb.tr.bucket') || 2);
   const body = h('div', { class: 'vz-body' }, h('p', { class: 'muted pad', text: 'Reading transcripts…' }));
   const projSel = h('select', { class: 'vz-sel', 'aria-label': 'Project' });
   projSel.addEventListener('change', () => { location.hash = projSel.value ? '#/insights/' + enc(projSel.value) : '#/insights'; });
@@ -191,13 +192,74 @@ function insightsView(pid) {
     h('div', { class: 'vz-head' }, h('h1', { text: 'Insights' }), projSel, h('span', { class: 'vz-grow' }), status, rngBox),
     body);
   const setRange = (v) => { rng = v; lsSet('sb.ins.range', v); load(); };
+  const setTrHours = (v) => { trHours = Number(v); lsSet('sb.tr.hours', String(trHours)); load(); };
+  const setTrBucket = (v) => { trBucket = Number(v); lsSet('sb.tr.bucket', String(trBucket)); load(); };
   async function load() {
     clearTimeout(timer);
     try {
-      data = await api('GET', `/insights?range=${rng}${pid ? '&project=' + enc(pid) : ''}`);
+      const [ins, tr] = await Promise.all([
+        api('GET', `/insights?range=${rng}${pid ? '&project=' + enc(pid) : ''}`),
+        api('GET', `/tokenrate?hours=${trHours}&bucket_hours=${trBucket}${pid ? '&project=' + enc(pid) : ''}`).catch(() => null),
+      ]);
+      data = ins; trData = tr;
       render();
     } catch (e) { body.replaceChildren(h('p', { class: 'pad err', text: 'Could not load insights: ' + e.message })); }
     timer = setTimeout(load, 30000);
+  }
+  function renderTokenRate() {
+    if (!trData) return null;
+    const t = trData.totals, cov = trData.coverage_status;
+    const covBadge = h('span', {
+      class: 'vz-tr-cov ' + (cov === 'COMPLETE' ? 'ok' : 'partial'),
+      text: cov === 'COMPLETE' ? 'COVERAGE: COMPLETE' : 'COVERAGE: PARTIAL',
+      title: (trData.partial_reasons || []).join('\n') || 'All configured transcript providers readable',
+    });
+    const provPills = Object.values(trData.provider_coverage || {}).map((c) =>
+      h('span', { class: 'vz-tag' + (c.status === 'OK' ? '' : ' warn'),
+        text: `${c.provider}: ${c.status} (${c.accounts_readable}/${c.accounts_configured}, ${c.files_scanned}f)` }));
+    const winTbl = h('table', { class: 'vz-tbl' },
+      h('thead', null, h('tr', null,
+        ['Window (UTC)', 'Out tok', 'Uncached in', 'Steps', 'Out/step', 'Attests', 'Queue done', 'GPU jobs'].map((c) => h('th', { text: c })))),
+      h('tbody', null, (trData.buckets || []).slice(-12).map((b) => h('tr', null,
+        h('td', { text: b.label }), h('td', { text: fmtN(b.output_tokens) }), h('td', { text: fmtN(b.uncached_input_tokens) }),
+        h('td', { text: String(b.steps) }), h('td', { text: String(b.output_tokens_per_step) }),
+        h('td', { class: 'vz-prog', text: String(b.attest_receipts) }),
+        h('td', { class: 'vz-prog', text: String(b.queue_done) }),
+        h('td', { class: 'vz-prog', text: String(b.gpu_jobs_done) })))));
+    const projTbl = h('table', { class: 'vz-tbl' },
+      h('thead', null, h('tr', null,
+        ['Project', 'Out tok', 'Uncached in', 'Steps', 'Out/step', 'Attests', 'Queue done', 'GPU jobs'].map((c) => h('th', { text: c })))),
+      h('tbody', null, (trData.by_project || []).slice(0, 12).map((p) => h('tr', null,
+        h('td', { text: projName(p.project) || p.project }), h('td', { text: fmtN(p.output_tokens) }),
+        h('td', { text: fmtN(p.uncached_input_tokens) }), h('td', { text: String(p.steps) }),
+        h('td', { text: String(p.output_tokens_per_step) }),
+        h('td', { class: 'vz-prog', text: String(p.attest_receipts) }),
+        h('td', { class: 'vz-prog', text: String(p.queue_done) }),
+        h('td', { class: 'vz-prog', text: String(p.gpu_jobs_done) })))));
+    const acctTbl = h('table', { class: 'vz-tbl' },
+      h('thead', null, h('tr', null,
+        ['Account', 'Provider', 'Out tok', 'Uncached in', 'Steps', 'Out/step'].map((c) => h('th', { text: c })))),
+      h('tbody', null, (trData.by_account || []).slice(0, 12).map((a) => h('tr', null,
+        h('td', { text: a.account }), h('td', { text: a.provider }), h('td', { text: fmtN(a.output_tokens) }),
+        h('td', { text: fmtN(a.uncached_input_tokens) }), h('td', { text: String(a.steps) }),
+        h('td', { text: String(a.output_tokens_per_step) })))));
+    return card('Cross-Provider Token Rate & Verified Progress',
+      h('div', { class: 'vz-tr-ctl' }, covBadge,
+        segButtons([['1', '1h'], ['2', '2h']], String(trBucket), setTrBucket),
+        segButtons([['12', '12h'], ['24', '24h'], ['48', '48h']], String(trHours), setTrHours)),
+      h('div', { class: 'vz-tr-provs' }, ...provPills,
+        ...(trData.partial_reasons || []).map((r) => h('span', { class: 'vz-tag warn', text: r }))),
+      h('div', { class: 'vz-tr-kpis' },
+        kpi('Output tokens', fmtN(t.output_tokens), `${t.steps} steps`),
+        kpi('Uncached input', fmtN(t.uncached_input_tokens), `${fmtN(t.cache_read_tokens)} cache read`),
+        kpi('Out / step', String(t.output_tokens_per_step), 'verbosity signal'),
+        kpi('Attest receipts', String(t.attest_receipts), 'sb attest ok=1'),
+        kpi('Queue done', String(t.queue_done), 'sb queue done'),
+        kpi('GPU jobs done', String(t.gpu_jobs_done), 'completed sb run GPU')),
+      h('div', { class: 'vz-tr-grid' },
+        h('div', null, h('h3', { class: 'vz-subh', text: `Windows (${trBucket}h buckets)` }), winTbl),
+        h('div', null, h('h3', { class: 'vz-subh', text: 'By project (tokens | verified progress)' }), projTbl,
+          h('h3', { class: 'vz-subh', text: 'By account' }), acctTbl)));
   }
   function renderAgents(box) {
     const words = q.toLowerCase().split(/\s+/).filter(Boolean);
@@ -250,6 +312,7 @@ function insightsView(pid) {
         card('Tool calls', h('small', { class: 'muted', text: `${d.tools.kinds} tools · ${fmtN(d.tools.total)}` }), tally(d.tools)),
         card('Commands', h('small', { class: 'muted', text: `${d.commands.kinds} programs · ${fmtN(d.commands.total)}` }), tally(d.commands)),
         card('Skills', h('small', { class: 'muted', text: `${d.skills.kinds} skills · ${d.skills.total} loads` }), tally(d.skills, 'No skills loaded in this range.'))),
+      renderTokenRate(),
       h('div', { class: 'vz-ahead' }, h('h2', null, 'Agents ', h('span', { class: 'n', text: String(d.agents.length) })), search),
       agentBox);
     renderAgents(agentBox);

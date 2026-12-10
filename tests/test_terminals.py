@@ -158,7 +158,8 @@ class AccountToggleTests(unittest.TestCase):
         self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", terminals.launch_argv(c))  # only if asked
         self.assertIn("--dangerously-bypass-approvals-and-sandbox",
                       terminals.launch_argv({**c, "permission_mode": "bypassPermissions"}))
-        self.assertTrue(terminals.launch_argv(c)[-1].startswith("developer_instructions=\""))
+        self.assertTrue(terminals.launch_argv(c)[-3].startswith("developer_instructions=\""))
+        self.assertEqual(terminals.launch_argv(c)[-2:], ["-c", "check_for_update_on_startup=false"])
         self.assertEqual(terminals.launch_env(c)["CODEX_HOME"], os.path.join(TMP, "codex"))
 
     def test_symlinked_dirs_are_added_so_edits_never_prompt(self):

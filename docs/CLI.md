@@ -24,9 +24,9 @@ Conventions:
 | `sb wiki [project] [--all] [--json]` | A project's wiki: goals, last deliverable, seats, sessions; `--all` prints one line per project |
 | `sb nodes [project]` | A project's seats (lead, architect, tasker, janitor) and who holds each |
 | `sb summon <agent> "task" [--fork] [--model M] [--title T]` | Start a side agent beside another; `--fork` copies its conversation (Claude Code and Codex) |
-| `sb helper "task" [--minutes 10] [--model M]` | Start a temporary helper on a smaller model of the caller's CLI; 1 to 60 minutes; at most two per agent |
+| `sb helper "task" [--minutes 10] [--model M] [--blind]` | Start a temporary helper on a smaller model of the caller's CLI; 1 to 60 minutes; at most two per agent; `--blind` opens under Blind Curtain |
 | `sb helpers` | The caller's helpers and where their results are |
-| `sb dispatch <project> "task" [--cwd DIR] [--title T] [--model M] [--idem KEY]` | Start a new agent on a project with one task; the project's verified ledger state is put in front of the task |
+| `sb dispatch <project> "task" [--cwd DIR] [--title T] [--model M] [--provider P] [--idem KEY]` | Start a new agent on a project with one task (infers provider from `--model` when omitted); the project's verified ledger state is put in front of the task |
 | `sb relaunch <agent> [--model M] [--effort E] [--provider P] [--account A] [--confirm]` | Exit an agent's CLI and start it again on the same session; `--provider` moves it to another CLI with a carry-over note; `--confirm` interrupts a working agent |
 | `sb clear <agent>` | Start a headless agent's conversation over; a terminal agent is cleared by typing `/clear` in its terminal |
 
@@ -37,7 +37,7 @@ Conventions:
 | `sb send <agent\|project> "text" [--wait] [--timeout 3600] [--from NAME]` | Type a message into that terminal once; `--wait` prints the reply and exits 0 when done, 1 when failed, 2 when still running after the timeout (seconds); text `-` or no text reads standard input |
 | `sb status <message-id>` | One message as JSON: state, reply, or why it is waiting |
 | `sb reply <turn> "text"` | Record the reply to a message that arrived as a pointer carrying a turn id (agents in a pane the hub did not start) |
-| `sb ask "question" [--options a,b] [--project P]` | File a decision for the owner; the answer arrives as a message |
+| `sb ask "question" [--options a,b] [--project P] [--block [--timeout 90] [--pause-dispatch] [--json]]` | File a decision for the owner; `--block` waits synchronously for the answer (and `--pause-dispatch` holds new project dispatches until answered) |
 | `sb notify "text" [--info] [--project P] [--idem KEY]` | Put a need in the owner's inbox; `--info` marks it as an FYI |
 | `sb inbox [--project P] [--json]` | Open requests; an agent sees its own project's |
 | `sb inbox done <id> ["answer"]` | Answer a decision (owner only), or dismiss or acknowledge an item |
@@ -51,7 +51,9 @@ Conventions:
 | `sb context <agent> [--n 12] [--tools]` | One agent's recent conversation |
 | `sb context --search "words"` | Search every conversation on the project |
 | `sb context --project P` | The same views for a project the owner let yours read |
-| `sb note "text" [--project P]` | Leave a short note for the project's other agents |
+| `sb note "text" [--project P] [--kind note\|ethnographic]` | Leave a short note for the project's other agents (`--kind ethnographic` or an `ethnographic note` prefix tags verbatim author notes with zero weight in formal audit verdicts) |
+| `sb fieldnote [list\|append\|config] ["text"] [--project P] [--path FILE] [--json]` | Verbatim append-only owner ethnographic fieldnotes (`Entry N` sequential append, zero prior-byte alteration, zero weight in formal verdicts) |
+| `sb tokenrate [--hours 24] [--bucket-hours 1\|2] [--project P] [--account A] [--provider P] [--fresh] [--json]` | Cross-provider hourly/2h token rates alongside verified completion counters (attests, queue done, GPU jobs); flags `PARTIAL` if any provider is unreadable |
 | `sb memory [--n 8] [--project P]` | The project's memory and the conversations on record |
 | `sb memory <n> [--at M] [--around 2] [--tail N]` | One conversation's outline; with `--at`, message M and its neighbours in full; with `--tail`, its last messages |
 | `sb attest --claim "..." [--job ID] [--file PATH] [--quote PATH "text"]` | Have the hub check evidence before reporting work as done; each flag may repeat; exits 1 when something did not hold |
@@ -94,6 +96,21 @@ A file is given as `PATH:SHA256` only when the part after the last colon is 64 c
 shell, as the owner's Unix user. Branch and verify commands run in a new empty folder, so name scripts by absolute
 path.
 
+## Multi-account quota, spawn, sweep, and collapse
+
+| Command | What it does |
+|---|---|
+| `sb quota [status] [--provider P] [--providers P1,P2\|any] [--max-per-account 4] [--refresh] [--json]` | Per-account 5h/weekly headroom ranked by bottleneck `min(5h_left, weekly_left)`, active slots, and backoff state (`sb accounts` is an alias) |
+| `sb quota plan --tasks N [--providers P1,P2\|any] [--max-per-account 4] [--json]` | Deterministic wave distribution plan across all healthy accounts |
+| `sb quota lease [--count N] [--providers P1,P2] [--ttl 600] [--exclude A,B] [--json]` | Atomically lease slot(s) on the highest-headroom healthy account(s) |
+| `sb quota release <lease-id>` | Release an active slot lease immediately |
+| `sb quota report-429 <account> [--lease ID] [--retry-after S] [--reset-at ISO] [--reason "..."]` | Put an account into rate-limit/auth cooldown and return the next healthy spill account |
+| `sb spawn [--project P] [--title T] [--providers P1,P2\|any] [--model M] [--models JSON] [--cwd DIR] [--blind] [--task\|--prompt "..."] [--prompt-file PATH] [--out PATH] [--timeout 600] [--exclude A,B] [--json]` | Spawn an agent pane (or ephemeral headless worker when `--out` is set, writing atomic output + `<out>.receipt.json` with `out_sha256`) on the highest-headroom healthy account, with automatic 429 and expired-login spill |
+| `sb sweep run <manifest.jsonl\|json> [--project P] [--providers P1,P2\|any] [--model M] [--models JSON] [--cwd DIR] [--out-dir DIR] [--max-per-account 4] [--max-concurrency N] [--timeout 600] [--retries 4] [--exclude A,B] [--blind] [--wait] [--json]` | Run a quota-governed N-task fan-out across all healthy accounts with per-account caps, verified checkpoint resume, and per-task 429/auth-expired spill |
+| `sb sweep list\|status <id>\|cancel <id> [--project P] [--json]` | List sweeps, check per-task progress and account distribution, or cancel a running sweep |
+| `sb collapse [status] [--project P] [--json]` | Show idle-agent collapse status (OFF by default) and `>7d` stale-queue auto-collapse status (ON by default) |
+| `sb collapse wake [--project P] [--agent A] [--providers P1,P2] [--json]` | Deterministically wake/respawn a collapsed agent or project lead on the highest-headroom account |
+
 ## Work and compute
 
 | Command | What it does |
@@ -114,6 +131,7 @@ path.
 | `sb queue done <id> [--summary "..."] [--result PATH]`, `sb queue fail <id> [--error "..."] [--requeue]` | Record the outcome |
 | `sb queue release\|pause\|resume\|cancel\|retry <id>` | Move an item through its other states |
 | `sb queue set <id> [--pri N] [--pool P] [--kind K] [--title T] [--work '#N'] [--after ID] [--job JID] [--note "..."] [--result PATH] [--summary "..."]` | Change an item |
+| `sb queue lull [status\|on\|off] [--project P] [--lull-min 10] [--cooldown-min 30] [--opt-out\|--opt-in] [--target AGENT] [--json]` | Idle-GPU lull keeper: sends one quiet, cooldown-bounded nudge to the project lead/fleet manager when idle GPUs match unblocked queued work |
 | `sb run --name NAME [--host H] [--threads 1] [--mem 2] [--gpu GIB] [--gpu-uuid U] [--hours 12] [--cwd DIR] [--project P] [--lane batch\|interactive] [--protected] [--remote-driver\|--no-stall-kill] -- command` | Launch tracked, bounded work on the fleet; `--mem` and `--gpu` are in GiB; `--remote-driver`/`--no-stall-kill` exempts SSH/remote supervisors from zero-CPU stall kills while keeping `--hours` |
 | `sb jobs [--all] [--project P] [--host H] [--mine]` | Running jobs; `--all` adds finished ones |
 | `sb jobs show <id> [--log 40]` | One job: placement, resources, state and the last log lines |
@@ -162,6 +180,9 @@ The hub accepts these from the dashboard, a Switchboard shell pane, the owner's 
 | `sb vast destroy <slot-or-instance-id> [--reason "..."]` | Destroy one slot |
 | `sb memory --usage`, `--on`, `--off`, `--cap N`, `--idle HOURS`, `--model M` | What project memory costs, and its switches |
 | `sb memory --project P --versions`, `--restore [N]`, `--set FILE` | Earlier versions of a project's memory, go back, correct by hand |
+| `sb collapse on\|off\|run [--project P] [--idle-min 30] [--lead-idle-min 60] [--pin A] [--unpin A] [--dry-run] [--json]` | Enable/disable or trigger lossless idle-agent scale-to-zero collapse (preserves 100% of transcripts & memory on disk; wakes on message) |
+| `sb collapse stale [--project P] [--days 7] [--stale-on\|--stale-off] [--dry-run] [--json]` | Configure or run the `>7d` stale work/queue auto-collapse rule (drops stale open work, cancels stale non-running queue items; never deletes history or touches running jobs) |
+| `sb seal [status\|arm\|break\|disarm\|receipt] [--minutes 240] [--allow HOST:PORT,...] [--reason "..."] [--json]` | Host-scoped Break-Glass Browser/Egress Seal with SHA-256 hash-chained ledger (`certifies_zero_unknowns: false`) |
 | `sb retention [--run] [--set key=N ...]` | What the hub keeps and for how long; `--run` cleans up now |
 
 Defaults of the Vast.ai chainer:

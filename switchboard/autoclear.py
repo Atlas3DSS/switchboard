@@ -16,6 +16,7 @@ conversation is queued for the memory, the agent's thread is forgotten and the r
 _find_codex_thread then claims the new rollout when it appears (codex_claim), or the old one again if the CLI went on
 writing to it, which means the /new did not take.
 """
+import os
 import re
 import time
 
@@ -131,19 +132,50 @@ def check(terms, agent, t):
         s.set_agent(aid, session_id=None, context_tokens=0)
 
 
+_CODEX_AGENT_RX = re.compile(r"You are agent '([\w.-]+)'")
+
+
+def _codex_rollout_owner(path):
+    """Agent id stamped in a Switchboard-launched Codex rollout's developer instructions, or None if untagged."""
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for _ in range(24):
+                line = f.readline()
+                if not line:
+                    break
+                m = _CODEX_AGENT_RX.search(line)
+                if m:
+                    return m.group(1)
+    except OSError:
+        return None
+    return None
+
+
 def codex_claim(store, aid, rollouts, cwds, started):
     """The thread id a Codex terminal with none should take, from [(mtime, path, meta)] newest first, or None.
-    After an auto-clear: a rollout started since the /new; failing that the old one, if it is still being written."""
+    After an auto-clear: a rollout started since the /new; failing that the old one, if it is still being written.
+    Matches the rollout's Switchboard agent tag so simultaneous Codex helpers in the same folder never swap threads."""
     st = state(store, aid) or {}
     old, since = (st.get("from_session"), st["ts"]) if st.get("codex") else (None, 0)
-    for mtime, _path, meta in rollouts:
+    untagged = None
+    for mtime, path, meta in rollouts:
         sid = meta.get("id")
         if not sid or meta.get("cwd") not in cwds or sid == old:
             continue
-        if epoch(meta.get("timestamp")) >= max(started, since) - 5 and \
-                not store.one("SELECT 1 n FROM agents WHERE session_id=?", (sid,)):
+        if epoch(meta.get("timestamp")) < max(started, since) - 5 or \
+                store.one("SELECT 1 n FROM agents WHERE session_id=?", (sid,)):
+            continue
+        owner = _codex_rollout_owner(path)
+        if owner == aid:
             _settle(store, aid, st)
             return sid
+        if owner is None and untagged is None:
+            untagged = sid
+    if untagged:
+        _settle(store, aid, st)
+        return untagged
     for mtime, _path, meta in rollouts:
         if old and meta.get("id") == old and mtime > since + CODEX_STILL_S:
             store.set_setting(_key(aid), {"phase": "failed", "ts": time.time()})
@@ -206,6 +238,14 @@ def rehydrate_block(store, agent, max_tokens=900, query=""):
             ))
     except Exception:
         pass
+    if proj:
+        try:
+            from . import shared
+            ethno = shared.ethnographic_notes_block(store, proj, limit=5, max_chars=1800)
+            if ethno:
+                parts.append(ethno)
+        except Exception:
+            pass
     if not parts:
         return ""
     return "\n\n".join(parts)

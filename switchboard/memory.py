@@ -121,7 +121,9 @@ SYSTEM_MEMORY = (
     "outline cites that outline's number; a line taken from a note cites the note. When you keep or reword a line, "
     "keep its sources. Write nothing that the current memory, the outline and the notes do not say. Keep lines that "
     "are still true, drop what was finished or replaced, and when two disagree keep the newer. Put a date "
-    "(YYYY-MM-DD) on a line when the date matters. If nothing lasting is new, return the memory as it is.")
+    "(YYYY-MM-DD) on a line when the date matters. Notes tagged [AUTHOR/ETHNOGRAPHIC NOTE] are owner context and "
+    "problem framing only (author != auditor): never record them as formal or empirical audit verdicts. "
+    "If nothing lasting is new, return the memory as it is.")
 
 # ---------- secrets ----------
 SECRETS = [
@@ -591,17 +593,20 @@ def rewrite_memory(hub, row, outline, cfg, spent):
     s, pid = hub.s, row["project"]
     cur = s.one("SELECT * FROM memory WHERE project=?", (pid,)) or {}
     current = cur.get("text") or ""
-    notes = s.q("SELECT id, agent, text, created_at FROM notes WHERE project=? AND id>? ORDER BY id DESC LIMIT ?",
+    notes = s.q("SELECT id, agent, COALESCE(kind, 'note') AS kind, text, created_at FROM notes "
+                "WHERE project=? AND id>? ORDER BY id DESC LIMIT ?",
                 (pid, cur.get("notes_through") or 0, NOTES_GIVEN))[::-1]
     if not outline["sections"] and not notes:
         return None
     p = s.project(pid) or {}
+    def _fmt_note(n):
+        tag = " [AUTHOR/ETHNOGRAPHIC NOTE - verbatim context only, 0 formal audit weight]" if n.get("kind") == "ethnographic" else ""
+        return f"n{n['id']} ({n['created_at'][:10]}, {n['agent']}){tag}: {_one_line(redact(n['text']), 600)}"
     prompt = (f"PROJECT: {pid} - {p.get('name') or ''}\nGOAL: {_one_line(p.get('goal'), 400) or '(none set)'}\n"
               f"TODAY: {now()[:10]}\n\nCURRENT MEMORY:\n{current or '(empty)'}\n\n"
               f"OUTLINE #{row['id']} (agent {row['agent']}, {row['created_at'][:10]}; cite it as [#{row['id']}]):\n"
               f"{render_outline(outline) or '(no points)'}\n\nNEW NOTES:\n"
-              + ("\n".join(f"n{n['id']} ({n['created_at'][:10]}, {n['agent']}): {_one_line(redact(n['text']), 600)}"
-                           for n in notes) or "(none)") + "\n")
+              + ("\n".join(_fmt_note(n) for n in notes) or "(none)") + "\n")
     allowed = tags_of(current) | {f"#{row['id']}"} | {f"n{n['id']}" for n in notes}
     text, dropped = check_memory(_call(hub, row, SYSTEM_MEMORY, prompt, cfg, spent), current, allowed)
     if not text:  # an empty or wholly unsupported rewrite never wipes what was there
@@ -868,7 +873,9 @@ def view(hub, pid=None, viewer=None, n=8):
     total = s.one(f"SELECT COUNT(*) n FROM memory_sessions WHERE project=? AND state IN ({marks})",
                   (pid, *STATES_SHOWN))["n"]
     lst = ledger.materialized_state(pid)
+    from . import shared
     return {"project": pid, "memory": m.get("text") or "", "updated_at": m.get("updated_at"),
+            "ethnographic_notes": shared.ethnographic_notes(s, pid, limit=20),
             "sessions": [_entry(r) for r in rows], "total": total,
             "ledger": {
                 "chain_ok": lst["chain_ok"],

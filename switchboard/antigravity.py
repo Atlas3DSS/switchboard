@@ -542,7 +542,7 @@ def _run_usage(d, timeout=15):
     return buf.decode("utf-8", "replace"), False
 
 
-def subscription_usage(d=None, now=None, run=None):
+def subscription_usage(d=None, now=None, run=None, force=False):
     """What is left on the owner's Google AI subscription, read from agy itself: `agy -p "/usage"` answers without a
     model turn. -> (limits as parse_usage gives them, epoch of the reading), or (None, None) when agy gave nothing.
     One reading is kept USAGE_TTL_S, a failed one too, so the account cards never wait on agy more than once."""
@@ -552,7 +552,7 @@ def subscription_usage(d=None, now=None, run=None):
         at, got = _usage.get(h, (0, None))
         ttl = _usage_ttl.get(h, USAGE_TTL_S)
         last = _usage_last_good.get(h)
-        if h in _usage and now - at < ttl:
+        if not force and h in _usage and now - at < ttl:
             if got:
                 return (got, at)
             if last and now - last[0] < USAGE_LAST_GOOD_S:

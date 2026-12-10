@@ -986,5 +986,307 @@ def tick(hub):
 
     for proj in touched:
         _write_snapshot(hub.s, proj)
-
+    try:
+        lull_tick(hub)
+    except Exception:
+        pass
     return {"reconciled_projects": sorted(touched)}
+
+
+# ---------- Idle-GPU Lull Keeper / Auto-Nudge (owner, 2026-12-06) ----------
+LULL_SETTING_KEY = "lull_keeper"
+LULL_LAST_KEY = "lull_keeper_last"
+LULL_DEFAULTS = {
+    "enabled": True,
+    "lull_minutes": 10.0,
+    "cooldown_minutes": 30.0,
+    "opt_out": [],
+    "targets": {},
+}
+LULL_NON_GPU_KINDS = frozenset({"cpu", "doc", "docs", "review", "note"})
+LULL_MANAGER_RE = re.compile(r"(fleet|keeper|manag)", re.I)
+
+
+def lull_config(store):
+    """Return persisted Idle-GPU Lull Keeper settings merged with defaults."""
+    saved = store.setting(LULL_SETTING_KEY) or {}
+    cfg = dict(LULL_DEFAULTS)
+    if isinstance(saved, dict):
+        if "enabled" in saved:
+            cfg["enabled"] = bool(saved["enabled"])
+        if saved.get("lull_minutes") is not None:
+            cfg["lull_minutes"] = max(1.0, min(float(saved["lull_minutes"]), 24 * 60.0))
+        if saved.get("cooldown_minutes") is not None:
+            cfg["cooldown_minutes"] = max(1.0, min(float(saved["cooldown_minutes"]), 24 * 60.0))
+        if isinstance(saved.get("opt_out"), list):
+            cfg["opt_out"] = sorted({str(p).strip() for p in saved["opt_out"] if str(p).strip()})
+        if isinstance(saved.get("targets"), dict):
+            cfg["targets"] = {str(k).strip(): str(v).strip() for k, v in saved["targets"].items()
+                              if str(k).strip() and str(v).strip()}
+    return cfg
+
+
+def set_lull_config(store, b, project_scope=None):
+    """Update Lull Keeper settings. Non-maintainer callers pass project_scope to restrict edits to their own project."""
+    cfg = lull_config(store)
+    if project_scope:
+        for global_key in ("enabled", "lull_minutes", "cooldown_minutes"):
+            if b.get(global_key) is not None:
+                raise PermissionError(f"only the owner or switchboard maintainers may change {global_key}")
+    if b.get("enabled") is not None:
+        cfg["enabled"] = bool(b["enabled"])
+    if b.get("lull_minutes") is not None:
+        v = float(b["lull_minutes"])
+        if not (1.0 <= v <= 24 * 60.0):
+            raise ValueError("lull_minutes must be between 1 and 1440")
+        cfg["lull_minutes"] = v
+    if b.get("cooldown_minutes") is not None:
+        v = float(b["cooldown_minutes"])
+        if not (1.0 <= v <= 24 * 60.0):
+            raise ValueError("cooldown_minutes must be between 1 and 1440")
+        cfg["cooldown_minutes"] = v
+    opt_out = set(cfg["opt_out"])
+    if b.get("opt_out_project"):
+        pid = str(b["opt_out_project"]).strip()
+        if project_scope and pid != project_scope:
+            raise PermissionError("agents may only opt out their own project")
+        opt_out.add(pid)
+    if b.get("opt_in_project"):
+        pid = str(b["opt_in_project"]).strip()
+        if project_scope and pid != project_scope:
+            raise PermissionError("agents may only opt in their own project")
+        opt_out.discard(pid)
+    cfg["opt_out"] = sorted(opt_out)
+    targets = dict(cfg["targets"])
+    if b.get("target_project") is not None:
+        pid = str(b["target_project"]).strip()
+        if project_scope and pid != project_scope:
+            raise PermissionError("agents may only set target for their own project")
+        ag = str(b.get("target_agent") or "").strip()
+        if not ag or ag.lower() in ("auto", "clear", "none"):
+            targets.pop(pid, None)
+        else:
+            targets[pid] = ag
+    cfg["targets"] = targets
+    store.set_setting(LULL_SETTING_KEY, cfg)
+    return lull_config(store)
+
+
+def _gpu_pool_id(host_name, gpu_name):
+    """Map (host, GPU model name) to its canonical sb queue pool name (e.g. host_v100, host_pro6000, host_4090)."""
+    low = (gpu_name or "").lower()
+    if "v100" in low:
+        return f"{host_name}_v100"
+    if "6000" in low or "blackwell" in low:
+        return f"{host_name}_pro6000"
+    if "5090" in low:
+        return f"{host_name}_5090"
+    if "4090" in low:
+        return f"{host_name}_4090"
+    if "3090" in low:
+        return f"{host_name}_3090"
+    if "a100" in low:
+        return f"{host_name}_a100"
+    if "h100" in low:
+        return f"{host_name}_h100"
+    if "l40" in low:
+        return f"{host_name}_l40"
+    return f"{host_name}_gpu"
+
+
+def idle_gpu_pools(hub, cfg=None, rows=None):
+    """Return {pool_id: info} for reachable, unhalted, non-pressed GPU pools with 0 running jobs and >=1 idle GPU."""
+    from . import hosts
+    cfg = cfg or hosts.load_config()
+    halted = hosts.halted_hosts(hub, cfg)
+    if rows is None:
+        rows = {r["name"]: {"ok": r["ok"], "doc": json.loads(r["doc"]) if r["doc"] else {}}
+                for r in hub.s.q("SELECT name, doc, ok FROM hosts")}
+    running = hub.s.q("SELECT host, gpu_uuid, gpu_mib FROM jobs WHERE state IN ('running','stopping') AND gpu_mib IS NOT NULL AND gpu_mib > 0")
+    pressure = getattr(hub, "_host_pressure", None) or {}
+    skip_disp = (cfg.get("jobs") or {}).get("display_gpu") == "never"
+    grouped = {}
+    for h in cfg.get("hosts") or []:
+        name = h["name"]
+        if name in halted:
+            continue
+        if (pressure.get(name) or {}).get("tripped"):
+            continue
+        row = rows.get(name)
+        if not row or not row.get("ok") or not row.get("doc"):
+            continue
+        cap = hosts.capacity(h, row["doc"])
+        gpus = cap.get("gpus") or []
+        if not gpus:
+            continue
+        host_running = [j for j in running if j.get("host") == name]
+        running_uuids = {j["gpu_uuid"] for j in host_running if j.get("gpu_uuid")}
+        running_unpinned = any(not j.get("gpu_uuid") for j in host_running)
+        for g in gpus:
+            if skip_disp and g.get("display"):
+                continue
+            pool_id = _gpu_pool_id(name, g.get("name"))
+            entry = grouped.setdefault(pool_id, {
+                "pool": pool_id, "host": name, "total_gpus": 0, "idle_gpus": [],
+                "running_jobs": 0, "free_ram_gib": cap.get("free_ram_gib"),
+            })
+            entry["total_gpus"] += 1
+            if running_unpinned or (g.get("uuid") and g["uuid"] in running_uuids):
+                entry["running_jobs"] += 1
+                continue
+            util = g.get("util") or 0
+            tot = g.get("vram_total_mib") or 0
+            free = g.get("vram_free_mib") or 0
+            if util <= 5 and tot > 0 and free >= 0.85 * tot:
+                entry["idle_gpus"].append({
+                    "uuid": g.get("uuid"), "name": (g.get("name") or "GPU").replace("NVIDIA ", ""),
+                    "free_mib": free, "total_mib": tot,
+                })
+    return {pid: info for pid, info in grouped.items() if info["running_jobs"] == 0 and info["idle_gpus"]}
+
+
+def _lull_target(hub, project, lcfg):
+    """Choose ONE live, unpaused, non-exhausted agent on `project` (explicit target -> fleet manager -> lead)."""
+    def usable(aid):
+        if not aid:
+            return None
+        ag = hub.s.agent(aid)
+        if not ag or ag.get("gone") or ag.get("paused") or ag.get("project") != project or ag.get("provider") == "shell":
+            return None
+        if hasattr(hub, "agent_exhausted") and hub.agent_exhausted(ag):
+            return None
+        return ag["id"]
+
+    explicit = usable((lcfg.get("targets") or {}).get(project))
+    if explicit:
+        return explicit
+    agents = [a for a in hub.s.agents() if a.get("project") == project and not a.get("gone")]
+    for a in sorted(agents, key=lambda x: x["id"]):
+        if LULL_MANAGER_RE.search(f"{a['id']} {a.get('title') or ''} {a.get('role') or ''}"):
+            hit = usable(a["id"])
+            if hit:
+                return hit
+    lead = hub.lead_of(project) if hasattr(hub, "lead_of") else None
+    return usable(lead)
+
+
+def _matching_runnable(store, project, pool_id, host_name, limit=3):
+    """Top unblocked, unpaused queued items for `project` matching `pool_id`, `<host>_gpu`, or GPU-compatible `any`."""
+    host_gpu = f"{host_name}_gpu"
+    rows = store.q(
+        """SELECT * FROM project_queue
+           WHERE project=? AND state='queued' AND pool IN (?, ?, 'any')
+           ORDER BY CASE WHEN pool=? THEN 0 WHEN pool=? THEN 1 ELSE 2 END,
+                    priority ASC, soak ASC, id ASC""",
+        (project, pool_id, host_gpu, pool_id, host_gpu),
+    )
+    out = []
+    for r in rows:
+        if r["pool"] == "any" and (r.get("kind") or "").lower() in LULL_NON_GPU_KINDS:
+            continue
+        blocked, _ = _dep_status(store, r["depends_on"])
+        if blocked:
+            continue
+        out.append(r)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def lull_tick(hub, cfg=None, rows=None, now_s=None):
+    """Quietly nudge a project's fleet manager/lead when >=1 GPU pool sits idle past lull_minutes with runnable
+    queued items. Rate-limited per (project, pool), respects HALT/pause/dependencies/opt-out, never spams owner."""
+    init(hub.s)
+    now_s = time.time() if now_s is None else now_s
+    lcfg = lull_config(hub.s)
+    idle_since = hub.__dict__.setdefault("_lull_idle_since", {})
+    if not lcfg["enabled"]:
+        idle_since.clear()
+        return []
+    pools = idle_gpu_pools(hub, cfg=cfg, rows=rows)
+    for gone in [p for p in idle_since if p not in pools]:
+        idle_since.pop(gone, None)
+    for pid in pools:
+        idle_since.setdefault(pid, now_s)
+    lull_s = lcfg["lull_minutes"] * 60.0
+    cool_s = lcfg["cooldown_minutes"] * 60.0
+    opt_out = set(lcfg["opt_out"])
+    last_nudged = dict(hub.s.setting(LULL_LAST_KEY) or {})
+    from . import inbox
+    queued_projects = [r["project"] for r in hub.s.q(
+        "SELECT DISTINCT project FROM project_queue WHERE state='queued' ORDER BY project"
+    )]
+    nudges = []
+    dirty_last = False
+    for pool_id, info in sorted(pools.items()):
+        idle_for = now_s - idle_since[pool_id]
+        if idle_for < lull_s:
+            continue
+        for proj in queued_projects:
+            if proj in opt_out:
+                continue
+            prow = hub.s.project(proj)
+            if not prow or prow.get("paused") or prow.get("archived"):
+                continue
+            if inbox.dispatch_paused(hub.s, project=proj, now_s=now_s):
+                continue
+            ckey = f"{proj}:{pool_id}"
+            if now_s - float(last_nudged.get(ckey) or 0.0) < cool_s:
+                continue
+            items = _matching_runnable(hub.s, proj, pool_id, info["host"], limit=3)
+            if not items:
+                continue
+            target = _lull_target(hub, proj, lcfg)
+            if not target or inbox.dispatch_paused(hub.s, agent=target, now_s=now_s):
+                continue
+            if hub.s.one("SELECT 1 n FROM messages WHERE to_agent=? AND state='queued' AND body LIKE '[LULL KEEPER]%'",
+                         (target,)):
+                continue
+            model = info["idle_gpus"][0]["name"]
+            ram_s = f", {info['free_ram_gib']}G RAM free" if info.get("free_ram_gib") is not None else ""
+            lines = [
+                f"[LULL KEEPER] Pool `{pool_id}` on {info['host']} has {len(info['idle_gpus'])}/{info['total_gpus']} "
+                f"idle GPU(s) ({model}{ram_s}) with 0 running jobs for {int(idle_for // 60)}m.",
+                f"Top runnable items in `sb queue --project {proj}`:",
+            ]
+            for it in items:
+                lines.append(f"  - #{it['id']} [p{it['priority']} {it['pool']}] {it['title'][:90]}")
+            lines.append(f"Claim & launch when ready: `sb queue claim --pool {pool_id}` (opt out: `sb queue lull --opt-out`).")
+            bucket = int(now_s // max(60, int(cool_s)))
+            try:
+                hub.s.enqueue(target, "\n".join(lines), frm="system", idem=f"lull:{proj}:{pool_id}:{bucket}")
+                last_nudged[ckey] = now_s
+                dirty_last = True
+                nudges.append({"project": proj, "pool": pool_id, "target": target,
+                               "idle_gpus": len(info["idle_gpus"]), "items": [it["id"] for it in items]})
+            except Exception:
+                pass
+    if dirty_last:
+        # Prune stale cooldown entries older than 7 days before persisting
+        cutoff = now_s - 7 * 86400
+        hub.s.set_setting(LULL_LAST_KEY, {k: v for k, v in last_nudged.items() if float(v or 0) >= cutoff})
+    return nudges
+
+
+def lull_status(hub, cfg=None, rows=None, now_s=None):
+    """Return Lull Keeper config, currently idle GPU pools with lull age, and recent nudge timestamps."""
+    init(hub.s)
+    now_s = time.time() if now_s is None else now_s
+    lcfg = lull_config(hub.s)
+    pools = idle_gpu_pools(hub, cfg=cfg, rows=rows)
+    idle_since = getattr(hub, "_lull_idle_since", None) or {}
+    out_pools = []
+    for pool_id, info in sorted(pools.items()):
+        since = idle_since.get(pool_id)
+        age_m = round((now_s - since) / 60.0, 1) if since else 0.0
+        out_pools.append({
+            "pool": pool_id, "host": info["host"], "idle_gpus": len(info["idle_gpus"]),
+            "total_gpus": info["total_gpus"], "model": info["idle_gpus"][0]["name"],
+            "free_ram_gib": info.get("free_ram_gib"), "idle_minutes": age_m,
+            "lull_ready": bool(since and (now_s - since) >= lcfg["lull_minutes"] * 60.0),
+        })
+    return {
+        "config": lcfg,
+        "idle_pools": out_pools,
+        "last_nudged": hub.s.setting(LULL_LAST_KEY) or {},
+    }

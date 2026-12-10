@@ -45,7 +45,8 @@
                                     bare shows them. Idle Claude terminals relaunch to pick it up
   sb reads PROJECT [P2 ...]         owner: let PROJECT's agents read P2... (context + files, never write); the list
                                     replaces the old one, --none takes it back, PROJECT alone shows it
-  sb note "text"                    leave a short note for the other agents on your project
+  sb note "text" [--ethnographic]   leave a short note for the other agents on your project
+  sb fieldnote [--project P] "text" atomically append a verbatim, unclamped `## Entry N` block to ETHNOGRAPHIC_FIELDNOTES.md
   sb memory [--n 8] [--project P]   your project's running memory, each line citing its source, and the conversations
                                     on record (written by a small model when one is cleared, goes quiet or is removed)
   sb memory <n>                     the outline of conversation n: each point cites message numbers and quotes them
@@ -89,7 +90,23 @@
   sb adopt <unit|pid> --name NAME [--host H] [--threads N --mem GIB --gpu GIB]
                                     watch an existing unit as a job without relaunching it (never halted)
   sb credits [--refresh] [--n 20] [--price USD_PER_1K|off] [--agent ID --on|--off] [--json]
-                                    Antigravity extra usage credits: balance, burn rate, spend log & per-agent toggle
+                                    Antigravity extra usage credits: balance, burn rate, turns/tokens per credit & spend log
+  sb queue lull [status|on|off] [--lull-min N] [--cooldown-min N] [--opt-out|--opt-in] [--target AGENT]
+                                    idle-GPU lull keeper: nudge project fleet manager/lead when idle GPUs match queued work
+  sb quota [status|plan|lease|release|report-429] [--providers P1,P2] [--tasks N] [--count N] [--max-per-account N] [--refresh] [--json]
+                                    per-account 5h/weekly quota headroom, concurrency governor leases, & cross-account spill planner
+  sb accounts [--provider P] [--providers P1,P2] [--refresh] [--json]
+                                    alias for `sb quota status`: per-account quota headroom & governor status across all providers
+  sb spawn [--project P] [--title NAME] [--providers P1,P2] [--model M] [--cwd DIR] [--blind] [--task "..."] [--out PATH] [--timeout S] [--json]
+                                    deterministically spawn an agent pane or ephemeral worker on the highest-headroom account
+  sb sweep [run|status|list|cancel] [MANIFEST|SWEEP_ID] [--project P] [--providers P1,P2] [--max-per-account N] [--blind] [--wait] [--json]
+                                    run a quota-governed N-task fan-out across all healthy accounts with checkpoint resume & 429 spill
+  sb collapse [status|on|off|run|wake|stale] [--project P] [--agent A] [--days N] [--idle-min N] [--lead-idle-min N] [--dry-run] [--json]
+                                    lossless idle-agent auto-collapse (OFF by default) & >7d stale work/queue auto-collapse (ON by default)
+  sb tokenrate [--hours 24] [--bucket-hours 1|2] [--project P] [--account A] [--provider P] [--fresh] [--json]
+                                    cross-provider token rates + side-by-side verified progress counters
+  sb seal [status|arm|break|disarm|receipt] [--minutes N] [--allow HOST:PORT,...] [--reason "..."] [--json]
+                                    owner Break-Glass Browser/Egress Seal + SHA-256 hash-chained audit log
 """
 import argparse
 import http.client
@@ -210,6 +227,10 @@ def memory_cmd(args):
                            "or its agent is removed)")
     if res["memory"]:
         print("\n[#n] = the outline of conversation n (sb memory n), [nN] = a project note (sb context --notes 200)")
+    if res.get("ethnographic_notes"):
+        print("\nOWNER ETHNOGRAPHIC / AUTHOR NOTES (verbatim · author != auditor · 0 formal audit weight)")
+        for n in res["ethnographic_notes"]:
+            print(f"  [n{n['id']} {n['created_at'][:16]}] {n['agent']}: {n['text']}")
     if res["sessions"]:
         print(f"\nCONVERSATIONS ON RECORD (newest {len(res['sessions'])} of {res['total']}; sb memory <n> for its "
               f"outline and transcript)")
@@ -614,9 +635,50 @@ def _queue_line(it):
 
 
 def queue_cmd(args):
+    act = args.action or "list"
+    if act == "lull":
+        upd = {}
+        sub_arg = (args.arg or "").strip().lower()
+        if sub_arg == "on":
+            upd["enabled"] = True
+        elif sub_arg == "off":
+            upd["enabled"] = False
+        elif sub_arg and sub_arg != "status":
+            sys.exit("sb queue lull [status|on|off] [--lull-min N] [--cooldown-min N] [--opt-out|--opt-in] [--target AGENT]")
+        if args.lull_min is not None:
+            upd["lull_minutes"] = args.lull_min
+        if args.cooldown_min is not None:
+            upd["cooldown_minutes"] = args.cooldown_min
+        if args.opt_out or args.opt_in or args.target is not None:
+            proj = _queue_project(args)
+            if args.opt_out:
+                upd["opt_out_project"] = proj
+            if args.opt_in:
+                upd["opt_in_project"] = proj
+            if args.target is not None:
+                upd["target_project"] = proj
+                upd["target_agent"] = args.target
+        if upd:
+            call("POST", "/api/queue/lull", upd)
+        st = call("GET", "/api/queue/lull")
+        if args.json:
+            print(json.dumps(st, indent=2))
+            return 0
+        c = st["config"]
+        print(f"lull keeper: {'ON' if c['enabled'] else 'OFF'}  lull>={c['lull_minutes']:g}m  "
+              f"cooldown={c['cooldown_minutes']:g}m  opt-out={','.join(c['opt_out']) or 'none'}")
+        if c.get("targets"):
+            print("  targets: " + ", ".join(f"{k}->{v}" for k, v in sorted(c["targets"].items())))
+        if not st["idle_pools"]:
+            print("  idle GPU pools: none")
+        else:
+            for p in st["idle_pools"]:
+                flag = " [LULL READY]" if p["lull_ready"] else ""
+                print(f"  {p['pool']:<18} {p['idle_gpus']}/{p['total_gpus']} idle ({p['model']})  "
+                      f"idle={p['idle_minutes']}m{flag}")
+        return 0
     proj = _queue_project(args)
     enc_p = urllib.parse.quote(proj, safe="")
-    act = args.action or "list"
     if act == "list":
         q = {}
         if args.pool:
@@ -801,6 +863,363 @@ def queue_cmd(args):
         b["review_after"] = args.review_after
     it = call("POST", f"/api/projects/{enc_p}/queue/{iid}/{act}", b)
     print(json.dumps(it, indent=2) if args.json else _queue_line(it))
+    return 0
+
+
+def quota_cmd(args):
+    act = getattr(args, "action", None) or "status"
+    excl = [x.strip() for x in (getattr(args, "exclude", None) or "").split(",") if x.strip()]
+    provs = getattr(args, "providers", None)
+    if act == "status":
+        q = {"max_per_account": str(getattr(args, "max_per_account", 4) or 4)}
+        if getattr(args, "provider", None):
+            q["provider"] = args.provider
+        if provs:
+            q["providers"] = provs
+        if getattr(args, "refresh", False):
+            q["refresh"] = "1"
+        r = call("GET", "/api/quota?" + urllib.parse.urlencode(q))
+        if args.json:
+            print(json.dumps(r, indent=2))
+            return 0
+        rec = r["recommendation"]
+        print(f"quota: action={rec['action']}  best={rec.get('best_account') or '-'}  "
+              f"slots={rec['total_available_slots']}/{rec['total_capacity']}"
+              + (f"  backoff={rec['backoff_seconds']}s" if rec.get("backoff_seconds") else ""))
+        print(f"  {'account':<28} {'provider':<12} {'5h':>5} {'wk':>5} {'minL':>5} {'slots':>7} {'status':<20} detail")
+        for a in r["accounts"]:
+            s5 = f"{a['session_used_pct']}%" if a["session_used_pct"] is not None else "-"
+            wk = f"{a['weekly_used_pct']}%" if a["weekly_used_pct"] is not None else "-"
+            ml = f"{a['bottleneck_left_pct']}%" if a.get("bottleneck_left_pct") is not None else "-"
+            sl = f"{a['available_slots']}/{a['max_concurrency']}"
+            det = a["reason"] + (f" (wait {a['backoff_seconds']}s)" if a.get("backoff_seconds") else "")
+            print(f"  {a['name'][:28]:<28} {a['provider']:<12} {s5:>5} {wk:>5} {ml:>5} {sl:>7} {a['status']:<20} {det}")
+        print(f"  guidance: {rec['guidance']}")
+        return 0
+    if act == "plan":
+        r = call("POST", "/api/quota/plan", {
+            "tasks": args.tasks, "provider": args.provider, "providers": provs,
+            "max_per_account": args.max_per_account, "exclude": excl, "refresh": bool(args.refresh),
+        })
+        if args.json:
+            print(json.dumps(r, indent=2))
+            return 0 if r.get("ok") else 2
+        print(f"plan: {r['action']}  tasks={r['tasks']}  wave_concurrency={r['wave_concurrency']}  waves={r['waves']}")
+        for a in r.get("allocations") or []:
+            s5 = f"{a['session_used_pct']}%" if a.get("session_used_pct") is not None else "-"
+            wk = f"{a['weekly_used_pct']}%" if a.get("weekly_used_pct") is not None else "-"
+            print(f"  {a['account']:<28} ({a['provider']:<11}) tasks={a['assigned_tasks']:<4} cap={a['max_concurrency']}  "
+                  f"min_left={a['bottleneck_left_pct']}%  5h={s5}  wk={wk}  [{a['status']}]")
+        for s in r.get("skipped_accounts") or []:
+            print(f"  SKIP {s['account']}: {s['status']} ({s['reason']})")
+        print(f"  guidance: {r['guidance']}")
+        return 0 if r.get("ok") else 2
+    if act == "lease":
+        r = call("POST", "/api/quota/lease", {
+            "provider": args.provider, "providers": provs, "count": args.count,
+            "max_per_account": args.max_per_account, "ttl_s": args.ttl, "exclude": excl, "from": me(),
+        })
+        if args.json:
+            print(json.dumps(r, indent=2))
+            return 0 if r.get("ok") else 2
+        if r.get("ok"):
+            for l in r["leases"]:
+                print(f"leased {l['lease_id']}  account={l['account']} ({l['provider']})  min_left={l['bottleneck_left_pct']}%  "
+                      f"expires={l['expires_at']}")
+            return 0
+        print(f"{r['action']} (backoff={r['backoff_seconds']}s): {r['guidance']}")
+        return 2
+    if act == "release":
+        if not args.target:
+            sys.exit("sb quota release <lease_id>")
+        r = call("POST", "/api/quota/release", {"lease_id": args.target})
+        print(json.dumps(r, indent=2) if args.json else f"released={r['released']} lease={r['lease_id']} account={r.get('account') or '-'}")
+        return 0
+    if act == "report-429":
+        if not args.target:
+            sys.exit("sb quota report-429 <account> [--lease ID] [--retry-after S]")
+        r = call("POST", "/api/quota/report-429", {
+            "account": args.target, "lease_id": args.lease, "retry_after_s": args.retry_after,
+            "reset_at": args.reset_at, "providers": provs, "reason": args.reason or "HTTP 429 RESOURCE_EXHAUSTED",
+        })
+        if args.json:
+            print(json.dumps(r, indent=2))
+            return 0
+        rec = r["recommendation"]
+        print(f"429 recorded for {r['account']}: backoff={r['backoff_seconds']}s (until {r['backoff_until']})  "
+              f"next_best={rec.get('best_account') or '-'}  action={rec['action']}")
+        return 0
+    sys.exit("sb quota [status|plan|lease|release|report-429]")
+
+
+def spawn_cmd(args):
+    proj = _queue_project(args)
+    body = {
+        "project": proj, "title": args.title, "providers": args.providers or args.provider,
+        "model": args.model, "cwd": args.cwd, "blind": bool(args.blind),
+        "task": args.task, "prompt_file": args.prompt_file, "out": args.out,
+        "timeout_s": args.timeout, "max_per_account": args.max_per_account,
+        "exclude": [x.strip() for x in (args.exclude or "").split(",") if x.strip()],
+        "from": me(),
+    }
+    if args.models:
+        body["models"] = json.loads(args.models)
+    http_timeout = max(60, int(args.timeout or 600) + 60) if args.out else 60
+    r = call("POST", "/api/spawn", body, retries=0, timeout=http_timeout)
+    if args.json:
+        print(json.dumps(r, indent=2))
+        return 0 if r.get("ok") else 2
+    if not r.get("ok"):
+        print(f"spawn blocked ({r.get('action')}): {r.get('guidance') or (r.get('receipt') or {}).get('error')}")
+        return 2
+    if r.get("mode") == "ephemeral":
+        rec = r["receipt"]
+        print(f"ephemeral {rec['task_id']} done on {rec['account']} ({rec['provider']}) -> {rec.get('out_path')} "
+              f"({rec['bytes']}B, sha256={(rec.get('out_sha256') or '')[:12]})")
+    else:
+        a = r["agent"]
+        print(f"spawned {a['id']} on {r['chosen_account']} ({r['chosen_provider']}, min_left={r['bottleneck_left_pct']}%"
+              + (", blind=ON" if r.get("blind") else "") + ")")
+    return 0
+
+
+def sweep_cmd(args):
+    act = args.action or "list"
+    if act == "list":
+        q = f"?project={urllib.parse.quote(args.project)}" if args.project else ""
+        r = call("GET", "/api/sweeps" + q)
+        if args.json:
+            print(json.dumps(r, indent=2))
+            return 0
+        for s in r.get("sweeps") or []:
+            c = s["counts"]
+            print(f"{s['id']:<24} {s['state']:<22} {s['project']:<14} total={s['total']} "
+                  f"done={c.get('done',0)} skip={c.get('skipped_checkpoint',0)} run={c.get('running',0)} fail={c.get('failed',0)}")
+        if not r.get("sweeps"):
+            print("no sweeps")
+        return 0
+    if act == "status":
+        if not args.target:
+            sys.exit("sb sweep status <sweep_id>")
+        r = call("GET", f"/api/sweeps/{urllib.parse.quote(args.target)}")
+        if args.json:
+            print(json.dumps(r, indent=2))
+            return 0
+        c = r["counts"]
+        print(f"{r['id']}  state={r['state']}  project={r['project']}  total={r['total']}  "
+              f"done={c.get('done',0)} skip={c.get('skipped_checkpoint',0)} run={c.get('running',0)} "
+              f"pend={c.get('pending',0)} fail={c.get('failed',0)}")
+        if r.get("by_account"):
+            print("  by_account: " + ", ".join(f"{k}={v}" for k, v in sorted(r["by_account"].items())))
+        return 0
+    if act == "cancel":
+        if not args.target:
+            sys.exit("sb sweep cancel <sweep_id>")
+        r = call("POST", f"/api/sweeps/{urllib.parse.quote(args.target)}/cancel", {})
+        print(json.dumps(r, indent=2) if args.json else f"{r['id']}: cancel requested (state={r['state']})")
+        return 0
+    if act == "run":
+        if not args.target:
+            sys.exit("sb sweep run <manifest.jsonl|manifest.json>")
+        proj = _queue_project(args)
+        body = {
+            "project": proj, "manifest": os.path.abspath(args.target),
+            "providers": args.providers or args.provider, "model": args.model,
+            "cwd": args.cwd, "out_dir": args.out_dir, "timeout_s": args.timeout,
+            "max_per_account": args.max_per_account, "max_concurrency": args.max_concurrency,
+            "retries": args.retries, "blind": bool(args.blind), "from": me(),
+            "exclude": [x.strip() for x in (args.exclude or "").split(",") if x.strip()],
+        }
+        if args.models:
+            body["models"] = json.loads(args.models)
+        r = call("POST", "/api/sweeps", body)
+        if not args.wait:
+            if args.json:
+                print(json.dumps(r, indent=2))
+            else:
+                print(f"started {r['id']} ({r['total']} tasks across {','.join(r['providers'])}; cap={r['max_per_account']}/acct)")
+            return 0
+        sid = r["id"]
+        while r["state"] == "running":
+            time.sleep(2)
+            r = call("GET", f"/api/sweeps/{urllib.parse.quote(sid)}")
+        if args.json:
+            print(json.dumps(r, indent=2))
+        else:
+            c = r["counts"]
+            print(f"{r['id']} {r['state']}: done={c.get('done',0)} skip={c.get('skipped_checkpoint',0)} fail={c.get('failed',0)} "
+                  f"accounts={r.get('by_account')}")
+        return 0 if r["state"] == "done" else 1
+    sys.exit("sb sweep [run|status|list|cancel]")
+
+
+def collapse_cmd(args):
+    act = args.action or "status"
+    if act == "status":
+        q = f"?project={urllib.parse.quote(args.project)}" if args.project else ""
+        r = call("GET", "/api/collapse" + q)
+    elif act == "wake":
+        body = {"project": args.project, "agent": args.agent, "providers": args.providers, "from": me()}
+        if not body["project"] and not body["agent"]:
+            body["project"] = _queue_project(args)
+        r = call("POST", "/api/collapse/wake", body)
+        if args.json:
+            print(json.dumps(r, indent=2))
+            return 0
+        a = r["agent"]
+        print(f"woken {a['id']} on {r['chosen_account']} ({r['chosen_provider']}, min_left={r['bottleneck_left_pct']}%, resumed={r['resumed']})")
+        return 0
+    elif act == "stale":
+        if args.dry_run:
+            qs = []
+            if args.project:
+                qs.append(f"project={urllib.parse.quote(args.project)}")
+            if args.days is not None:
+                qs.append(f"days={args.days:g}")
+            r = call("GET", "/api/collapse/stale" + ("?" + "&".join(qs) if qs else ""))
+            res = r.get("preview", r)
+        else:
+            body = {"project": args.project, "dry_run": False, "run": True}
+            if args.days is not None:
+                body["days"] = args.days
+                body["stale_days"] = args.days
+            if args.stale_on:
+                body["enabled"] = True
+            elif args.stale_off:
+                body["enabled"] = False
+            res = call("POST", "/api/collapse/stale", body)
+            r = res
+        if args.json:
+            print(json.dumps(r, indent=2))
+            return 0
+        print(f"stale-queue collapse ({'DRY-RUN' if res.get('dry_run') else 'LIVE'}, >{res.get('stale_days', 7):g}d): "
+              f"dropped_work={len(res.get('dropped_work', []))} cancelled_queue={len(res.get('cancelled_queue', []))}")
+        bef, aft = res.get("before", {}), res.get("after", {})
+        print(f"  open work: {bef.get('work', 0)} -> {aft.get('work', 0)}  "
+              f"active queue: {bef.get('queue', 0)} -> {aft.get('queue', 0)} (running preserved: {aft.get('queue_running', 0)})")
+        return 0
+    else:
+        body = {"project": args.project, "dry_run": bool(args.dry_run)}
+        if act == "on":
+            body["enabled"] = True
+        elif act == "off":
+            body["enabled"] = False
+        elif act == "run":
+            body["run"] = True
+        if args.idle_min is not None:
+            body["idle_minutes"] = args.idle_min
+        if args.lead_idle_min is not None:
+            body["lead_idle_minutes"] = args.lead_idle_min
+        if args.pin:
+            body["pin"] = args.pin
+        if args.unpin:
+            body["unpin"] = args.unpin
+        r = call("POST", "/api/collapse", body)
+    if args.json:
+        print(json.dumps(r, indent=2))
+        return 0
+    if "collapsed" in r and "config" not in r:
+        print(f"collapse ({'DRY-RUN' if r.get('dry_run') else 'LIVE'}): candidates={len(r['candidates'])} collapsed={len(r['collapsed'])}")
+        for c in r["candidates"]:
+            print(f"  {c['id']:<24} {c['project']:<14} {'LEAD' if c['is_lead'] else 'agent':<6} idle={c['idle_minutes']}m")
+        return 0
+    c = r["config"]
+    sc = r.get("stale_queue") or {}
+    print(f"idle-collapse: {'ON' if c['enabled'] else 'OFF'}  idle>={c['idle_minutes']:g}m  "
+          f"lead_idle>={c['lead_idle_minutes']:g}m  pinned={','.join(c['pinned']) or 'none'}")
+    print(f"  candidates now: {len(r['candidates'])}  archived/wakeable: {len(r['collapsed'])}")
+    if sc:
+        print(f"stale-queue auto-collapse: {'ON' if sc.get('enabled') else 'OFF'}  threshold>{sc.get('stale_days', 7):g}d (preserves --all history & running jobs)")
+    return 0
+
+
+def _fmt_tok(n):
+    n = int(n or 0)
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}k"
+    return str(n)
+
+
+def tokenrate_cmd(args):
+    q = {"hours": str(args.hours), "bucket_hours": str(args.bucket_hours)}
+    if args.project:
+        q["project"] = args.project
+    if args.account:
+        q["account"] = args.account
+    if args.provider:
+        q["provider"] = args.provider
+    if args.fresh:
+        q["fresh"] = "1"
+    r = call("GET", "/api/tokenrate?" + urllib.parse.urlencode(q))
+    if args.json:
+        print(json.dumps(r, indent=2))
+        return 0
+    w = r["window"]
+    t = r["totals"]
+    cov = r["coverage_status"]
+    cov_note = (" (" + "; ".join(r["partial_reasons"]) + ")") if r.get("partial_reasons") else ""
+    print(f"tokenrate: last {w['hours']}h ({w['bucket_hours']}h buckets)  COVERAGE: {cov}{cov_note}")
+    prov_bits = []
+    for p, c in r["provider_coverage"].items():
+        prov_bits.append(f"{p}={c['status']}({c['accounts_readable']}/{c['accounts_configured']}acct,{c['files_scanned']}f)")
+    print("  providers: " + "  ".join(prov_bits))
+    print(f"  totals:    out={_fmt_tok(t['output_tokens'])}  uncached_in={_fmt_tok(t['uncached_input_tokens'])}  "
+          f"steps={t['steps']}  out/step={t['output_tokens_per_step']:.1f}  |  "
+          f"attests={t['attest_receipts']}  q_done={t['queue_done']}  gpu_done={t['gpu_jobs_done']}")
+    print("\nWindows:")
+    print(f"  {'window (UTC)':<18} {'out_tok':>9} {'unc_in':>9} {'steps':>6} {'out/stp':>8} | {'att':>4} {'qdn':>4} {'gpu':>4}")
+    for b in r["buckets"]:
+        print(f"  {b['label']:<18} {_fmt_tok(b['output_tokens']):>9} {_fmt_tok(b['uncached_input_tokens']):>9} "
+              f"{b['steps']:>6} {b['output_tokens_per_step']:>8.1f} | "
+              f"{b['attest_receipts']:>4} {b['queue_done']:>4} {b['gpu_jobs_done']:>4}")
+    if r["by_project"]:
+        print("\nBy project (tokens | verified progress):")
+        print(f"  {'project':<22} {'out_tok':>9} {'unc_in':>9} {'steps':>6} {'out/stp':>8} | {'att':>4} {'qdn':>4} {'gpu':>4}")
+        for p in r["by_project"]:
+            print(f"  {p['project'][:22]:<22} {_fmt_tok(p['output_tokens']):>9} {_fmt_tok(p['uncached_input_tokens']):>9} "
+                  f"{p['steps']:>6} {p['output_tokens_per_step']:>8.1f} | "
+                  f"{p['attest_receipts']:>4} {p['queue_done']:>4} {p['gpu_jobs_done']:>4}")
+    if r["by_account"]:
+        print("\nBy account:")
+        print(f"  {'account':<28} {'provider':<12} {'out_tok':>9} {'unc_in':>9} {'steps':>6} {'out/stp':>8}")
+        for a in r["by_account"]:
+            print(f"  {a['account'][:28]:<28} {a['provider']:<12} {_fmt_tok(a['output_tokens']):>9} "
+                  f"{_fmt_tok(a['uncached_input_tokens']):>9} {a['steps']:>6} {a['output_tokens_per_step']:>8.1f}")
+    return 0
+
+
+def seal_cmd(args):
+    act = args.action or "status"
+    if act == "status":
+        r = call("GET", "/api/seal")
+    elif act == "receipt":
+        q = f"?seal_id={urllib.parse.quote(args.seal_id)}" if args.seal_id else ""
+        r = call("GET", "/api/seal/receipt" + q)
+    elif act == "arm":
+        body = {"ttl_minutes": args.minutes, "note": args.reason or ""}
+        if args.allow:
+            body["allowlist"] = [x.strip() for x in args.allow.split(",") if x.strip()]
+        r = call("POST", "/api/seal/arm", body)
+    elif act == "break":
+        r = call("POST", "/api/seal/break", {"reason": args.reason or "owner cli break-glass", "source": "sb-cli"})
+    elif act in ("disarm", "release"):
+        r = call("POST", "/api/seal/disarm", {"reason": args.reason or "blind window completed"})
+    else:
+        sys.exit("sb seal [status|arm|break|disarm|receipt]")
+    if args.json:
+        print(json.dumps(r, indent=2))
+        return 0
+    if act == "receipt":
+        print(f"seal {r.get('seal_id')}  intact={r['intact']}  broken={r['broken']}  "
+              f"tamper={r['tamper_detected']}  witnesses={r['witness_samples']}  "
+              f"chain_valid={r['chain']['valid']}  certifies_zero_unknowns={r['certifies_zero_unknowns']}")
+        return 0
+    st = r.get("status") if isinstance(r, dict) and "status" in r else r
+    print(f"seal: {st['state'].upper()}  id={st.get('seal_id') or '-'}  "
+          f"expires={st.get('expires_at') or '-'}  witnesses={st['witness_count']}  "
+          f"mismatches={st['mismatch_count']}  chain_len={st['chain_len']} valid={st['chain']['valid']}")
     return 0
 
 
@@ -1306,6 +1725,7 @@ def main():
     d.add_argument("task")
     d.add_argument("--cwd")
     d.add_argument("--title")
+    d.add_argument("--provider")
     d.add_argument("--model")
     d.add_argument("--idem")
     ss = sub.add_parser("sessions")
@@ -1328,6 +1748,7 @@ def main():
     hp.add_argument("task")
     hp.add_argument("--minutes", type=int, default=10)
     hp.add_argument("--model")
+    hp.add_argument("--blind", action="store_true", help="open helper under Blind Curtain (masks PTY/transcript in dashboard)")
     sub.add_parser("helpers")
     sa = sub.add_parser("subagents")
     sa.add_argument("--model")
@@ -1393,6 +1814,17 @@ def main():
     no = sub.add_parser("note")
     no.add_argument("text")
     no.add_argument("--project")
+    no.add_argument("--ethnographic", action="store_true",
+                    help="tag as owner/author ethnographic note (preserved verbatim, 0 formal audit weight)")
+    no.add_argument("--kind", choices=["note", "ethnographic"],
+                    help="explicit note kind (auto-detected from 'ethnographic note' prefix if omitted)")
+    fn = sub.add_parser("fieldnote", help="atomically append verbatim unclamped ## Entry N to ETHNOGRAPHIC_FIELDNOTES.md")
+    fn.add_argument("text", nargs="?", help="verbatim fieldnote text (or '-' / omitted to read stdin)")
+    fn.add_argument("--project")
+    fn.add_argument("--title", help="optional short heading suffix on ## Entry N")
+    fn.add_argument("--set-path", dest="set_path", help="configure this project's ETHNOGRAPHIC_FIELDNOTES.md path")
+    fn.add_argument("--status", action="store_true", help="show configured path and last Entry number")
+    fn.add_argument("--json", action="store_true")
     sm = sub.add_parser("summon")
     sm.add_argument("agent")
     sm.add_argument("task")
@@ -1417,10 +1849,10 @@ def main():
     br = sub.add_parser("brief")
     br.add_argument("--hours", type=float, default=24)
     br.add_argument("--json", action="store_true")
-    wk = sub.add_parser("work")
+    wk = sub.add_parser("work", help="owner master work queue (use concise plain-English titles + binary done condition via --check/--detail; untouched >7d auto-collapses to dropped)")
     wk.add_argument("action", nargs="?", default="list",
                     choices=["list", "add", "done", "start", "block", "drop", "set", "rm", "show"])
-    wk.add_argument("arg", nargs="?", help="the title (add) or the item number")
+    wk.add_argument("arg", nargs="?", help="concise plain-English title + binary done condition (add), or item number")
     wk.add_argument("--project")
     wk.add_argument("--agent")
     wk.add_argument("--pri", type=int)
@@ -1440,11 +1872,11 @@ def main():
     orp.add_argument("--prompt", action="store_true", help="owner: surface one batched ask-modal review prompt if due")
     orp.add_argument("--force", action="store_true", help="with --prompt: bypass cooldown when items are due")
     orp.add_argument("--json", action="store_true")
-    qu = sub.add_parser("queue", help="canonical per-project compute/work queue")
+    qu = sub.add_parser("queue", help="canonical per-project compute/work queue (concise plain-English titles + binary done criteria; non-running untouched >7d auto-collapses to cancelled)")
     qu.add_argument("action", nargs="?", default="list",
                     choices=["list", "add", "show", "next", "claim", "start", "heartbeat",
-                             "done", "fail", "release", "pause", "resume", "cancel", "retry", "set", "rm"])
-    qu.add_argument("arg", nargs="?", help="title (for add) or queue item id")
+                             "done", "fail", "release", "pause", "resume", "cancel", "retry", "set", "rm", "lull"])
+    qu.add_argument("arg", nargs="?", help="title (for add), queue item id, or status|on|off (for lull)")
     qu.add_argument("--project", help="project id (defaults to caller's own project)")
     qu.add_argument("--pool", help="target pool (e.g. gpu, cpu, vast, any)")
     qu.add_argument("--state", help="filter state (active, queued, claimed, running, blocked, paused, done, failed, cancelled)")
@@ -1477,6 +1909,11 @@ def main():
     qu.add_argument("--requeue", action="store_true", help="on fail, return to queued if attempts < max_attempts")
     qu.add_argument("--note")
     qu.add_argument("--review-after", help="review clock for parked/paused items (e.g. 7d, 14d, 2w, YYYY-MM-DD, or clear)")
+    qu.add_argument("--lull-min", type=float, default=None, help="lull keeper idle threshold in minutes (default 10)")
+    qu.add_argument("--cooldown-min", type=float, default=None, help="lull keeper nudge cooldown in minutes (default 30)")
+    qu.add_argument("--opt-out", action="store_true", help="opt project out of Idle-GPU Lull Keeper nudges")
+    qu.add_argument("--opt-in", action="store_true", help="opt project back into Idle-GPU Lull Keeper nudges")
+    qu.add_argument("--target", default=None, help="set per-project lull nudge target agent (or 'auto')")
     qu.add_argument("--all", action="store_true")
     qu.add_argument("--json", action="store_true")
     fl = sub.add_parser("fleet")
@@ -1559,6 +1996,91 @@ def main():
     ap_cmd.add_argument("--n", type=int, default=20)
     ap_cmd.add_argument("--project")
     ap_cmd.add_argument("--json", action="store_true")
+    qt = sub.add_parser("quota", help="per-account quota headroom, concurrency governor leases, & cross-account spill planner")
+    qt.add_argument("action", nargs="?", default="status", choices=["status", "plan", "lease", "release", "report-429"])
+    qt.add_argument("target", nargs="?", help="lease_id (for release) or account name (for report-429)")
+    qt.add_argument("--provider", choices=["antigravity", "codex", "claude", "hermes", "atlas-ingine"])
+    qt.add_argument("--providers", help="comma-separated provider pool (e.g. antigravity,claude,codex or any)")
+    qt.add_argument("--tasks", type=int, default=1, help="number of fan-out tasks for `plan`")
+    qt.add_argument("--count", type=int, default=1, help="number of concurrent slots to lease")
+    qt.add_argument("--max-per-account", type=int, default=4, help="base max concurrent workers per healthy account (default 4)")
+    qt.add_argument("--ttl", type=int, default=600, help="lease TTL in seconds (default 600)")
+    qt.add_argument("--exclude", help="comma-separated account names to exclude")
+    qt.add_argument("--lease", help="failed lease_id to release alongside report-429")
+    qt.add_argument("--retry-after", type=float, help="explicit backoff seconds for report-429")
+    qt.add_argument("--reset-at", help="ISO reset timestamp for report-429")
+    qt.add_argument("--reason", help="optional reason for report-429")
+    qt.add_argument("--refresh", action="store_true", help="force live agy -p '/usage' refresh before reading")
+    qt.add_argument("--json", action="store_true")
+    ac = sub.add_parser("accounts", help="alias for `sb quota status`: per-account quota headroom across all providers")
+    ac.add_argument("--provider", choices=["antigravity", "codex", "claude", "hermes", "atlas-ingine"])
+    ac.add_argument("--providers", help="comma-separated provider pool (e.g. antigravity,claude,codex or any)")
+    ac.add_argument("--max-per-account", type=int, default=4)
+    ac.add_argument("--refresh", action="store_true")
+    ac.add_argument("--json", action="store_true")
+    sp = sub.add_parser("spawn", help="deterministically spawn an agent pane or ephemeral worker on the highest-headroom account")
+    sp.add_argument("--project")
+    sp.add_argument("--title")
+    sp.add_argument("--provider", choices=["antigravity", "codex", "claude"])
+    sp.add_argument("--providers", help="comma-separated provider pool (e.g. antigravity,claude,codex or any)")
+    sp.add_argument("--model")
+    sp.add_argument("--models", help="JSON map of provider->model overrides")
+    sp.add_argument("--cwd")
+    sp.add_argument("--blind", action="store_true", help="open spawned pane under Blind Curtain")
+    sp.add_argument("--task", "--prompt", dest="task", help="initial task/prompt")
+    sp.add_argument("--prompt-file", help="read prompt from file (for --out ephemeral mode)")
+    sp.add_argument("--out", help="write ephemeral headless output + .receipt.json here (auto-collapses on exit)")
+    sp.add_argument("--timeout", type=int, default=600)
+    sp.add_argument("--max-per-account", type=int, default=4)
+    sp.add_argument("--exclude", help="comma-separated accounts to exclude")
+    sp.add_argument("--json", action="store_true")
+    sw = sub.add_parser("sweep", help="quota-governed N-task fan-out across all healthy accounts with checkpoint resume & 429 spill")
+    sw.add_argument("action", nargs="?", default="list", choices=["run", "status", "list", "cancel"])
+    sw.add_argument("target", nargs="?", help="manifest path (for run) or sweep_id (for status/cancel)")
+    sw.add_argument("--project")
+    sw.add_argument("--provider", choices=["antigravity", "codex", "claude"])
+    sw.add_argument("--providers", help="comma-separated provider pool (e.g. antigravity,claude,codex or any)")
+    sw.add_argument("--model")
+    sw.add_argument("--models", help="JSON map of provider->model overrides")
+    sw.add_argument("--cwd")
+    sw.add_argument("--out-dir", help="default output directory for tasks omitting `out`")
+    sw.add_argument("--max-per-account", type=int, default=4)
+    sw.add_argument("--max-concurrency", type=int)
+    sw.add_argument("--timeout", type=int, default=600)
+    sw.add_argument("--retries", type=int, default=4)
+    sw.add_argument("--exclude", help="comma-separated accounts to exclude")
+    sw.add_argument("--blind", action="store_true")
+    sw.add_argument("--wait", action="store_true", help="block until sweep finishes")
+    sw.add_argument("--json", action="store_true")
+    co = sub.add_parser("collapse", help="lossless idle-agent auto-collapse & >7d stale work/queue auto-collapse")
+    co.add_argument("action", nargs="?", default="status", choices=["status", "on", "off", "run", "wake", "stale"])
+    co.add_argument("--project")
+    co.add_argument("--agent", help="specific archived agent id to wake")
+    co.add_argument("--providers", help="provider pool for wake")
+    co.add_argument("--days", type=float, help="stale threshold in days for `collapse stale` (default 7)")
+    co.add_argument("--stale-on", action="store_true", help="enable automatic >Nd stale-queue collapse")
+    co.add_argument("--stale-off", action="store_true", help="disable automatic >Nd stale-queue collapse")
+    co.add_argument("--idle-min", type=float)
+    co.add_argument("--lead-idle-min", type=float)
+    co.add_argument("--pin", help="pin an agent id from auto-collapse")
+    co.add_argument("--unpin", help="unpin an agent id")
+    co.add_argument("--dry-run", action="store_true")
+    co.add_argument("--json", action="store_true")
+    tr = sub.add_parser("tokenrate", help="cross-provider token rates + coupled verified-progress counters")
+    tr.add_argument("--hours", type=int, default=24, help="lookback window in hours (default 24, max 168)")
+    tr.add_argument("--bucket-hours", type=int, default=2, help="bucket width in hours: 1 or 2 (default 2)")
+    tr.add_argument("--project", help="filter to one project")
+    tr.add_argument("--account", help="filter to one account")
+    tr.add_argument("--provider", choices=["antigravity", "codex", "claude"], help="filter to one provider")
+    tr.add_argument("--fresh", action="store_true", help="bypass 15s cache and re-scan transcripts now")
+    tr.add_argument("--json", action="store_true")
+    sl = sub.add_parser("seal", help="owner Break-Glass Browser / Egress Seal + SHA-256 audit log")
+    sl.add_argument("action", nargs="?", default="status", choices=["status", "arm", "break", "disarm", "release", "receipt"])
+    sl.add_argument("--minutes", type=int, default=240, help="bounded TTL in minutes when arming (default 240)")
+    sl.add_argument("--allow", help="comma-separated extra host:port or origin allowlist entries")
+    sl.add_argument("--reason", help="note / reason recorded in the SHA-256 ledger")
+    sl.add_argument("--seal-id", help="specific seal_id for receipt")
+    sl.add_argument("--json", action="store_true")
     vs = sub.add_parser("vast", help="owner-toggleable Vast.ai 6-slot chainer (sb queue --pool vast)")
     vs.add_argument("action", nargs="?", default="status", choices=["status", "on", "off", "config", "destroy", "tick"])
     vs.add_argument("target", nargs="?", help="slot number or Vast instance id (for destroy)")
@@ -1745,8 +2267,8 @@ def main():
             return 2
     elif args.cmd == "dispatch":
         res = call("POST", "/api/dispatch", {"project": args.project, "task": args.task, "cwd": args.cwd,
-                                             "title": args.title, "model": args.model, "from": me(),
-                                             "idem": args.idem or str(uuid.uuid4())})
+                                             "title": args.title, "provider": args.provider, "model": args.model,
+                                             "from": me(), "idem": args.idem or str(uuid.uuid4())})
         a = res["agent"]
         print(f"{a['id']} on {a['project']} ({a['model']}, {a['account']})"
               f"{' (already dispatched — not started again)' if res['duplicate'] else ''}")
@@ -1776,7 +2298,8 @@ def main():
         print(f"{a['id']}: {how} (model {b.get('model') or a['model'] or 'default'}); "
               f"open: [[open:{a['project']}/{a['id']}]]")
     elif args.cmd == "helper":
-        r = call("POST", "/api/helpers", {"task": args.task, "minutes": args.minutes, "model": args.model, "from": me()})
+        r = call("POST", "/api/helpers", {"task": args.task, "minutes": args.minutes, "model": args.model,
+                                          "blind": bool(args.blind), "from": me()})
         print(f"helper {r['helper']} ({r['model']}) until {r['deadline']}; its result comes back to you as a message")
     elif args.cmd == "helpers":
         for h in call("GET", f"/api/helpers?parent={urllib.parse.quote(me())}")["helpers"]:
@@ -1865,7 +2388,15 @@ def main():
             older = (res.get("notes_total") or 0) - len(res["notes"])
             print("\nNOTES" + (f" (the newest {len(res['notes'])}; {older} older: sb context --notes N)" if older > 0 else ""))
             for n in res["notes"]:
-                print(f"  [{n['created_at'][:16]}] {n['agent']}: {n['text']}")
+                tag = " [ETHNOGRAPHIC · author note · 0 audit weight]" if (n.get("kind") or "note") == "ethnographic" else ""
+                print(f"  [n{n['id']} {n['created_at'][:16]}] {n['agent']}{tag}: {n['text']}")
+        ethno = res.get("ethnographic_notes") or []
+        shown_ids = {n["id"] for n in res["notes"]}
+        extra_ethno = [n for n in ethno if n["id"] not in shown_ids]
+        if extra_ethno:
+            print("\nOWNER ETHNOGRAPHIC / AUTHOR NOTES (verbatim · author != auditor · 0 formal audit weight)")
+            for n in extra_ethno:
+                print(f"  [n{n['id']} {n['created_at'][:16]}] {n['agent']}: {n['text']}")
         mem = res.get("memory")
         if mem:
             print(f"\nMEMORY: {mem['sessions']} ended conversation{'' if mem['sessions'] == 1 else 's'} on record"
@@ -1946,8 +2477,42 @@ def main():
         print("     folders " + ", ".join(f"{k} {d['files']} files {d['bytes'] / 1e6:.1f} MB"
                                            for k, d in v["sizes"]["folders"].items()))
     elif args.cmd == "note":
-        call("POST", "/api/notes", {"text": args.text, "from": me(), "project": args.project})
-        print("noted for the project's agents")
+        payload = {"text": args.text, "from": me(), "project": args.project}
+        if args.ethnographic:
+            payload["kind"] = "ethnographic"
+        elif args.kind:
+            payload["kind"] = args.kind
+        res = call("POST", "/api/notes", payload)
+        last = (res.get("notes") or [None])[-1]
+        if last and last.get("kind") == "ethnographic":
+            print(f"noted [n{last['id']}] as ethnographic/author note (verbatim, 0 formal audit weight)")
+        else:
+            print("noted for the project's agents")
+    elif args.cmd == "fieldnote":
+        if args.status:
+            q = {"from": me()}
+            if args.project:
+                q["project"] = args.project
+            r = call("GET", "/api/fieldnotes?" + urllib.parse.urlencode(q))
+            if args.json:
+                print(json.dumps(r, indent=2))
+            else:
+                print(f"{r['project']}: {r['path']}  (exists={r['exists']}, last_entry={r['last_entry']}, {r['bytes']}B)")
+            return 0
+        if args.set_path:
+            r = call("POST", "/api/fieldnotes", {"project": args.project, "set_path": args.set_path, "from": me()})
+            print(json.dumps(r, indent=2) if args.json else f"{r['project']}: fieldnotes path set to {r['path']} (last_entry={r['last_entry']})")
+            return 0
+        text = args.text
+        if text is None or text == "-":
+            if sys.stdin.isatty():
+                sys.exit("sb fieldnote: provide text or pipe on stdin")
+            text = sys.stdin.read()
+        r = call("POST", "/api/fieldnotes", {"project": args.project, "text": text, "title": args.title, "from": me()})
+        if args.json:
+            print(json.dumps(r, indent=2))
+        else:
+            print(f"Entry {r['entry']} appended to {r['path']} ({r['bytes_written']}B, sha256={r['sha256'][:12]})")
     elif args.cmd == "summon":
         res = call("POST", "/api/summon", {"beside": args.agent, "task": args.task, "fork": args.fork,
                                            "model": args.model, "title": args.title, "from": me(),
@@ -2001,6 +2566,18 @@ def main():
         return chain_cmd(args)
     elif args.cmd == "autopilot":
         return autopilot_cmd(args)
+    elif args.cmd in ("quota", "accounts"):
+        return quota_cmd(args)
+    elif args.cmd == "spawn":
+        return spawn_cmd(args)
+    elif args.cmd == "sweep":
+        return sweep_cmd(args)
+    elif args.cmd == "collapse":
+        return collapse_cmd(args)
+    elif args.cmd == "tokenrate":
+        return tokenrate_cmd(args)
+    elif args.cmd == "seal":
+        return seal_cmd(args)
     elif args.cmd == "vast":
         return vast_cmd(args)
     elif args.cmd == "adopt":

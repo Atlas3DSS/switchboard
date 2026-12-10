@@ -16,7 +16,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import accounts, autoclear, autopilot, barrier, boardwatch, branches, chains, claims, config, credits, discovery, exhausted, fleet, ghost, handoff, helpers, hosts, inbox, ingine, insights, jobs, kill, leasedecay, ledger, memory, nodes, omni, orphans, queues, rewind, team, terminals, trace, vast, phone, retention, sessions, shared, sources, transcript, ws
+from . import accounts, autoclear, autopilot, barrier, boardwatch, branches, chains, claims, collapse, config, credits, discovery, exhausted, fieldnotes, fleet, ghost, handoff, helpers, hosts, inbox, ingine, insights, jobs, kill, leasedecay, ledger, memory, nodes, omni, orphans, queues, quota, rewind, seal, spawner, team, terminals, tokenrate, trace, vast, phone, retention, sessions, shared, sources, transcript, ws
 from .runner import Runner
 from .terminals import PROVIDERS, NeedsConfirm, Terminals, is_fable
 from .store import STATE, Store, epoch, iso_from_epoch, new_id, now, save_upload, upload_path
@@ -786,7 +786,12 @@ class Hub:
                         "asked": asked, "said": said, "you": a["id"] == viewer})
         notes = self.s.q("SELECT * FROM notes WHERE project=? ORDER BY id DESC LIMIT ?",
                          (pid, max(0, min(int(notes), 200))))
-        return {"project": pid, "agents": out, "notes": list(reversed(notes)), "read_only": bool(mine and mine != pid),
+        notes_out = [{**n, "kind": n.get("kind") or "note",
+                      "audit_weight": 0 if (n.get("kind") or "note") == "ethnographic" else None}
+                     for n in reversed(notes)]
+        return {"project": pid, "agents": out, "notes": notes_out,
+                "ethnographic_notes": shared.ethnographic_notes(self.s, pid, limit=20),
+                "read_only": bool(mine and mine != pid),
                 "notes_total": self.s.one("SELECT COUNT(*) n FROM notes WHERE project=?", (pid,))["n"],
                 "memory": memory.flag(self.s, pid), "reads": [g["id"] for g in self.s.read_grants(pid)]}
 
@@ -803,14 +808,18 @@ class Hub:
         return {"project": pid, "hits": shared.search(srcs, q, max(1, min(int(limit), 100)))}
 
     def add_note(self, b):
-        text = " ".join((b.get("text") or "").split())
-        if not text:
-            raise ValueError("text is required")
-        if len(text) > 2000:
-            raise ValueError("a note is at most 2000 characters; point to a file for more")
+        explicit = "ethnographic" if b.get("ethnographic") else b.get("kind")
+        kind = shared.detect_note_kind(b.get("text"), explicit_kind=explicit)
+        text = shared.normalize_note_text(b.get("text"), kind=kind)
         frm = b.get("from") or "owner"
         pid = self.context_scope(frm, b.get("project"))
-        self.s.x("INSERT INTO notes(project,agent,text,created_at) VALUES(?,?,?,?)", (pid, frm, text, now()))
+        self.s.x("INSERT INTO notes(project,agent,kind,text,created_at) VALUES(?,?,?,?,?)",
+                 (pid, frm, kind, text, now()))
+        if kind == "ethnographic" and frm == "owner":
+            try:
+                fieldnotes.maybe_append_from_owner(self, pid, text, require_prefix=False)
+            except Exception:
+                pass
         return self.project_context(pid)
 
     def summon(self, b):
@@ -882,6 +891,8 @@ class Hub:
         chains.tick(self)
         autopilot.tick(self)
         queues.tick(self)
+        seal.tick(self)
+        collapse.tick(self)
         hosts.retry_pending_halt(self)
 
     def refresh_replies(self):
@@ -904,6 +915,12 @@ class Hub:
                 self._reply_checked[a["id"]] = fsig
             if ts and ts != a.get("last_reply_at"):
                 self.s.set_agent(a["id"], last_reply_at=ts, last_text=text[-400:])
+            if a.get("project") and not a.get("ghost"):
+                try:
+                    for txt in shared.capture_ethnographic_from_transcript(self.s, a["project"], path, a["provider"]):
+                        fieldnotes.maybe_append_from_owner(self, a["project"], txt, require_prefix=True)
+                except Exception:
+                    pass
             # /model inside the terminal: look again whenever the transcript grows, since the switch itself
             # writes no reply and the tag (and any relaunch's --model) must follow it at once
             sig = (path, fsig[1]) if fsig is not None else (path, ts)
@@ -1018,6 +1035,8 @@ class Hub:
         block = None if (st["running"] or a["mode"] == "omni") else self.t.launch_block(a)
         term = self.t.term(a["id"]) if st["running"] else None
         asking = term.dialog() if term and a["provider"] != "shell" else None
+        blind = self.is_blind(a["id"])
+        dialog_choices = term.choices() if (asking and term) else None
         ex = self.agent_exhausted(a, use=use)
         leads = leads if leads is not None else {a["project"]: self.lead_of(a["project"])}
         marks = marks if marks is not None else {a["project"]: nodes.marks(self, a["project"], lead=leads.get(a["project"]))}
@@ -1025,16 +1044,34 @@ class Hub:
                 "account": a["account"], "model": a["model"], "is_fable": is_fable(a["model"]),
                 "session_id": a["session_id"], "cwd": a["cwd"], "mode": a["mode"],
                 "lead": leads.get(a["project"]) == a["id"], "role": a.get("role"), "ghost": bool(a.get("ghost")),
+                "blind": blind,
                 "marks": (marks.get(a["project"]) or {}).get(a["id"]) or {},  # lead/architect/illustrator: on or auto
                 "state": st["state"], "running": st["running"],
                 "pid": st["pid"], "started_at": st["started_at"], "last_activity": a["last_activity"],
-                "last_text": a["last_text"] or "", "launch_block": block, "queued": q, "paused": bool(a.get("paused")),
+                "last_text": "" if blind else (a["last_text"] or ""), "launch_block": block, "queued": q, "paused": bool(a.get("paused")),
                 "exhausted": ex, "use_credits": bool(a.get("use_credits")),
                 "attest": claims.required(self.s, a),
-                "queued_since": qr["since"], "asking": asking, "queue_reason": why[len("waiting: "):] if why.startswith("waiting: ") else why or None,
+                "queued_since": qr["since"], "asking": asking, "dialog_choices": dialog_choices,
+                "queue_reason": why[len("waiting: "):] if why.startswith("waiting: ") else why or None,
                 "switching": self.t.switching.get(a["id"]),
                 "context_tokens": a.get("context_tokens"), "context_window": a.get("context_window"),
-                "recap": memory.recap(self.s, a)}  # the conversation that ended before this one, until dismissed
+                "recap": None if blind else memory.recap(self.s, a)}  # the conversation that ended before this one, until dismissed
+
+    def blind_agents(self):
+        return set(self.s.setting("blind_agents", []) or [])
+
+    def is_blind(self, aid):
+        return aid in self.blind_agents()
+
+    def set_blind(self, aid, on):
+        cur = self.blind_agents()
+        if on:
+            cur.add(aid)
+        else:
+            cur.discard(aid)
+        self.s.set_setting("blind_agents", sorted(cur))
+        self.s.event(aid, "system", f"blind curtain {'enabled' if on else 'disabled'}")
+        return bool(on)
 
     def tab_order(self, pid):
         return self.s.setting(f"tab_order:{pid}", []) or []
@@ -1203,8 +1240,17 @@ class Hub:
                         f"{agent['project']}. You hold its Lead seat: answer it yourself or pass it to the agent of "
                         f"your project who knows (`sb context` lists them), and reply with `sb send {sender['id']} "
                         f"\"...\"`.]\n{text}")
+        if agent and agent["gone"] and to in collapse.archived(self.s):
+            self.check_cross_project(body.get("from"), agent)
+            collapse.wake_project_lead(self, agent["project"], agent_id=to)
+            agent = self.s.agent(to)
         if (not agent or agent["gone"]) and self.s.project(to):
             lead = self.lead_of(to)
+            if not lead and (any(v.get("project") == to for v in collapse.archived(self.s).values())
+                             or collapse.config(self.s).get("enabled")):
+                self.check_cross_project(body.get("from"), {"id": to, "project": to})
+                woken = collapse.wake_project_lead(self, to)
+                lead = woken["agent"]["id"]
             if not lead:
                 raise ValueError(f"project {to} has no agent that can take a message")
             to, agent = lead, self.s.agent(lead)
@@ -1248,6 +1294,14 @@ class Hub:
             mode = "queue"  # typed into the terminal once its composer is empty
         m, dup = self.s.enqueue(to, text, frm=body.get("from") or "owner", idem=body.get("idem"),
                                 hop=hop, wait_reply=bool(body.get("wait")), attachments=attachments, mode=mode)
+        if not dup and (body.get("from") or "owner") == "owner" and agent.get("project") and not agent.get("ghost"):
+            if shared.detect_note_kind(text) == "ethnographic":
+                shared.record_ethnographic_note(self.s, agent["project"], text, frm="owner")
+            if fieldnotes.matches_ethnographic_prefix(text):
+                try:
+                    fieldnotes.maybe_append_from_owner(self, agent["project"], text, require_prefix=True)
+                except Exception:
+                    pass
         if not dup and m["state"] == "queued":
             if mode == "inject" and not self.r.inject(m):
                 self.s.x("UPDATE messages SET mode='queue' WHERE id=?", (m["id"],))
@@ -1608,13 +1662,26 @@ class Hub:
             m = self.s.one("SELECT to_agent FROM messages WHERE idem=?", (b["idem"],))
             if m and self.s.agent(m["to_agent"]):
                 return {"agent": self.agent_view(self.s.agent(m["to_agent"])), "duplicate": True}
-        acct = b.get("account") or (self.router_account() or {}).get("name")
+        prov, model, acct = (b.get("provider") or "").strip() or None, b.get("model"), b.get("account")
+        if not prov and model:
+            low = model.lower()
+            if any(k in low for k in ("gemini", "neon", "argon", "carbon", "hydrogen", "orchestrator")):
+                prov = "antigravity"
+            elif low.startswith(("gpt-", "o1", "o3", "o4")) or any(k in low for k in ("astra", "terra", "sol")):
+                prov = "codex"
+            elif "claude" in low or any(k in low for k in ("opus", "sonnet", "haiku", "fable")):
+                prov = "claude"
+        if not acct and not prov:
+            acct = (self.router_account() or {}).get("name")
         verified_ctx = memory.verified_state(pid, max_tokens=700, query=task)
         prompt = f"{verified_ctx}\n\n{task}" if verified_ctx else task
-        a = self.create_agent({"project": pid, "cwd": b.get("cwd"), "title": b.get("title") or f"task-{pid}",
-                               "model": b.get("model"), "account": acct,
-                               "permission_mode": "auto", "prompt": prompt, "idem": b.get("idem"),
-                               "from": b.get("from") or "owner"})
+        create_b = {"project": pid, "cwd": b.get("cwd"), "title": b.get("title") or f"task-{pid}",
+                    "model": model, "account": acct,
+                    "permission_mode": "auto", "prompt": prompt, "idem": b.get("idem"),
+                    "from": b.get("from") or "owner"}
+        if prov:
+            create_b["provider"] = prov
+        a = self.create_agent(create_b)
         self.s.event(a["id"], "system", f"dispatched by {b.get('from') or 'owner'}")
         self.notify(a["id"], f"agent dispatched on {pid} by {b.get('from') or 'owner'}: {task[:160]}",
                     kind="dispatch", level="info", idem=f"dispatch:{b.get('idem') or a['id']}")
@@ -1859,6 +1926,7 @@ class Hub:
                         t.listeners.add(listener)
                 try:
                     if msg.get("t") == "i" and isinstance(msg.get("d"), str):
+                        cur.note_owner_input(msg["d"])
                         cur.write(msg["d"])
                     elif msg.get("t") == "r":
                         cur.resize(msg.get("cols") or 120, msg.get("rows") or 40)
@@ -2133,6 +2201,10 @@ def make_handler(hub):
                 except PermissionError as e:
                     return self._json(403, {"error": str(e)})
                 return self._terminal_ws(m.group(1), qs.get("start") != "0")
+            if path == "/seal/interstitial":
+                if self._refuse():
+                    return self._json(403, {"error": self._refuse()})
+                return self._bytes(seal.interstitial_html(hub.s, qs.get("url") or "").encode("utf-8"), "text/html; charset=utf-8")
             if not path.startswith("/api/"):
                 if self._refuse():  # a rebound name never gets the page either
                     return self._json(403, {"error": self._refuse()})
@@ -2306,6 +2378,38 @@ def make_handler(hub):
                     return 200, {"project": m.group(1), "role": qs.get("role"),
                                  "brief": nodes.brief(hub, m.group(1), qs.get("role") or "lead", qs.get("from"),
                                                       qs.get("provider") or None)}
+                if path == "/api/queue/lull":
+                    return 200, queues.lull_status(hub)
+                if path == "/api/seal":
+                    return 200, seal.status(hub.s)
+                if path == "/api/seal/receipt":
+                    return 200, seal.receipt(hub.s, qs.get("seal_id"))
+                if path == "/api/fieldnotes":
+                    pid = hub.context_scope(qs.get("from"), qs.get("project"), read=True)
+                    return 200, fieldnotes.status(hub, pid)
+                if path in ("/api/quota", "/api/accounts"):
+                    return 200, quota.GOVERNOR.snapshot(
+                        hub,
+                        provider=qs.get("provider") or None,
+                        providers=qs.get("providers") or None,
+                        refresh=qs.get("refresh") in ("1", "true"),
+                        max_per_account=int(qs.get("max_per_account", quota.DEFAULT_MAX_PER_ACCOUNT)),
+                    )
+                if path == "/api/sweeps":
+                    return 200, {"sweeps": spawner.SWEEPS.list_sweeps(project=qs.get("project") or None)}
+                m = re.fullmatch(r"/api/sweeps/([\w.-]+)", path)
+                if m:
+                    return 200, spawner.SWEEPS.get(m.group(1))
+                if path == "/api/collapse":
+                    return 200, collapse.status(hub, project=qs.get("project") or None)
+                if path == "/api/collapse/stale":
+                    days = float(qs["days"]) if qs.get("days") else None
+                    return 200, {
+                        "config": collapse.stale_config(hub.s),
+                        "preview": collapse.collapse_stale_queues(
+                            hub, days=days, project=qs.get("project") or None, dry_run=True,
+                        ),
+                    }
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/queue", path)
                 if m:
                     return 200, queues.list_queue(
@@ -2337,6 +2441,16 @@ def make_handler(hub):
                     return 200, retention.view(hub)
                 if path == "/api/insights":  # owner only (not in barrier.AGENT_ROUTES): usage across every agent
                     return 200, hub.insights.view(qs.get("range", "7d"), qs.get("project") or None)
+                if path == "/api/tokenrate":  # cross-provider token-rate + coupled verified progress (aggregate only)
+                    return 200, tokenrate.cached_aggregate(
+                        hub,
+                        hours=int(qs.get("hours", 24)),
+                        bucket_hours=int(qs.get("bucket_hours", 2)),
+                        project=qs.get("project") or None,
+                        account=qs.get("account") or None,
+                        provider=qs.get("provider") or None,
+                        fresh=qs.get("fresh") in ("1", "true"),
+                    )
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/team", path)
                 if m:  # owner only: the project's agents and the traffic between them (the Team view)
                     return 200, team.view(hub, m.group(1), qs.get("hours", 24))
@@ -2631,6 +2745,37 @@ def make_handler(hub):
                 if path == "/api/vast/tick":  # owner / switchboard maintainers only
                     hub.vast.wake()
                     return 200, hub.vast.status()
+                if path == "/api/queue/lull":
+                    ag = hub.s.agent(self.viewer) if self.viewer else None
+                    scope = ag["project"] if (ag and not barrier.unlimited(ag["project"])) else None
+                    return 200, queues.set_lull_config(hub.s, b, project_scope=scope)
+                if path == "/api/seal/arm":  # owner / switchboard maintainers only
+                    return 200, seal.arm(
+                        hub.s, ttl_s=b.get("ttl_s"), ttl_minutes=b.get("ttl_minutes"),
+                        allowlist=b.get("allowlist"), note=b.get("note") or "", reason=b.get("reason") or "",
+                        actor=self.viewer or b.get("actor") or "owner",
+                        policy_sha256=b.get("policy_sha256"), ruleset_sha256=b.get("ruleset_sha256"),
+                    )
+                if path == "/api/seal/break":  # owner / desktop browser surface / switchboard maintainers only
+                    return 200, seal.break_glass(
+                        hub.s, reason=b.get("reason") or "owner clicked break-glass button",
+                        actor=self.viewer or b.get("actor") or "owner",
+                        source=b.get("source") or "interstitial",
+                        blocked_url=b.get("blocked_url") or "",
+                    )
+                if path in ("/api/seal/disarm", "/api/seal/release"):  # owner / switchboard maintainers only
+                    return 200, seal.disarm(
+                        hub.s, reason=b.get("reason") or "blind window completed",
+                        actor=self.viewer or b.get("actor") or "owner",
+                    )
+                if path == "/api/seal/witness":  # owner / witness / switchboard maintainers only
+                    return 200, seal.witness(
+                        hub.s, policy_sha256=b.get("policy_sha256"), ruleset_sha256=b.get("ruleset_sha256"),
+                        unsealed_browsers=b.get("unsealed_browsers"),
+                        non_allowlisted_sockets=b.get("non_allowlisted_sockets"),
+                        main_pid=b.get("main_pid"), mismatches_extra=b.get("mismatches"),
+                        source=b.get("source") or "witness",
+                    )
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/queue", path)
                 if m:
                     actor = self.viewer or b.get("from") or b.get("requested_by") or "owner"
@@ -2710,6 +2855,28 @@ def make_handler(hub):
                     return 200, hub.dispatch(b)
                 if path == "/api/sessions/resume":
                     return 200, hub.resume_session(b)
+                m = re.fullmatch(r"/api/agents/([\w.-]+)/choose", path)  # owner only: answer an open CLI dialog under blind curtain
+                if m:
+                    aid = m.group(1)
+                    if not hub.s.agent(aid):
+                        raise LookupError(aid)
+                    t = hub.t.term(aid)
+                    ch = t.choices() if t else None
+                    if not ch:
+                        raise ValueError("the terminal no longer shows an open choice")
+                    if b.get("index") is not None:
+                        k = int(b["index"])
+                        if not (0 <= k < len(ch["options"])):
+                            raise ValueError("option index out of range")
+                    else:
+                        k = inbox._pick(str(b.get("option") or b.get("answer") or ""), ch["options"])
+                        if k is None:
+                            raise ValueError("not one of its options: " + " / ".join(ch["options"]))
+                    if not t.choose(k):
+                        raise ValueError("the terminal's selection would not move")
+                    hub.ack(where="agent=? AND kind='waiting'", args=(aid,))
+                    hub.s.event(aid, "system", f"owner chose {ch['options'][k]!r} under blind curtain: {ch['question'][:150]}")
+                    return 200, {"ok": True, "chosen": ch["options"][k], "index": k}
                 m = re.fullmatch(r"/api/agents/([\w.-]+)/recap/seen", path)  # the owner read what happened before the clear
                 if m:
                     return 200, memory.recap_seen(hub.s, m.group(1), b.get("n") or 0)
@@ -2739,6 +2906,95 @@ def make_handler(hub):
                     return 200, hub.restart()
                 if path == "/api/notes":
                     return 200, hub.add_note(b)
+                if path == "/api/fieldnotes":
+                    frm = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(frm, b.get("project"))
+                    if b.get("set_path"):
+                        p = fieldnotes.set_fieldnote_path(hub.s, pid, b["set_path"])
+                        return 200, {**fieldnotes.status(hub, pid), "path": p}
+                    text = b.get("text")
+                    if text is None or not str(text).strip():
+                        raise ValueError("text is required")
+                    p, _ = fieldnotes.fieldnote_path(hub, pid)
+                    res = fieldnotes.append_fieldnote(p, str(text), title=b.get("title"))
+                    try:
+                        shared.record_ethnographic_note(hub.s, pid, str(text), frm=frm)
+                    except Exception:
+                        pass
+                    return 200, {**res, "project": pid}
+                if path == "/api/quota/plan":
+                    return 200, quota.GOVERNOR.plan(
+                        hub,
+                        tasks=b.get("tasks", 1),
+                        provider=b.get("provider"),
+                        providers=b.get("providers"),
+                        max_per_account=b.get("max_per_account") or quota.DEFAULT_MAX_PER_ACCOUNT,
+                        exclude=b.get("exclude"),
+                        refresh=bool(b.get("refresh")),
+                    )
+                if path == "/api/quota/lease":
+                    return 200, quota.GOVERNOR.lease(
+                        hub,
+                        provider=b.get("provider"),
+                        providers=b.get("providers"),
+                        count=b.get("count", 1),
+                        max_per_account=b.get("max_per_account") or quota.DEFAULT_MAX_PER_ACCOUNT,
+                        ttl_s=b.get("ttl_s") or quota.DEFAULT_LEASE_TTL_S,
+                        exclude=b.get("exclude"),
+                        holder=self.viewer or b.get("holder") or b.get("from") or "owner",
+                    )
+                if path == "/api/quota/release":
+                    return 200, quota.GOVERNOR.release(b.get("lease_id"))
+                if path == "/api/quota/report-429":
+                    return 200, quota.GOVERNOR.report_429(
+                        hub,
+                        account=b.get("account"),
+                        lease_id=b.get("lease_id"),
+                        retry_after_s=b.get("retry_after_s"),
+                        reset_at=b.get("reset_at"),
+                        providers=b.get("providers"),
+                        reason=b.get("reason") or "HTTP 429 RESOURCE_EXHAUSTED",
+                    )
+                if path == "/api/spawn":
+                    res = spawner.spawn_agent(hub, b, actor=self.viewer or b.get("from") or "owner")
+                    return (200 if res.get("ok") else 429), res
+                if path == "/api/sweeps":
+                    return 200, spawner.SWEEPS.start(hub, b, actor=self.viewer or b.get("from") or "owner")
+                m = re.fullmatch(r"/api/sweeps/([\w.-]+)/cancel", path)
+                if m:
+                    return 200, spawner.SWEEPS.cancel(m.group(1))
+                if path == "/api/collapse":  # owner / switchboard maintainers only
+                    if any(k in b for k in ("enabled", "idle_minutes", "lead_idle_minutes", "pin", "unpin")):
+                        collapse.set_config(hub.s, b)
+                    if b.get("run"):
+                        return 200, collapse.run_collapse(
+                            hub, project=b.get("project") or None, dry_run=bool(b.get("dry_run")),
+                            reason=b.get("reason") or "manual collapse",
+                        )
+                    return 200, collapse.status(hub, project=b.get("project") or None)
+                if path == "/api/collapse/wake":
+                    frm = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(frm, b.get("project")) if b.get("project") else None
+                    aid = b.get("agent")
+                    if aid and not pid:
+                        ag = hub.s.agent(aid)
+                        if ag:
+                            pid = hub.context_scope(frm, ag["project"])
+                    return 200, collapse.wake_project_lead(
+                        hub, pid, agent_id=aid, providers=b.get("providers"),
+                    )
+                if path == "/api/collapse/stale":  # owner / switchboard maintainers only
+                    if any(k in b for k in ("enabled", "stale_days")):
+                        collapse.set_stale_config(hub.s, b)
+                    if b.get("run", True):
+                        days = float(b["days"]) if b.get("days") is not None else None
+                        excl = b.get("exclude_projects") or None
+                        return 200, collapse.collapse_stale_queues(
+                            hub, days=days, project=b.get("project") or None,
+                            exclude_projects=excl, dry_run=bool(b.get("dry_run")),
+                            reason=b.get("reason") or None,
+                        )
+                    return 200, {"config": collapse.stale_config(hub.s)}
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/reads", path)  # owner only: not in barrier.AGENT_ROUTES
                 if m:
                     return 200, hub.grant_reads(m.group(1), b.get("reads"), b.get("tell", True))
@@ -3133,6 +3389,17 @@ def make_handler(hub):
                     for k in ("model", "effort", "permission_mode"):
                         if k in b:
                             upd[k] = b[k]
+                    if "blind" in b:
+                        want = bool(b["blind"])
+                        if self.viewer:
+                            me_ag = hub.s.agent(self.viewer)
+                            if me_ag and not barrier.unlimited(me_ag["project"]):
+                                target_ag = hub.s.agent(aid)
+                                if not target_ag or target_ag["project"] != me_ag["project"]:
+                                    raise PermissionError("agents may only change blind mode on their own project")
+                                if not want:
+                                    raise PermissionError("only the owner may unmask a blinded tab")
+                        hub.set_blind(aid, want)
                     hub.s.set_agent(aid, **upd)
                     return 200, hub.agent_view(hub.s.agent(aid))
                 raise LookupError(path)

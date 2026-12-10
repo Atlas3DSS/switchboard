@@ -29,6 +29,26 @@ CONFIRM_S = 180  # a typed message must be accepted into the CLI within this lon
 BATCH_MAX = 500  # everything waiting for an agent goes in as one batch (a backstop, not a split point)
 INTERRUPT_AFTER_S = 120  # Codex/Hermes (and non-push fallback): one Esc after 2 min (docs/DELIVERY-PUSH.md)
 PUSH_CEILING_S = 120  # 2-minute rule: no intra-agent message waits longer than this to be typed or paged
+COMPOSER_IDLE_S = 60  # stray typo untouched this long (+ no owner keystrokes) + msg >= PUSH_CEILING_S -> clear
+STRAY_COMPOSER_MAX_LEN = 3  # only 1-3 stray non-whitespace chars may be auto-cleared; real owner drafts are NEVER wiped
+SAVED_DRAFTS = os.path.join(STATE, "saved_drafts.jsonl")
+_TERM_REPLY_RE = re.compile(r"^(?:\x1b\[\??[0-9;]*[RcIO]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))+$")
+_COMPOSER_STOP_RE = re.compile(
+    r"(\?\s*for shortcuts|shift\+tab|esc to|alt\+m|ctrl\+|context left|bypass permissions|accept edits|"
+    r"plan mode|auto mode|^\s*[⎿●✻✶✳✢·❯›»>])",
+    re.I,
+)
+
+
+def _is_stray_composer(comp):
+    """True only for an accidental 1-3 char stray typo (no spaces/newlines); never a real human draft."""
+    s = (comp or "").strip()
+    return 0 < len(s) <= STRAY_COMPOSER_MAX_LEN and not any(c.isspace() for c in s)
+
+
+def is_owner_keystroke(data):
+    """True when WebSocket terminal input carries real keystrokes/paste rather than automated terminal query replies."""
+    return bool(data) and not bool(_TERM_REPLY_RE.fullmatch(data))
 PUSH_STALE_S = 900  # accepted-but-unread for 15 min: one Esc (Claude) or owner page (docs/DELIVERY-PUSH.md §4)
 ACCEPTED_IDLE_S = 30  # accepted-but-unread while idle this long: CLI dropped/lost it; requeue once or fail
 PUSH_PROVIDERS = ("claude", "antigravity")
@@ -529,7 +549,8 @@ def launch_argv(agent):
     argv.append("--no-alt-screen")
     if agent.get("permission_mode") in ("auto", "bypassPermissions"):  # an approval prompt holds its queue
         argv.append("--dangerously-bypass-approvals-and-sandbox")
-    return argv + ["-c", "developer_instructions=" + json.dumps(note)]
+    # suppress startup version-update menu (Update now / Skip) so fresh Codex sessions & blind helpers never block
+    return argv + ["-c", "developer_instructions=" + json.dumps(note), "-c", "check_for_update_on_startup=false"]
 
 
 def fork_source(agent):
@@ -623,6 +644,7 @@ class Term:
         self.buf = bytearray()
         self.listeners = set()
         self.last_output = 0.0
+        self.last_owner_input = 0.0
         self.alive = True
         self.exit_code = None
         self.size = (120, 40)
@@ -756,22 +778,44 @@ class Term:
                         above = "\n".join(lines[max(0, idx - 6):idx])
                         if below and below[-1] == "? for shortcuts" and "(alt+m to send immediately)" not in above.lower():
                             busy = False  # idle footer won over any stale scrollback line above it
-                    comp = composer_text("\n".join(lines[:idx + 1]))
+                    comp = composer_text(lines[idx])
                     if comp and self.provider == "hermes":  # Hermes greys a suggestion in after the cursor of an empty composer
                         y, x = self.screen.cursor
                         if y == idx and x <= len(lines[idx]) - len(lines[idx].lstrip()) + 2:
                             comp = ""
+                    if comp:
+                        # Capture wrapped continuation lines below the prompt so typing on line 2+ updates comp and
+                        # resets steady_for() on every keystroke instead of looking stuck on an unchanged line 1.
+                        parts = [comp]
+                        for cont in lines[idx + 1:idx + 13]:
+                            stripped = cont.strip()
+                            if not stripped or self.BOX.search(cont) or _COMPOSER_STOP_RE.search(cont):
+                                break
+                            if any(rx.search(cont) for rx, _ in TURN_MARKERS):
+                                break
+                            parts.append(stripped)
+                        comp = "\n".join(parts)
                     res = (True, busy, comp)
             self._view_cache = (key, res)
             return res
+
+    def note_owner_input(self, data=None):
+        """Record live owner keyboard/paste activity so delivery never treats an active typist as idle."""
+        if data is not None and not is_owner_keystroke(data):
+            return
+        ts = time.time()
+        self.last_owner_input = ts
+        self._since = ts
 
     def steady_for(self):
         """Seconds the screen's (ready, busy, composer) reading has stayed the same. A footer clock or spinner that
         repaints all the time does not reset it; typing, a new turn or a prompt does."""
         v = self.view()
+        now_t = time.time()
         if v != self._sig:
-            self._sig, self._since = v, time.time()
-        return time.time() - self._since
+            self._sig, self._since = v, now_t
+        since = max(self._since, self.last_owner_input)
+        return max(0.0, now_t - since)
 
     def dialog(self):
         """What the CLI is asking, if a choice is open right now: the selected line is a numbered option
@@ -1478,6 +1522,37 @@ class Terminals:
         self.page(aid, f"{n} message{'s' if n != 1 else ''} for {aid} {'are' if n != 1 else 'is'} held behind {why}",
                   f"held-120:{aid}:{row['id']}")
 
+    def _clear_stale_composer(self, agent, t, comp, oldest_age):
+        """Enforce PUSH_CEILING_S past an abandoned 1-3 char stray typo without losing text or sending Esc/Ctrl+C.
+        Saves the exact text to saved_drafts.jsonl + agent event, clears the line, and returns True if now empty."""
+        aid = agent["id"]
+        tried = self.__dict__.setdefault("_clear_tried", {})
+        last_comp, last_ts = tried.get(aid, (None, 0.0))
+        if last_comp == comp and time.time() - last_ts < 60:
+            return False
+        tried[aid] = (comp, time.time())
+        draft = comp
+        try:
+            drafts_path = os.path.join(os.path.expanduser(os.environ.get("SB_STATE", STATE)), "saved_drafts.jsonl")
+            os.makedirs(os.path.dirname(drafts_path), mode=0o700, exist_ok=True)
+            with open(drafts_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "ts": now(), "agent": aid, "project": agent.get("project"),
+                    "waited_s": int(oldest_age), "draft": draft,
+                }, ensure_ascii=False) + "\n")
+            os.chmod(drafts_path, 0o600)
+        except OSError:
+            pass
+        self.s.event(aid, "system",
+                     f"cleared idle composer text ({draft[:120]!r}) after {int(oldest_age)}s to enforce 2-min delivery ceiling")
+        for seq in ("\x05\x15", "\x01\x0b", None):
+            cur = t.view()[2]
+            if not cur:
+                return True
+            t.write(seq if seq is not None else ("\x05" + "\x7f" * min(len(cur) + 4, 120)))
+            time.sleep(0.25)
+        return not t.view()[2]
+
     def _deliver_one(self, agent):
         aid = agent["id"]
         t = self.term(aid)
@@ -1497,9 +1572,19 @@ class Terminals:
             self._waiting_on(aid, f"the CLI {asking}; answer it in the terminal")
             self._maybe_page_held(agent, f"its open question ({asking})")
             return
-        settled = t.steady_for() > 1.5 and time.time() - self.launched_at.get(aid, 0) > 1.5
+        steady = t.steady_for()
+        settled = steady > 1.5 and time.time() - self.launched_at.get(aid, 0) > 1.5
         oldest = self.s.one("SELECT MIN(created_at) t FROM messages WHERE to_agent=? AND state='queued'", (aid,))
         oldest_age = time.time() - epoch(oldest["t"]) if oldest and oldest["t"] else 0.0
+        last_key = getattr(t, "last_owner_input", 0.0) or 0.0
+        owner_idle = (time.time() - last_key) if last_key else steady
+        # Never wipe a real human draft from the composer; only auto-clear an abandoned 1-3 char stray typo
+        # (no spaces/newlines) after COMPOSER_IDLE_S of both screen stillness and keyboard silence.
+        if (comp and ready and aid not in self.switching and oldest_age >= PUSH_CEILING_S
+                and _is_stray_composer(comp) and steady >= COMPOSER_IDLE_S and owner_idle >= COMPOSER_IDLE_S):
+            if self._clear_stale_composer(agent, t, comp, oldest_age):
+                ready, busy, comp = t.view()
+                settled = True  # stray typo was idle >= COMPOSER_IDLE_S before we cleared it
         has_slash = False
         pushing = False
         if busy and not comp:
@@ -1512,7 +1597,7 @@ class Terminals:
                                 and bool(cfg.get("push")) and aid in set(cfg.get("push_off") or ()))
                 if not delayed_push:
                     self._maybe_interrupt(agent, t)
-        if comp:
+        if comp and owner_idle >= COMPOSER_IDLE_S:
             self._maybe_page_held(agent, "your draft in the composer")
         if not ready or (busy and not pushing) or comp or not settled or aid in self.switching:
             why = ("moving to another account" if aid in self.switching

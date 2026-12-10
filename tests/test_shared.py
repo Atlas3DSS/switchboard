@@ -280,6 +280,66 @@ class RestartTests(unittest.TestCase):
             argv_sw = terminals.launch_argv(a_sw)
         self.assertTrue(json.loads(argv_sw[argv_sw.index("--settings") + 1])["allowNonWorkspaceAccess"])
 
+    def test_ethnographic_notes_recognition_verbatim_and_rehydration(self):
+        from types import SimpleNamespace
+        from switchboard import autoclear, hub as hub_mod, memory, shared
+        # 1. Prefix detection including natural typo + explicit kind
+        self.assertEqual(shared.detect_note_kind("ethnographic note -- long-horizon problem sitting"), "ethnographic")
+        self.assertEqual(shared.detect_note_kind("ethnogrpahic note -- multi-line observation"), "ethnographic")
+        self.assertEqual(shared.detect_note_kind("ethngrnophic note -- fast-typed dedication"), "ethnographic")
+        self.assertEqual(shared.detect_note_kind("Author Note: framing context"), "ethnographic")
+        self.assertEqual(shared.detect_note_kind("ethnic note: unrelated"), "note")
+        self.assertEqual(shared.detect_note_kind("plain finding", explicit_kind="ethnographic"), "ethnographic")
+        self.assertEqual(shared.detect_note_kind("plain finding"), "note")
+
+        # 2. Verbatim preservation via Hub.add_note, project_context, memory.view, and autoclear.rehydrate_block
+        s = Store(os.path.join(tempfile.mkdtemp(), "hub.db"))
+        s.x("INSERT INTO projects(id,name,archived,paused,updated_at) VALUES(?,?,0,0,?)", ("alpha", "Alpha", "2026-12-09T00:00:00Z"))
+        h = object.__new__(hub_mod.Hub)
+        h.s = s
+        h.t = SimpleNamespace(status=lambda a: {"state": "idle"})
+        h.handoff = SimpleNamespace(cached_usage=lambda: {})
+        h.agent_exhausted = lambda a, use=None: None
+        h.transcript_of = lambda a: None
+
+        raw_multiline = "ethnographic note -- line 1 observation\nline 2 problem sitting detail"
+        ctx = h.add_note({"project": "alpha", "from": "owner", "text": raw_multiline})
+        self.assertEqual(len(ctx["notes"]), 1)
+        self.assertEqual(ctx["notes"][0]["kind"], "ethnographic")
+        self.assertEqual(ctx["notes"][0]["audit_weight"], 0)
+        self.assertEqual(ctx["notes"][0]["text"], raw_multiline)  # verbatim newlines preserved
+        self.assertEqual(len(ctx["ethnographic_notes"]), 1)
+
+        # Standard note still compacts whitespace and keeps kind='note'
+        ctx2 = h.add_note({"project": "alpha", "from": "owner", "text": "regular   note\nhere"})
+        self.assertEqual(ctx2["notes"][-1]["kind"], "note")
+        self.assertEqual(ctx2["notes"][-1]["text"], "regular note here")
+
+        # memory.view exposes ethnographic_notes verbatim
+        mv = memory.view(h, "alpha")
+        self.assertEqual(len(mv["ethnographic_notes"]), 1)
+        self.assertEqual(mv["ethnographic_notes"][0]["text"], raw_multiline)
+
+        # autoclear.rehydrate_block preserves ethnographic notes verbatim with explicit zero-audit-weight framing
+        rehyd = autoclear.rehydrate_block(s, {"id": "ag1", "project": "alpha"})
+        self.assertIn("OWNER ETHNOGRAPHIC / AUTHOR NOTES", rehyd)
+        self.assertIn("ZERO weight in formal/empirical audit verdicts", rehyd)
+        self.assertIn(raw_multiline, rehyd)
+
+        # 3. Auto-capture from owner terminal transcript (idempotent; skips peer [from X via sb] messages)
+        tf = os.path.join(tempfile.mkdtemp(), "claude.jsonl")
+        with open(tf, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "user", "timestamp": "2026-12-09T01:00:00Z",
+                                "message": {"role": "user", "content": "[from peer via sb] ethnographic note -- should be ignored"}}) + "\n")
+            f.write(json.dumps({"type": "user", "timestamp": "2026-12-09T01:01:00Z",
+                                "message": {"role": "user", "content": "ethnographic note -- captured from terminal\nsecond line"}}) + "\n")
+        self.assertEqual(len(shared.capture_ethnographic_from_transcript(s, "alpha", tf, "claude")), 1)
+        self.assertEqual(len(shared.capture_ethnographic_from_transcript(s, "alpha", tf, "claude")), 0)  # deduped
+        eth = shared.ethnographic_notes(s, "alpha")
+        self.assertEqual(len(eth), 2)
+        self.assertEqual(eth[-1]["text"], "ethnographic note -- captured from terminal\nsecond line")
+        s.db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

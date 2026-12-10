@@ -48,6 +48,9 @@ class FakeTerm:
 
     def write(self, data):
         self.writes.append(data)
+        if self._comp and (data in ("\x05\x15", "\x01\x0b") or "\x7f" in data):
+            if getattr(self, "_clearable", True):
+                self._comp = ""
 
 
 class DeliveryPushTests(unittest.TestCase):
@@ -257,15 +260,73 @@ class DeliveryPushTests(unittest.TestCase):
         self.assertNotIn("\x1b", ft_co.writes)
         self.assertTrue(any("delayed msg" in w for w in ft_co.writes))
 
-        # 3) Owner draft in composer: never typed over, pages owner once at 120 s
+        # 3) Stray 1-char typo in composer: waits while actively typing or <60 s idle; at >=120 s queued with
+        # stray typo untouched >= 60 s (no owner keystrokes), saves to saved_drafts.jsonl, clears without Esc/Ctrl+C, and delivers
         dr = self._add("c-draft", "claude")
-        ft_dr = FakeTerm("c-draft", "claude", busy=False, comp="owner typing draft")
+        ft_dr = FakeTerm("c-draft", "claude", busy=False, comp="x", steady=3.0)
         self.t.terms["c-draft"] = ft_dr
         m_dr = self.s.enqueue("c-draft", "held behind draft", frm="peer")[0]
         self.s.x("UPDATE messages SET created_at=? WHERE id=?", (store.iso_from_epoch(time.time() - 125), m_dr["id"]))
+        # Still actively typing (steady=3s < COMPOSER_IDLE_S=60s): do not yank out from under fingers
         self.t._deliver_one(dr)
         self.assertEqual(ft_dr.writes, [])
-        self.assertTrue(any(aid == "c-draft" and "draft" in txt for aid, txt, _ in self.pages))
+        # Even at steady=70s, a recent owner keystroke blocks clearing and suppresses nagging page
+        ft_dr._steady = 70.0
+        ft_dr.last_owner_input = time.time() - 5.0
+        self.t._deliver_one(dr)
+        self.assertEqual(ft_dr.writes, [])
+        # Composer & keyboard now idle >= 60 s: saves stray char, clears with Ctrl+E Ctrl+U, delivers queued message
+        ft_dr.last_owner_input = time.time() - 70.0
+        with mock.patch.dict(os.environ, {"SB_STATE": self.tmp}), mock.patch("switchboard.terminals.time.sleep"):
+            self.t._deliver_one(dr)
+        self.assertEqual(ft_dr.writes[0], "\x05\x15")
+        self.assertNotIn("\x1b", ft_dr.writes)
+        self.assertNotIn("\x03", ft_dr.writes)
+        self.assertTrue(any("held behind draft" in w for w in ft_dr.writes))
+        drafts_file = os.path.join(self.tmp, "saved_drafts.jsonl")
+        self.assertTrue(os.path.isfile(drafts_file))
+        saved = [json.loads(l) for l in open(drafts_file, encoding="utf-8") if l.strip()]
+        self.assertEqual(saved[-1]["draft"], "x")
+        self.assertEqual(saved[-1]["agent"], "c-draft")
+
+        # 3a) Real human draft (>3 chars or multi-word) is NEVER auto-cleared even after 10 minutes!
+        lg = self._add("a-long-draft", "antigravity")
+        ft_lg = FakeTerm("a-long-draft", "antigravity", busy=False,
+                         comp="ethnographic note -- long message the owner is composing across multiple lines",
+                         steady=600.0)
+        self.t.terms["a-long-draft"] = ft_lg
+        m_lg = self.s.enqueue("a-long-draft", "[sb: Are you sure? ...]", frm="system")[0]
+        self.s.x("UPDATE messages SET created_at=? WHERE id=?", (store.iso_from_epoch(time.time() - 300), m_lg["id"]))
+        with mock.patch.dict(os.environ, {"SB_STATE": self.tmp}), mock.patch("switchboard.terminals.time.sleep"):
+            self.t._deliver_one(lg)
+        self.assertEqual(ft_lg.writes, [], "real owner draft must NEVER be wiped from the composer")
+        self.assertEqual(self.s.message(m_lg["id"])["state"], "queued")
+        self.assertTrue(any(aid == "a-long-draft" and "draft" in txt for aid, txt, _ in self.pages))
+
+        # 3b) Busy push-enabled agent with stray 1-char typo in composer >=120 s & >=60 s idle -> clears AND pushes mid-turn
+        drb = self._add("a-draft-busy", "antigravity")
+        ft_drb = FakeTerm("a-draft-busy", "antigravity", busy=True, comp="j", steady=70.0,
+                          screen="> j\n  ⎿  Sending to agent...")
+        self.t.terms["a-draft-busy"] = ft_drb
+        m_drb = self.s.enqueue("a-draft-busy", "push past stray char", frm="peer")[0]
+        self.s.x("UPDATE messages SET created_at=? WHERE id=?", (store.iso_from_epoch(time.time() - 130), m_drb["id"]))
+        with mock.patch.dict(os.environ, {"SB_STATE": self.tmp}), mock.patch("switchboard.terminals.time.sleep"):
+            self.t._deliver_one(drb)
+        self.assertEqual(ft_drb.writes[0], "\x05\x15")
+        self.assertNotIn("\x1b", ft_drb.writes)
+        self.assertTrue(any("push past stray char" in w for w in ft_drb.writes))
+
+        # 3c) Unclearable stray composer falls back safely to paging owner (never pastes on top of leftover text)
+        dru = self._add("c-unclear", "claude")
+        ft_dru = FakeTerm("c-unclear", "claude", busy=False, comp="zz", steady=70.0)
+        ft_dru._clearable = False
+        self.t.terms["c-unclear"] = ft_dru
+        m_dru = self.s.enqueue("c-unclear", "cant clear", frm="peer")[0]
+        self.s.x("UPDATE messages SET created_at=? WHERE id=?", (store.iso_from_epoch(time.time() - 130), m_dru["id"]))
+        with mock.patch.dict(os.environ, {"SB_STATE": self.tmp}), mock.patch("switchboard.terminals.time.sleep"):
+            self.t._deliver_one(dru)
+        self.assertFalse(any("cant clear" in w for w in ft_dru.writes))
+        self.assertTrue(any(aid == "c-unclear" and "draft" in txt for aid, txt, _ in self.pages))
 
         # 4) Open dialog: never typed over, pages owner once at 120 s
         dl = self._add("c-dlg", "claude")
@@ -276,6 +337,48 @@ class DeliveryPushTests(unittest.TestCase):
         self.t._deliver_one(dl)
         self.assertEqual(ft_dl.writes, [])
         self.assertTrue(any(aid == "c-dlg" and "open question" in txt for aid, txt, _ in self.pages))
+
+    def test_multiline_wrapped_composer_and_owner_keystroke_detection(self):
+        # 1) Multi-line wrapped Antigravity draft updates Term.view() across line 2+ and stops at box border/footer
+        t = terminals.Term("a-ml", {"provider": "antigravity"})
+        t.provider = "antigravity"
+        t._queue_screen((
+            "────────────────────────────────────────\r\n"
+            "> first line of a long owner thought\r\n"
+            "  second wrapped line still typing\r\n"
+            "────────────────────────────────────────\r\n"
+            "  ? for shortcuts\r\n"
+        ).encode())
+        ready, busy, comp = t.view()
+        self.assertTrue(ready)
+        self.assertFalse(busy)
+        self.assertIn("first line of a long owner thought", comp)
+        self.assertIn("second wrapped line still typing", comp)
+        self.assertNotIn("shortcuts", comp)
+        # Typing on line 2 resets steady_for()
+        t._since = time.time() - 100.0
+        t._queue_screen(b"\x1b[2J\x1b[H" + (
+            "────────────────────────────────────────\r\n"
+            "> first line of a long owner thought\r\n"
+            "  second wrapped line still typing more!\r\n"
+            "────────────────────────────────────────\r\n"
+            "  ? for shortcuts\r\n"
+        ).encode())
+        self.assertLess(t.steady_for(), 2.0)
+
+        # 2) Owner keystroke filter ignores terminal query/focus replies, tracks real keys
+        self.assertFalse(terminals.is_owner_keystroke("\x1b[12;40R"))
+        self.assertFalse(terminals.is_owner_keystroke("\x1b[I"))
+        self.assertFalse(terminals.is_owner_keystroke("\x1b[O"))
+        self.assertTrue(terminals.is_owner_keystroke("a"))
+        self.assertTrue(terminals.is_owner_keystroke("\x1b[200~pasted draft\x1b[201~"))
+        t._since = time.time() - 90.0
+        t.last_owner_input = 0.0
+        t.note_owner_input("\x1b[I")
+        self.assertEqual(t.last_owner_input, 0.0)
+        t.note_owner_input("w")
+        self.assertGreater(t.last_owner_input, 0.0)
+        self.assertLess(t.steady_for(), 2.0)
 
     def test_stale_accepted_esc_for_claude_and_page_for_antigravity(self):
         # Claude accepted-but-unread > PUSH_STALE_S with owner draft in composer -> NO Esc
@@ -326,6 +429,38 @@ class DeliveryPushTests(unittest.TestCase):
             self.t._confirm_one(self.s.message(m["id"]))
         self.assertEqual(ft.writes, ["\r"])
         self.assertEqual(self.s.message(m["id"])["state"], "delivering")
+
+    def test_blind_curtain_masks_view_and_keeps_choose_owner_only(self):
+        from switchboard import barrier, hub as hub_mod
+        # POST /api/agents/<id>/choose is strictly owner-only (never opened to project agents)
+        self.assertFalse(barrier.agent_may("POST", "/api/agents/helper-1/choose", project="alpha"))
+        self.assertTrue(barrier.agent_may("POST", "/api/agents/helper-1/choose", project="switchboard"))
+        # Hub blind curtain state persists in settings and masks last_text/recap while keeping dialog_choices
+        h = object.__new__(hub_mod.Hub)
+        h.s = self.s
+        h.t = self.t
+        h.agent_exhausted = lambda a, use=None: None
+        h.lead_of = lambda p: None
+        a = self._add("blind-h1", "codex", "sid-b1")
+        self.s.set_agent("blind-h1", last_text="secret blind answer")
+        ft = FakeTerm("blind-h1", "codex", busy=False, dialog="has a choice open")
+        ft.state = {"pid": 123, "started_at": time.time()}
+        ft.choices = lambda: {"question": "Update available", "options": ["Update now", "Skip"], "selected": 0}
+        self.t.terms["blind-h1"] = ft
+        v_open = h.agent_view(self.s.agent("blind-h1"))
+        self.assertFalse(v_open["blind"])
+        self.assertEqual(v_open["last_text"], "secret blind answer")
+        self.assertEqual(v_open["dialog_choices"]["options"], ["Update now", "Skip"])
+
+        h.set_blind("blind-h1", True)
+        v_blind = h.agent_view(self.s.agent("blind-h1"))
+        self.assertTrue(v_blind["blind"])
+        self.assertEqual(v_blind["last_text"], "")
+        self.assertIsNone(v_blind["recap"])
+        self.assertEqual(v_blind["dialog_choices"]["options"], ["Update now", "Skip"])
+
+        h.set_blind("blind-h1", False)
+        self.assertFalse(h.is_blind("blind-h1"))
 
 
 if __name__ == "__main__":
