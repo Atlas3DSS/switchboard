@@ -22,9 +22,13 @@ from . import discovery, nodes, quota, terminals
 from .store import STATE, now
 
 RATE_LIMIT_RX = re.compile(
-    r"429|RESOURCE_EXHAUSTED|rate[ _-]?limit|too many requests|quota exceeded|quota ran out|overloaded_error",
+    r"(?:\bhttp(?:/\d(?:\.\d)?)?|\bstatus(?:[_ ]?code)?|\bcode|\bapi[_ ]?error|\berror)\s*[:=(]?\s*429\b|"
+    r"\b429\s+(?:too many requests|resource_exhausted|rate[ _-]?limit)|"
+    r"RESOURCE_EXHAUSTED|rate[ _-]?limit|too many requests|quota exceeded|quota ran out|overloaded_error",
     re.I,
 )
+AGY_ARGV_PROMPT_MAX_BYTES = 64 * 1024  # Linux MAX_ARG_STRLEN is 128 KiB; stream larger agy prompts on stdin
+MAX_RETAINED_FINISHED_SWEEPS = 16  # fallback cap if on-disk sweep save fails; persisted sweeps evict immediately
 AUTH_EXPIRED_RX = re.compile(
     r"failed to authenticate|this login reached its time limit|oauth[^\n]*expired|token[^\n]*expired|"
     r"authentication[_ ]error|invalid[_ ]grant|not logged in|please log in|re-?authenticate|"
@@ -116,6 +120,39 @@ def _pick_model(provider, model=None, models=None):
     return DEFAULT_MODELS.get(provider)
 
 
+def _extract_agy_stream_json(out_txt, err_txt):
+    """Extract final response, error, and status from `agy --output-format stream-json` NDJSON."""
+    last_result = None
+    deltas = []
+    for line in (out_txt or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        et = ev.get("event")
+        if et == "result" and isinstance(ev.get("result"), dict):
+            last_result = ev["result"]
+        elif et == "step_update" and isinstance(ev.get("step_update"), dict):
+            su = ev["step_update"]
+            if su.get("step_type") == "agent_response" and isinstance(su.get("text_delta"), str):
+                deltas.append(su["text_delta"])
+    if last_result is not None:
+        resp = last_result.get("response")
+        res_err = last_result.get("error")
+        if res_err and str(res_err) not in (err_txt or ""):
+            err_txt = ((err_txt or "").rstrip("\n") + "\n" + str(res_err)).lstrip("\n")
+        if resp is not None:
+            return str(resp), err_txt, last_result.get("status")
+    if deltas:
+        return "".join(deltas), err_txt, None
+    return out_txt, err_txt, None
+
+
 def _exec_cli_task(provider, account, prompt, *, cwd=None, model=None, timeout_s=600, cancel_ev=None):
     """Run one real headless provider CLI subprocess in its own process group, cleanly reaped on exit/timeout/cancel.
     Returns (exit_code, stdout_text, stderr_text)."""
@@ -130,55 +167,67 @@ def _exec_cli_task(provider, account, prompt, *, cwd=None, model=None, timeout_s
     work_dir = cwd if (cwd and os.path.isdir(cwd)) else tempfile.gettempdir()
     codex_out_file = None
     stdin_text = None
-
-    if provider == "antigravity":
-        from . import antigravity
-        exe = resolve_cli_bin("antigravity")
-        argv = [exe, "--dangerously-skip-permissions", "--output-format", "text"]
-        if model:
-            argv += ["--model", antigravity.model_arg(model, exe)]
-        argv += ["--print", prompt]
-    elif provider == "codex":
-        exe = resolve_cli_bin("codex")
-        fd, codex_out_file = tempfile.mkstemp(prefix="sb-codex-out-", suffix=".txt")
-        os.close(fd)
-        argv = [exe, "exec", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox",
-                "-c", "check_for_update_on_startup=false", "-o", codex_out_file]
-        if model:
-            argv += ["--model", model]
-        argv.append("-")
-        stdin_text = prompt
-    elif provider == "claude":
-        exe = resolve_cli_bin("claude")
-        argv = [exe, "-p", "--dangerously-skip-permissions", "--output-format", "text"]
-        if model:
-            argv += ["--model", model]
-        stdin_text = prompt
-    else:
-        raise ValueError(f"unsupported provider {provider!r} for headless spawn")
-
     stdin_fp = None
-    if stdin_text is not None:
-        stdin_fp = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
-        stdin_fp.write(stdin_text)
-        stdin_fp.flush()
-        stdin_fp.seek(0)
-
-    # Redirect stdout & stderr to unlinked temp files instead of 64 KiB OS pipes so verbose CLIs
-    # (e.g. `codex exec` streaming >64 KiB transcripts) never deadlock while polling for timeout/cancel.
-    stdout_fp = tempfile.TemporaryFile(mode="w+b")
-    stderr_fp = tempfile.TemporaryFile(mode="w+b")
-
-    proc = subprocess.Popen(
-        argv, stdin=(stdin_fp if stdin_fp is not None else subprocess.DEVNULL),
-        stdout=stdout_fp, stderr=stderr_fp,
-        cwd=work_dir, env=env, start_new_session=True,
-    )
-    deadline = time.monotonic() + max(10, int(timeout_s or 600))
+    stdout_fp = None
+    stderr_fp = None
+    proc = None
+    agy_stream_json = False
     timed_out = False
     cancelled = False
     out, err = "", ""
+
     try:
+        if provider == "antigravity":
+            from . import antigravity
+            exe = resolve_cli_bin("antigravity")
+            if len(prompt.encode("utf-8")) > AGY_ARGV_PROMPT_MAX_BYTES:
+                agy_stream_json = True
+                argv = [exe, "--dangerously-skip-permissions", "--input-format", "stream-json",
+                        "--output-format", "stream-json"]
+                if model:
+                    argv += ["--model", antigravity.model_arg(model, exe)]
+                stdin_text = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
+            else:
+                argv = [exe, "--dangerously-skip-permissions", "--output-format", "text"]
+                if model:
+                    argv += ["--model", antigravity.model_arg(model, exe)]
+                argv += ["--print", prompt]
+        elif provider == "codex":
+            exe = resolve_cli_bin("codex")
+            fd, codex_out_file = tempfile.mkstemp(prefix="sb-codex-out-", suffix=".txt")
+            os.close(fd)
+            argv = [exe, "exec", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox",
+                    "-c", "check_for_update_on_startup=false", "-o", codex_out_file]
+            if model:
+                argv += ["--model", model]
+            argv.append("-")
+            stdin_text = prompt
+        elif provider == "claude":
+            exe = resolve_cli_bin("claude")
+            argv = [exe, "-p", "--dangerously-skip-permissions", "--output-format", "text"]
+            if model:
+                argv += ["--model", model]
+            stdin_text = prompt
+        else:
+            raise ValueError(f"unsupported provider {provider!r} for headless spawn")
+
+        if stdin_text is not None:
+            stdin_fp = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
+            stdin_fp.write(stdin_text)
+            stdin_fp.flush()
+            stdin_fp.seek(0)
+
+        # Redirect stdout & stderr to unlinked temp files instead of 64 KiB OS pipes so verbose CLIs
+        # (e.g. `codex exec` streaming >64 KiB transcripts) never deadlock while polling for timeout/cancel.
+        stdout_fp = tempfile.TemporaryFile(mode="w+b")
+        stderr_fp = tempfile.TemporaryFile(mode="w+b")
+
+        proc = subprocess.Popen(
+            argv, stdin=(stdin_fp if stdin_fp is not None else subprocess.DEVNULL),
+            stdout=stdout_fp, stderr=stderr_fp,
+            cwd=work_dir, env=env, start_new_session=True,
+        )
+        deadline = time.monotonic() + max(10, int(timeout_s or 600))
         while proc.poll() is None:
             if cancel_ev is not None and cancel_ev.is_set():
                 cancelled = True
@@ -216,13 +265,15 @@ def _exec_cli_task(provider, account, prompt, *, cwd=None, model=None, timeout_s
                 except OSError:
                     pass
         if codex_out_file:
-            try:
-                if os.path.isfile(codex_out_file) and os.path.getsize(codex_out_file) > 0:
-                    codex_txt = open(codex_out_file, "r", encoding="utf-8", errors="replace").read()
-                    if codex_txt.strip():
-                        out = codex_txt
-            except OSError:
-                pass
+            if proc is not None:
+                try:
+                    if os.path.isfile(codex_out_file) and os.path.getsize(codex_out_file) > 0:
+                        with open(codex_out_file, "r", encoding="utf-8", errors="replace") as cf:
+                            codex_txt = cf.read()
+                        if codex_txt.strip():
+                            out = codex_txt
+                except OSError:
+                    pass
             try:
                 os.unlink(codex_out_file)
             except OSError:
@@ -232,6 +283,10 @@ def _exec_cli_task(provider, account, prompt, *, cwd=None, model=None, timeout_s
         return -15, out or "", (err or "") + "\ncancelled"
     if timed_out:
         return -9, out or "", (err or "") + f"\ntimed out after {timeout_s}s"
+    if agy_stream_json:
+        out, err, stream_status = _extract_agy_stream_json(out, err)
+        if proc.returncode == 0 and stream_status and stream_status != "SUCCESS":
+            return 1, out or "", (err or f"agy stream-json status={stream_status}")
     return proc.returncode, out or "", err or ""
 
 
@@ -461,8 +516,21 @@ class SweepManager:
         try:
             _atomic_write_bytes(os.path.join(sweeps_dir(), f"{sw['id']}.json"),
                                 json.dumps(snap, indent=2).encode("utf-8"), mode=0o600)
+            return True
         except OSError:
-            pass
+            return False
+
+    def _evict_finished(self, sid=None, saved=False):
+        """Drop finished sweep payloads from hub RAM once persisted to disk (caller holds self._lock)."""
+        if sid and saved:
+            self._sweeps.pop(sid, None)
+            return
+        if sid and sid in self._sweeps:
+            for t in self._sweeps[sid].get("tasks") or ():
+                t.pop("prompt", None)
+        finished = [k for k, v in self._sweeps.items() if v.get("state") != "running"]
+        while len(finished) > MAX_RETAINED_FINISHED_SWEEPS:
+            self._sweeps.pop(finished.pop(0), None)
 
     def _public(self, sw):
         counts = {"pending": 0, "running": 0, "done": 0, "skipped_checkpoint": 0, "failed": 0, "cancelled": 0}
@@ -596,6 +664,13 @@ class SweepManager:
                                 error=rec.get("error"),
                             )
                             self._save(sw)
+                    except Exception as exc:
+                        with self._lock:
+                            t.update(
+                                status="cancelled" if cancel_ev.is_set() else "failed",
+                                error=f"{type(exc).__name__}: {exc}"[:400],
+                            )
+                            self._save(sw)
                     finally:
                         sem.release()
 
@@ -617,14 +692,25 @@ class SweepManager:
                     th.join()
             finally:
                 with self._lock:
+                    for t in sw["tasks"]:
+                        if t["status"] in ("pending", "running"):
+                            t["status"] = "cancelled" if cancel_ev.is_set() else "failed"
+                            if not t.get("error"):
+                                t["error"] = "cancelled" if cancel_ev.is_set() else "task terminated unexpectedly"
                     if cancel_ev.is_set():
                         sw["state"] = "cancelled"
-                    elif any(t["status"] == "failed" for t in sw["tasks"]):
-                        sw["state"] = "completed_with_errors"
-                    else:
+                    elif all(t["status"] in ("done", "skipped_checkpoint") for t in sw["tasks"]):
                         sw["state"] = "done"
+                    elif any(t["status"] == "pause_and_checkpoint" for t in sw["tasks"]) and not any(
+                        t["status"] not in ("done", "skipped_checkpoint", "pause_and_checkpoint")
+                        for t in sw["tasks"]
+                    ):
+                        sw["state"] = "paused_quota"
+                    else:
+                        sw["state"] = "completed_with_errors"
                     sw["finished_at"] = now()
-                    self._save(sw)
+                    saved = self._save(sw)
+                    self._evict_finished(sid, saved=saved)
 
         threading.Thread(target=drive, daemon=True).start()
         with self._lock:

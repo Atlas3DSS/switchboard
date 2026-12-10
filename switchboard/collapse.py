@@ -8,6 +8,7 @@ respawns/resumes the orchestrator on the highest-headroom healthy account from `
 
 Default `enabled=False` until explicitly turned ON by the owner (`sb collapse on`).
 """
+import threading
 import time
 
 from . import discovery, handoff, memory, queues, quota, spawner
@@ -69,9 +70,28 @@ def set_config(store, b):
     return config(store)
 
 
+_ARCHIVE_LOCK = threading.RLock()
+
+
 def archived(store):
     raw = store.setting(SETTING_ARCHIVE) or {}
     return dict(raw) if isinstance(raw, dict) else {}
+
+
+def _archive_put(store, aid, snap):
+    with _ARCHIVE_LOCK:
+        arc = archived(store)
+        arc[aid] = snap
+        store.set_setting(SETTING_ARCHIVE, arc)
+
+
+def _archive_pop(store, aid):
+    with _ARCHIVE_LOCK:
+        arc = archived(store)
+        removed = arc.pop(aid, None)
+        if removed is not None:
+            store.set_setting(SETTING_ARCHIVE, arc)
+        return removed
 
 
 def _agent_idle_seconds(hub, a, now_s):
@@ -175,9 +195,7 @@ def collapse_agent(hub, aid, reason="idle auto-collapse"):
         "cwd": a.get("cwd"), "session_id": a.get("session_id"), "role": a.get("role"),
         "is_lead": is_lead, "collapsed_at": now(), "reason": reason,
     }
-    arc = archived(hub.s)
-    arc[aid] = snap
-    hub.s.set_setting(SETTING_ARCHIVE, arc)
+    _archive_put(hub.s, aid, snap)
     hub.s.set_agent(aid, gone=1, state="stopped", pane=None)
     hub.s.event(aid, "system", f"collapsed cleanly ({reason}); transcript & memory preserved on disk for wake/resume")
     return snap
@@ -398,8 +416,7 @@ def wake_project_lead(hub, pid, *, agent_id=None, providers=None, governor=None,
             if fresh_sid:
                 upd["session_id"] = None
             hub.s.set_agent(aid, **upd)
-            arc.pop(aid, None)
-            hub.s.set_setting(SETTING_ARCHIVE, arc)
+            _archive_pop(hub.s, aid)
             hub.s.event(aid, "system",
                         f"woken on demand on {chosen_acct} ({chosen_prov}, min_left={lease['bottleneck_left_pct']}%)")
             return {"ok": True, "woken": True, "resumed": not fresh_sid, "agent": hub.agent_view(hub.s.agent(aid)),

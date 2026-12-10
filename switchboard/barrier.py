@@ -50,7 +50,7 @@ def unlimited(project):
     return project == MAINTAINERS
 
 BROWSERS = {"electron", "chrome", "chromium", "firefox", "firefox-bin", "brave", "msedge"}
-AGENT_CLIS = {"claude", "codex", "gemini", "hermes", "antigravity"}
+AGENT_CLIS = {"claude", "codex", "gemini", "hermes", "antigravity", "agy"}
 OWNER_PROGRAMS = ("switchboard.gate",)  # the paired phone's gate
 
 

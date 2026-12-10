@@ -7,6 +7,7 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 from switchboard import barrier, collapse, quota, spawner
 from switchboard.store import Store, iso_from_epoch, now
@@ -438,6 +439,187 @@ class SpawnerAndCollapseTests(unittest.TestCase):
                 os.environ.pop("SB_CODEX_BIN", None)
             else:
                 os.environ["SB_CODEX_BIN"] = old
+
+    def test_rate_limit_regex_ignores_traceback_numbers_and_matches_real_429(self):
+        for non_429 in (
+            'File "worker.py", line 1429, in run\nKeyError: "missing_col"',
+            "line 429: ValueError",
+            "port 8429 refused",
+            "processed 429 rows before failure",
+            "exit 4290",
+        ):
+            self.assertIsNone(spawner.RATE_LIMIT_RX.search(non_429), non_429)
+        for real_429 in (
+            "HTTP 429",
+            "HTTP/2 429",
+            "RESOURCE_EXHAUSTED (code 429): quota reached",
+            "API Error: 429",
+            "status_code=429",
+            "429 Too Many Requests",
+            "rate_limit exceeded",
+        ):
+            self.assertIsNotNone(spawner.RATE_LIMIT_RX.search(real_429), real_429)
+
+        accts = [
+            {"name": "acct-a", "kind": "antigravity", "config_dir": ""},
+            {"name": "acct-b", "kind": "antigravity", "config_dir": ""},
+            {"name": "acct-c", "kind": "antigravity", "config_dir": ""},
+        ]
+        use = {a["name"]: {"limits": [{"key": "session", "used": 10}, {"key": "weekly", "used": 10}]} for a in accts}
+
+        def bug_runner(prov, acct, prompt, **kw):
+            return 1, "", 'Traceback (most recent call last):\n  File "worker.py", line 1429, in run\nKeyError: "x"'
+
+        rec = spawner.run_ephemeral_task(
+            None, {"id": "tb-1", "prompt": "analyze"}, governor=self.gov, runner_fn=bug_runner,
+            default_providers=("antigravity",), max_retries=4, usage_override=use, accounts_override=accts,
+        )
+        self.assertFalse(rec["ok"])
+        self.assertEqual(rec["attempts"], 1)
+        self.assertEqual(rec["rate_limited_accounts"], [])
+        snap = self.gov.snapshot(providers=["antigravity"], usage_override=use, accounts_override=accts)
+        self.assertTrue(all(a["status"] == "READY" for a in snap["accounts"]))
+
+    def test_sweep_reports_quota_pause_and_worker_exception_accurately(self):
+        mgr = spawner.SweepManager(governor=self.gov)
+        accts = [{"name": "acct-1", "kind": "antigravity", "config_dir": ""}]
+        use_exhausted = {"acct-1": {"limits": [{"key": "session", "used": 100}]}}
+        sw_a = mgr.start(
+            self.hub,
+            {"project": "alpha", "providers": ["antigravity"], "tasks": [
+                {"id": "t1", "prompt": "work 1"},
+                {"id": "t2", "prompt": "work 2"},
+            ]},
+            runner_fn=lambda *a, **kw: (0, "ok", ""),
+            usage_override=use_exhausted, accounts_override=accts,
+        )
+        deadline = time.time() + 10
+        while sw_a["state"] == "running" and time.time() < deadline:
+            time.sleep(0.02)
+            sw_a = mgr.get(sw_a["id"])
+        self.assertEqual(sw_a["state"], "paused_quota")
+        self.assertEqual(sw_a["counts"].get("pause_and_checkpoint"), 2)
+
+        use_healthy = {"acct-1": {"limits": [{"key": "session", "used": 10}]}}
+        sw_b = mgr.start(
+            self.hub,
+            {"project": "alpha", "providers": ["antigravity"], "tasks": [
+                {"id": "t1", "prompt": "ok task"},
+                {"id": "t2", "prompt_file": os.path.join(self.tmp.name, "missing_prompt.txt")},
+            ]},
+            runner_fn=lambda *a, **kw: (0, "ok", ""),
+            usage_override=use_healthy, accounts_override=accts,
+        )
+        deadline = time.time() + 10
+        while sw_b["state"] == "running" and time.time() < deadline:
+            time.sleep(0.02)
+            sw_b = mgr.get(sw_b["id"])
+        self.assertEqual(sw_b["state"], "completed_with_errors")
+        self.assertEqual(sw_b["counts"]["done"], 1)
+        self.assertEqual(sw_b["counts"]["failed"], 1)
+        self.assertEqual(sw_b["counts"]["running"], 0)
+        by_id = {t["id"]: t for t in sw_b["tasks"]}
+        self.assertIn("FileNotFoundError", by_id["t2"]["error"])
+
+    def test_sweep_evicts_finished_sweeps_from_ram_and_serves_from_disk(self):
+        mgr = spawner.SweepManager(governor=self.gov)
+        accts = [{"name": "acct-1", "kind": "antigravity", "config_dir": ""}]
+        use = {"acct-1": {"limits": [{"key": "session", "used": 5}]}}
+        sids = []
+        for i in range(40):
+            sw = mgr.start(
+                self.hub,
+                {"project": "alpha", "providers": ["antigravity"],
+                 "tasks": [{"id": f"t{i}", "prompt": f"p-{i}-" + ("X" * 8192)}]},
+                runner_fn=lambda *a, **kw: (0, "ok", ""),
+                usage_override=use, accounts_override=accts,
+            )
+            sids.append(sw["id"])
+        deadline = time.time() + 15
+        while mgr.has_running() and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(len(mgr._sweeps), 0)
+        # Persisted sweeps remain readable via get() and list_sweeps()
+        last = mgr.get(sids[-1])
+        self.assertEqual(last["state"], "done")
+        self.assertEqual(last["counts"]["done"], 1)
+        listed_ids = {s["id"] for s in mgr.list_sweeps(project="alpha", limit=50)}
+        self.assertIn(sids[-1], listed_ids)
+
+    def test_large_antigravity_prompt_uses_stream_json_and_codex_cleans_tempfile_on_popen_error(self):
+        fake_agy = os.path.join(self.tmp.name, "fake-agy-stream.py")
+        with open(fake_agy, "w", encoding="utf-8") as f:
+            f.write(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "assert '--input-format' in sys.argv and 'stream-json' in sys.argv\n"
+                "assert '--output-format' in sys.argv\n"
+                "line = sys.stdin.readline()\n"
+                "msg = json.loads(line)\n"
+                "content = msg['message']['content']\n"
+                "print(json.dumps({'event': 'init', 'conversation_id': 'c1'}))\n"
+                "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': f'LEN:{len(content)}'}}))\n"
+            )
+        os.chmod(fake_agy, 0o755)
+        old_agy = os.environ.get("SB_ANTIGRAVITY_BIN")
+        old_codex = os.environ.get("SB_CODEX_BIN")
+        old_tmpdir = os.environ.get("TMPDIR")
+        subtmp = os.path.join(self.tmp.name, "codex-leak-check")
+        os.makedirs(subtmp, exist_ok=True)
+        try:
+            os.environ["SB_ANTIGRAVITY_BIN"] = fake_agy
+            big_prompt = "A" * 140_000
+            rc, out, err = spawner._exec_cli_task("antigravity", "antigravity", big_prompt, cwd=self.tmp.name, timeout_s=15)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(out, "LEN:140000")
+
+            # Codex Popen failure must clean up sb-codex-out-*.txt temp files
+            os.environ["TMPDIR"] = subtmp
+            tempfile.tempdir = subtmp
+            os.environ["SB_CODEX_BIN"] = os.path.join(subtmp, "missing-codex-bin")
+            with mock.patch.object(spawner, "resolve_cli_bin", return_value=os.path.join(subtmp, "missing-codex-bin")):
+                for _ in range(5):
+                    with self.assertRaises(OSError):
+                        spawner._exec_cli_task("codex", "oai", "hello", cwd=self.tmp.name, timeout_s=10)
+            leaked = [fn for fn in os.listdir(subtmp) if fn.startswith("sb-codex-out-")]
+            self.assertEqual(leaked, [])
+        finally:
+            tempfile.tempdir = None
+            for k, v in (("SB_ANTIGRAVITY_BIN", old_agy), ("SB_CODEX_BIN", old_codex), ("TMPDIR", old_tmpdir)):
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_wake_project_lead_preserves_concurrently_collapsed_agent(self):
+        self.store.x(
+            "INSERT INTO projects(id,name,archived,paused,lead,updated_at) VALUES(?,?,0,0,?,?)",
+            ("beta", "Beta", "beta-lead", now()),
+        )
+        old_ts = iso_from_epoch(self.now_s - 7200)
+        for aid, pid in (("alpha-lead", "alpha"), ("beta-lead", "beta")):
+            self.store.x(
+                "INSERT INTO agents(id,project,title,provider,account,model,mode,session_id,paused,gone,state,last_activity,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,0,0,'idle',?,?)",
+                (aid, pid, aid, "antigravity", "agy-mid", "gemini-4-neon-high", "terminal", f"sid-{aid}", old_ts, old_ts),
+            )
+        collapse.collapse_agent(self.hub, "alpha-lead", reason="idle")
+        self.assertIn("alpha-lead", collapse.archived(self.store))
+
+        class InterleavingGov(quota.QuotaGovernor):
+            def lease(inner_self, *args, **kwargs):
+                collapse.collapse_agent(self.hub, "beta-lead", reason="idle")
+                return super().lease(*args, **kwargs)
+
+        res = collapse.wake_project_lead(
+            self.hub, "alpha", providers="antigravity", governor=InterleavingGov(),
+            usage_override=self.use, accounts_override=self.accts,
+        )
+        self.assertTrue(res["ok"])
+        arc = collapse.archived(self.store)
+        self.assertNotIn("alpha-lead", arc)
+        self.assertIn("beta-lead", arc)
+        self.assertEqual(self.store.agent("beta-lead")["gone"], 1)
 
 
 if __name__ == "__main__":

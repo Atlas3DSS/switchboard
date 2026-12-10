@@ -257,6 +257,45 @@ class Barrier(unittest.TestCase):
         self.assertNotIn("theirs", json.dumps(v))
         self.assertEqual(v["placers"]["workboard"]["jobs"][1]["project"], "(another project)")
 
+    def test_unmanaged_agy_and_gemini_cli_not_granted_owner_surface(self):
+        """Unmanaged agent CLIs (agy, gemini, codex, claude, hermes) on a TTY must not inherit owner_surface=True."""
+        base_bash = {"pid": 2000, "ppid": 1, "tty": 34816, "comm": "bash", "env": {}, "argv": ["-bash"]}
+        base_sb = {"pid": 2002, "ppid": 2001, "tty": 34816, "comm": "python3",
+                   "env": {"SB_HUB": "http://127.0.0.1:7777"}, "argv": ["python3", "/usr/local/bin/sb", "halt"]}
+
+        for cli in ("agy", "gemini", "codex", "claude", "hermes"):
+            procs = {
+                2000: base_bash,
+                2001: {"pid": 2001, "ppid": 2000, "tty": 34816, "comm": cli,
+                       "env": {"SB_HUB": "http://127.0.0.1:7777"}, "argv": [f"/usr/local/bin/{cli}", "-p", "hi"]},
+                2002: base_sb,
+            }
+            self.assertTrue(barrier._is_cli(procs[2001]), cli)
+            with mock.patch.object(barrier, "_inode", return_value="12345"), \
+                 mock.patch.object(barrier, "_holder", return_value=2002), \
+                 mock.patch.object(barrier, "_cgroup_is_agents", return_value=False), \
+                 mock.patch.object(barrier, "_proc", side_effect=lambda p, m=procs: m.get(p)):
+                caller = barrier.identify(50001, 7777, hub_pid=9999)
+            self.assertTrue(caller.unmanaged, cli)
+            self.assertFalse(caller.owner_surface, cli)
+            self.assertIsNone(caller.agent, cli)
+
+        # Managed agy session (with SB_AGENT set) still resolves to its agent id, not unmanaged
+        managed = {
+            2000: base_bash,
+            2001: {"pid": 2001, "ppid": 2000, "tty": 34816, "comm": "agy",
+                   "env": {"SB_HUB": "http://127.0.0.1:7777", "SB_AGENT": "chem"}, "argv": ["/usr/local/bin/agy"]},
+            2002: {**base_sb, "env": {"SB_HUB": "http://127.0.0.1:7777", "SB_AGENT": "chem"}},
+        }
+        with mock.patch.object(barrier, "_inode", return_value="12345"), \
+             mock.patch.object(barrier, "_holder", return_value=2002), \
+             mock.patch.object(barrier, "_cgroup_is_agents", return_value=False), \
+             mock.patch.object(barrier, "_proc", side_effect=lambda p: managed.get(p)):
+            caller = barrier.identify(50002, 7777, hub_pid=9999)
+        self.assertEqual(caller.agent, "chem")
+        self.assertFalse(caller.unmanaged)
+        self.assertFalse(caller.owner_surface)
+
 
 if __name__ == "__main__":
     unittest.main()
