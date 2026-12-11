@@ -28,6 +28,17 @@ def _ts_epoch(val):
         return None
     if isinstance(val, (int, float)):
         return float(val)
+    if isinstance(val, str):
+        s = val.strip()
+        if s.endswith(("Z", "z")):
+            s = s[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(s)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            pass
     t = epoch(val)
     return t if t else None
 
@@ -190,7 +201,7 @@ def _scan_codex(path, start_s, end_s):
                 cr = max(0, int(last.get("cached_input_tokens") or 0))
                 out_tok = max(0, int(last.get("output_tokens") or 0))
                 tc_events.append((ts, out_tok, max(0, inp - cr), cr))
-    return (tur_events if seen_resp or tur_events else tc_events), cwd_hint, parse_errors
+    return (tur_events if tur_events else tc_events), cwd_hint, parse_errors
 
 
 def _scan_claude(path, start_s, end_s):
@@ -238,12 +249,13 @@ def _scan_claude(path, start_s, end_s):
 
 def _discover_provider_files(prov, cfg_dir, cutoff_s):
     """List recent transcript files under one account's config_dir (read-only, bounded by mtime)."""
+    base = glob.escape(cfg_dir)
     if prov == "antigravity":
-        pat = os.path.join(cfg_dir, "brain", "*", ".system_generated", "logs", "transcript.jsonl")
+        pat = os.path.join(base, "brain", "*", ".system_generated", "logs", "transcript.jsonl")
     elif prov == "codex":
-        pat = os.path.join(cfg_dir, "sessions", "*", "*", "*", "rollout-*.jsonl")
+        pat = os.path.join(base, "sessions", "*", "*", "*", "rollout-*.jsonl")
     elif prov == "claude":
-        pat = os.path.join(cfg_dir, "projects", "*", "*.jsonl")
+        pat = os.path.join(base, "projects", "*", "*.jsonl")
     else:
         return []
     out = []
@@ -278,7 +290,7 @@ def _sid_from_path(prov, path):
 def _progress_events(store, start_s, end_s):
     """Collect verified progress events [(kind, ts, project)] from hub.db inside [start_s, end_s]."""
     out = []
-    start_iso = iso_from_epoch(start_s)
+    start_iso = iso_from_epoch(max(0.0, start_s - 1.0))
     try:
         for r in store.q("SELECT project, at FROM attests WHERE ok=1 AND at>=?", (start_iso,)):
             ts = _ts_epoch(r.get("at"))

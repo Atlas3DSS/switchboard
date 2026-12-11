@@ -14,7 +14,7 @@ import os
 import re
 import time
 
-from . import branches, hosts, jobs
+from . import branches, collar, hosts, jobs
 from .store import epoch, iso_from_epoch, now
 
 POOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
@@ -182,8 +182,11 @@ def _recipients(hub, task, pool_row):
 
 
 # ---------- CRUD ----------
-def upsert_pool(hub, name, upd):
+def upsert_pool(hub, name, upd, *, actor=None):
     """Create or update a pool's host, min_queue, alert_cooldown_s, notify_agents, or paused flag."""
+    act = actor if actor is not None else ((upd or {}).get("from") or (upd or {}).get("agent"))
+    blen = len(json.dumps(upd or {}, default=str).encode("utf-8"))
+    collar.check_egress(hub, act, "chain", byte_len=blen)
     init(hub.s)
     name = (name or "").strip()
     if not POOL_RE.match(name):
@@ -206,20 +209,27 @@ def upsert_pool(hub, name, upd):
         notify = _jlist(cur["notify_agents"]) if cur else []
     paused = int(bool(upd["paused"])) if "paused" in upd and upd["paused"] is not None \
         else (int(cur["paused"]) if cur else 0)
-    ts = now()
-    hub.s.x(
-        """INSERT INTO chain_pools(name,host,gpu_required,min_queue,alert_cooldown_s,notify_agents,paused,updated_at)
-           VALUES(?,?,?,?,?,?,?,?)
-           ON CONFLICT(name) DO UPDATE SET host=excluded.host, gpu_required=excluded.gpu_required,
-           min_queue=excluded.min_queue, alert_cooldown_s=excluded.alert_cooldown_s,
-           notify_agents=excluded.notify_agents, paused=excluded.paused, updated_at=excluded.updated_at""",
-        (name, host, gpu_req, min_q, cool, json.dumps(notify), paused, ts),
-    )
+    with collar._COLLAR_LOCK:
+        collar.check_egress(hub, act, "chain", byte_len=blen)
+        ts = now()
+        with hub.s.tx():
+            hub.s.x(
+                """INSERT INTO chain_pools(name,host,gpu_required,min_queue,alert_cooldown_s,notify_agents,paused,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?)
+                   ON CONFLICT(name) DO UPDATE SET host=excluded.host, gpu_required=excluded.gpu_required,
+                   min_queue=excluded.min_queue, alert_cooldown_s=excluded.alert_cooldown_s,
+                   notify_agents=excluded.notify_agents, paused=excluded.paused, updated_at=excluded.updated_at""",
+                (name, host, gpu_req, min_q, cool, json.dumps(notify), paused, ts),
+            )
     return _pool_view(hub.s.one("SELECT * FROM chain_pools WHERE name=?", (name,)))
 
 
 def add(hub, b):
     """Enqueue a chained or standing soak task onto a pool and try to dispatch right away."""
+    collar.check_egress(
+        hub, b.get("agent") or b.get("from"), "chain",
+        byte_len=len(json.dumps(b, default=str).encode("utf-8")),
+    )
     init(hub.s)
     pool_name = (b.get("pool") or "default").strip()
     pool = hub.s.one("SELECT * FROM chain_pools WHERE name=?", (pool_name,))
@@ -267,15 +277,21 @@ def add(hub, b):
     if not project:
         ag = hub.s.agent(agent)
         project = ag["project"] if ag else "switchboard"
-    ts = now()
-    cur = hub.s.x(
-        """INSERT INTO chain_tasks(pool,name,project,agent,cwd,argv,threads,mem_mib,gpu_mib,gpu_uuid,hours,lane,
-           priority,after_id,after_job,soak,max_runs,runs_done,max_attempts,attempts,notify,state,created_at,updated_at)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,0,?,'queued',?,?)""",
-        (pool_name, name, project, agent, cwd, json.dumps(argv), threads, mem_mib, gpu_mib, gpu_uuid, hours, lane,
-         priority, after_id, after_job, soak, max_runs, max_attempts, json.dumps(notify), ts, ts),
-    )
-    tid = cur.lastrowid
+    with collar._COLLAR_LOCK:
+        collar.check_egress(
+            hub, b.get("agent") or b.get("from"), "chain",
+            byte_len=len(json.dumps(b, default=str).encode("utf-8")),
+        )
+        ts = now()
+        with hub.s.tx():
+            cur = hub.s.x(
+                """INSERT INTO chain_tasks(pool,name,project,agent,cwd,argv,threads,mem_mib,gpu_mib,gpu_uuid,hours,lane,
+                   priority,after_id,after_job,soak,max_runs,runs_done,max_attempts,attempts,notify,state,created_at,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,0,?,'queued',?,?)""",
+                (pool_name, name, project, agent, cwd, json.dumps(argv), threads, mem_mib, gpu_mib, gpu_uuid, hours, lane,
+                 priority, after_id, after_job, soak, max_runs, max_attempts, json.dumps(notify), ts, ts),
+            )
+            tid = cur.lastrowid
     try:
         dispatch(hub, only_pool=pool_name)
     except Exception:
@@ -303,40 +319,46 @@ def show(hub, tid):
 
 def action(hub, tid, act, who="owner"):
     """pause | resume | cancel | retry one chain task."""
+    blen = len(str(act or "").encode("utf-8"))
+    collar.check_egress(hub, who, "chain", byte_len=blen)
     r = _task_row(hub, tid)
-    ts = now()
-    if act == "pause":
-        if r["state"] in ("done", "cancelled"):
-            raise ValueError(f"chain #{tid} is already {r['state']}")
-        hub.s.x("UPDATE chain_tasks SET state='paused', updated_at=? WHERE id=?", (ts, r["id"]))
-    elif act == "resume":
-        if r["state"] not in ("paused", "failed"):
-            raise ValueError(f"chain #{tid} is {r['state']}, not paused/failed")
-        hub.s.x("UPDATE chain_tasks SET state='queued', retry_after=NULL, last_error=NULL, updated_at=? WHERE id=?",
-                (ts, r["id"]))
+    should_dispatch = False
+    if act == "cancel" and r["state"] == "running" and r.get("job_id"):
+        try:
+            jobs.stop(hub, r["job_id"], who, reason=f"chain #{tid} cancelled")
+        except Exception:
+            pass
+    with collar._COLLAR_LOCK:
+        collar.check_egress(hub, who, "chain", byte_len=blen)
+        with hub.s.tx():
+            r = _task_row(hub, tid)
+            ts = now()
+            if act == "pause":
+                if r["state"] in ("done", "cancelled"):
+                    raise ValueError(f"chain #{tid} is already {r['state']}")
+                hub.s.x("UPDATE chain_tasks SET state='paused', updated_at=? WHERE id=?", (ts, r["id"]))
+            elif act == "resume":
+                if r["state"] not in ("paused", "failed"):
+                    raise ValueError(f"chain #{tid} is {r['state']}, not paused/failed")
+                hub.s.x("UPDATE chain_tasks SET state='queued', retry_after=NULL, last_error=NULL, updated_at=? WHERE id=?",
+                        (ts, r["id"]))
+                should_dispatch = True
+            elif act == "retry":
+                if r["state"] == "running":
+                    raise ValueError(f"chain #{tid} is running")
+                hub.s.x("UPDATE chain_tasks SET state='queued', attempts=0, retry_after=NULL, last_error=NULL, "
+                        "finished_at=NULL, updated_at=? WHERE id=?", (ts, r["id"]))
+                should_dispatch = True
+            elif act == "cancel":
+                hub.s.x("UPDATE chain_tasks SET state='cancelled', finished_at=?, updated_at=? WHERE id=?",
+                        (ts, ts, r["id"]))
+            else:
+                raise ValueError(f"unknown action {act!r}")
+    if should_dispatch:
         try:
             dispatch(hub, only_pool=r["pool"])
         except Exception:
             pass
-    elif act == "retry":
-        if r["state"] == "running":
-            raise ValueError(f"chain #{tid} is running")
-        hub.s.x("UPDATE chain_tasks SET state='queued', attempts=0, retry_after=NULL, last_error=NULL, "
-                "finished_at=NULL, updated_at=? WHERE id=?", (ts, r["id"]))
-        try:
-            dispatch(hub, only_pool=r["pool"])
-        except Exception:
-            pass
-    elif act == "cancel":
-        if r["state"] == "running" and r.get("job_id"):
-            try:
-                jobs.stop(hub, r["job_id"], who, reason=f"chain #{tid} cancelled")
-            except Exception:
-                pass
-        hub.s.x("UPDATE chain_tasks SET state='cancelled', finished_at=?, updated_at=? WHERE id=?",
-                (ts, ts, r["id"]))
-    else:
-        raise ValueError(f"unknown action {act!r}")
     return show(hub, tid)
 
 

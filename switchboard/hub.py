@@ -16,10 +16,10 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import accounts, autoclear, autopilot, barrier, boardwatch, branches, chains, claims, collapse, config, credits, discovery, exhausted, fieldnotes, fleet, ghost, handoff, helpers, hosts, inbox, ingine, insights, jobs, kill, leasedecay, ledger, memory, nodes, omni, orphans, queues, quota, rewind, seal, spawner, team, terminals, tokenrate, trace, vast, phone, retention, sessions, shared, sources, transcript, ws
+from . import accounts, autoclear, autopilot, barrier, boardwatch, branches, chains, claims, collapse, collar, config, credits, discovery, exhausted, fieldnotes, fleet, ghost, handoff, helpers, hosts, inbox, ingine, insights, jobs, kill, leasedecay, ledger, memory, nodes, omni, orphans, queues, quota, rewind, seal, spawner, team, terminals, tokenrate, trace, vast, phone, retention, sessions, shared, sources, transcript, ws
 from .runner import Runner
 from .terminals import PROVIDERS, NeedsConfirm, Terminals, is_fable
-from .store import STATE, Store, epoch, iso_from_epoch, new_id, now, save_upload, upload_path
+from .store import STATE, Store, epoch, iso_from_epoch, new_id, now, save_upload, upload_meta, upload_meta_checked, upload_path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEB = os.path.join(ROOT, "web")
@@ -241,9 +241,11 @@ class Hub:
         shared.read_grants = self.s.read_grants
         shared.outside = self.s.outside
         self.r = Runner(self.s)
+        self.r.hub = self
         self.t = Terminals(self.s)
         self.t.hub = self
         self.omni = omni.OmniBus(self)
+        self.sweeps = spawner.SWEEPS
         from . import antigravity
         antigravity.NO_XHIGH.update(self.s.setting("agy_no_xhigh", []) or [])  # models the API refused XHigh for
         self.source_cache = {}
@@ -252,7 +254,11 @@ class Hub:
         self._usage_checked = {}  # agent id -> (path, size, mtime_ns, checked_at) last read for usage_stats
         self._decision_cond = threading.Condition()
         self._decision_gen = 0
+        self.owner_token = barrier.ensure_owner_token(self.s.state_dir)
+        self._agent_pids = {}  # live hub-recorded {pid: (agent_id, start_time_ticks)} for verified peer-PID authentication
         self.stop_flag = threading.Event()
+        self.http = None
+        self._http_bound = False
         self.seed()
         self.ensure_project_dirs()
         self.focus = self.s.setting("owner_focus")
@@ -558,6 +564,7 @@ class Hub:
         a = self.s.agent(aid)
         if not a:
             raise LookupError(aid)
+        collar.check_lock_action(self, aid, "relaunch")
         if a.get("role") == "desk" or a["provider"] not in PROVIDERS or a["provider"] == "shell":
             raise ValueError("only agent CLIs can be relaunched (not the Switchboard chat or a shell)")
         upd = {k: (b[k] or None) for k in ("model", "effort") if k in b}
@@ -772,49 +779,75 @@ class Hub:
         return [a for a in self.s.agents() if a["project"] == pid and a.get("role") != "desk"
                 and discovery.transcript_format(a["provider"]) and not a.get("ghost")]  # a ghost shares nothing
 
-    def project_context(self, pid, viewer=None, notes=12):
+    def project_context(self, pid, viewer=None, notes=12, *, viewer_verified=True):
         pid = self.context_scope(viewer, pid, read=True)
         mine = (self.s.agent(viewer) or {}).get("project") if viewer and viewer != "owner" else None
         use = self.handoff.cached_usage()
         out = []
         for a in self.project_agents(pid):
-            asked, said = shared.last_exchange(self.transcript_of(a), a["provider"])
+            red = collar.is_redacted(self, a["id"], viewer, verified=viewer_verified)
+            if red:
+                asked, said = collar.REDACTED_MARKER, collar.REDACTED_MARKER
+            else:
+                asked, said = shared.last_exchange(self.transcript_of(a), a["provider"])
+            ex = self.agent_exhausted(a, use=use)
+            if red and ex:
+                ex = exhausted.redact(ex)
             out.append({"id": a["id"], "title": a["title"], "provider": a["provider"], "model": a["model"],
                         "state": self.t.status(a)["state"], "last_activity": a["last_activity"],
-                        "exhausted": self.agent_exhausted(a, use=use),
+                        "exhausted": ex,
                         "forked_from": (json.loads(a.get("fork_from") or "null") or {}).get("agent"),
                         "asked": asked, "said": said, "you": a["id"] == viewer})
         notes = self.s.q("SELECT * FROM notes WHERE project=? ORDER BY id DESC LIMIT ?",
                          (pid, max(0, min(int(notes), 200))))
-        notes_out = [{**n, "kind": n.get("kind") or "note",
-                      "audit_weight": 0 if (n.get("kind") or "note") == "ethnographic" else None}
-                     for n in reversed(notes)]
+        notes_out = []
+        for n in reversed(notes):
+            row_n = {**n, "kind": n.get("kind") or "note",
+                     "audit_weight": 0 if (n.get("kind") or "note") == "ethnographic" else None}
+            if row_n.get("agent") and collar.is_redacted(self, row_n.get("agent"), viewer, verified=viewer_verified):
+                row_n["text"] = collar.REDACTED_MARKER
+                row_n["redacted"] = True
+            notes_out.append(row_n)
+        eth_out = []
+        for en in shared.ethnographic_notes(self.s, pid, limit=20):
+            if en.get("agent") and collar.is_redacted(self, en.get("agent"), viewer, verified=viewer_verified):
+                eth_out.append({**en, "text": collar.REDACTED_MARKER, "redacted": True})
+            else:
+                eth_out.append(en)
         return {"project": pid, "agents": out, "notes": notes_out,
-                "ethnographic_notes": shared.ethnographic_notes(self.s, pid, limit=20),
+                "ethnographic_notes": eth_out,
                 "read_only": bool(mine and mine != pid),
                 "notes_total": self.s.one("SELECT COUNT(*) n FROM notes WHERE project=?", (pid,))["n"],
                 "memory": memory.flag(self.s, pid), "reads": [g["id"] for g in self.s.read_grants(pid)]}
 
-    def agent_context(self, aid, viewer=None, n=12, tools=False):
+    def agent_context(self, aid, viewer=None, n=12, tools=False, *, viewer_verified=True):
         self.context_scope(viewer, aid=aid, read=True)
         a = self.s.agent(aid)
+        if collar.is_redacted(self, aid, viewer, verified=viewer_verified):
+            return {"agent": aid, "project": a["project"], "text": collar.REDACTED_MARKER, "redacted": True}
         return {"agent": aid, "project": a["project"], "text": shared.digest(self.transcript_of(a), a["provider"],
                                                                               max(1, min(int(n), 200)), tools)}
 
-    def context_search(self, pid, q, viewer=None, limit=20):
+    def context_search(self, pid, q, viewer=None, limit=20, *, viewer_verified=True):
         pid = self.context_scope(viewer, pid, read=True)
-        srcs = [(a["id"], self.transcript_of(a), a["provider"]) for a in self.project_agents(pid)]
-        srcs += memory.past_sources(self.s, pid, [p for _, p, _ in srcs])  # conversations cleared since
+        agents = self.project_agents(pid)
+        all_paths = [p for p in (self.transcript_of(a) for a in agents) if p]
+        srcs = [(a["id"], self.transcript_of(a), a["provider"])
+                for a in agents if not collar.is_redacted(self, a["id"], viewer, verified=viewer_verified)]
+        past = memory.past_sources(self.s, pid, all_paths)  # conversations cleared since
+        srcs += [s for s in past if not collar.is_redacted(self, s[0].split(" ", 1)[0], viewer, verified=viewer_verified)]
         return {"project": pid, "hits": shared.search(srcs, q, max(1, min(int(limit), 100)))}
 
     def add_note(self, b):
-        explicit = "ethnographic" if b.get("ethnographic") else b.get("kind")
-        kind = shared.detect_note_kind(b.get("text"), explicit_kind=explicit)
-        text = shared.normalize_note_text(b.get("text"), kind=kind)
         frm = b.get("from") or "owner"
-        pid = self.context_scope(frm, b.get("project"))
-        self.s.x("INSERT INTO notes(project,agent,kind,text,created_at) VALUES(?,?,?,?,?)",
-                 (pid, frm, kind, text, now()))
+        with collar._COLLAR_LOCK:
+            collar.check_egress(self, frm, "note", byte_len=len(str(b.get("text") or "").encode("utf-8")))
+            explicit = "ethnographic" if b.get("ethnographic") else b.get("kind")
+            kind = shared.detect_note_kind(b.get("text"), explicit_kind=explicit)
+            text = shared.normalize_note_text(b.get("text"), kind=kind)
+            pid = self.context_scope(frm, b.get("project"))
+            self.s.x("INSERT INTO notes(project,agent,kind,text,created_at) VALUES(?,?,?,?,?)",
+                     (pid, frm, kind, text, now()))
         if kind == "ethnographic" and frm == "owner":
             try:
                 fieldnotes.maybe_append_from_owner(self, pid, text, require_prefix=False)
@@ -832,7 +865,10 @@ class Hub:
             raise ValueError("beside must be an agent (not a shell)")
         if not task:
             raise ValueError("task is required")
+        collar.check_egress(self, b.get("from"), "summon", byte_len=len(task.encode("utf-8")))
         self.check_cross_project(b.get("from"), src)
+        if bool(b.get("fork")) and collar.is_redacted(self, src["id"], None, verified=False):
+            raise PermissionError("cannot fork a blinded/collared agent session")
         fork = bool(b.get("fork")) and bool(src.get("session_id")) and src["provider"] in ("claude", "codex")  # the others cannot fork
         if fork and not self.transcript_of(src):
             fork = False  # nothing said yet: there is nothing to copy
@@ -915,7 +951,7 @@ class Hub:
                 self._reply_checked[a["id"]] = fsig
             if ts and ts != a.get("last_reply_at"):
                 self.s.set_agent(a["id"], last_reply_at=ts, last_text=text[-400:])
-            if a.get("project") and not a.get("ghost"):
+            if a.get("project") and not a.get("ghost") and not collar.is_redacted(self, a["id"], None):
                 try:
                     for txt in shared.capture_ethnographic_from_transcript(self.s, a["project"], path, a["provider"]):
                         fieldnotes.maybe_append_from_owner(self, a["project"], txt, require_prefix=True)
@@ -973,21 +1009,56 @@ class Hub:
                 upd["last_turn"] = json.dumps(u["last_turn"])
             self.s.set_agent(a["id"], **upd)
 
-    def start(self):
-        if os.environ.get("SB_DISCOVER") == "0":  # do not list Claude/Codex sessions started outside Switchboard
-            self.sync_observed = lambda: None
-        for fn, every in ((self.refresh_usage, 30), (self.delivery, 1.5), (self.sync_observed, 8), (self.probe_sources, 60),
-                          (self.terminal_tick, 1.0), (self.refresh_replies, 5), (accounts.poll, 120),
-                          (lambda: credits.tick(self), credits.TTL_S),
-                          (self.handoff.tick, 3), (self.gather_tick, 3), (self.quota_tick, 60),
-                          (lambda: inbox.expire(self), 60), (self.omni.poll_watches, 1.5), (lambda: helpers.tick(self), 5),
-                          (self.index_sessions, 120), (self.fleet_tick, hosts.PROBE_S),
-                          (lambda: memory.tick(self), 5), (lambda: memory.idle_sweep(self), memory.IDLE_EVERY_S),
-                          (lambda: retention.sweep(self), retention.EVERY_S), (lambda: fleet.work_nudge(self), 600),
-                          (lambda: orphans.tick(self), orphans.TICK_EVERY_S),
-                          (self.insights.tick, 30), (lambda: leasedecay.tick(self), leasedecay.EVERY_S)):
-            threading.Thread(target=self.loop, args=(fn, every), daemon=True).start()
-        self.vast.start_loop()
+    def start(self, host=None, port=None):
+        """Bind listening socket FIRST (when `port` is given), then reconcile orphaned sweeps/claims and start loops.
+
+        V7-S2-02: never invokes `recover_orphaned_claims()` unless this hub actually bound a listening socket.
+        """
+        srv = None
+        if port is not None:
+            srv = ThreadingHTTPServer((host or "127.0.0.1", port), make_handler(self))
+            self.http = srv
+            self._http_bound = True
+        try:
+            if self._http_bound:
+                getattr(self, "sweeps", spawner.SWEEPS).reconcile_orphaned()
+                try:
+                    self.omni.recover_orphaned_claims()
+                except Exception:
+                    pass
+            if os.environ.get("SB_DISCOVER") == "0":  # do not list Claude/Codex sessions started outside Switchboard
+                self.sync_observed = lambda: None
+            for fn, every in ((self.refresh_usage, 30), (self.delivery, 1.5), (self.sync_observed, 8), (self.probe_sources, 60),
+                              (self.terminal_tick, 1.0), (self.refresh_replies, 5), (accounts.poll, 120),
+                              (lambda: credits.tick(self), credits.TTL_S),
+                              (self.handoff.tick, 3), (self.gather_tick, 3), (self.quota_tick, 60),
+                              (lambda: inbox.expire(self), 60), (self.omni.poll_watches, 1.5), (lambda: helpers.tick(self), 5),
+                              (self.index_sessions, 120), (self.fleet_tick, hosts.PROBE_S),
+                              (lambda: memory.tick(self), 5), (lambda: memory.idle_sweep(self), memory.IDLE_EVERY_S),
+                              (lambda: retention.sweep(self), retention.EVERY_S), (lambda: fleet.work_nudge(self), 600),
+                              (lambda: orphans.tick(self), orphans.TICK_EVERY_S),
+                              (self.insights.tick, 30), (lambda: leasedecay.tick(self), leasedecay.EVERY_S)):
+                threading.Thread(target=self.loop, args=(fn, every), daemon=True).start()
+            self.vast.start_loop()
+        except Exception:
+            if srv is not None:
+                self._http_bound = False
+                self.http = None
+                srv.server_close()
+            raise
+        return srv
+
+    def stop(self):
+        """Stop background loops and mark this hub unbound."""
+        self._http_bound = False
+        self.stop_flag.set()
+        srv = self.http
+        self.http = None
+        if srv is not None:
+            try:
+                srv.server_close()
+            except OSError:
+                pass
 
     # ---------- views ----------
     def lead_of(self, pid, proj=None, agents=None, seat_info=None, stored_all=None):
@@ -1020,7 +1091,345 @@ class Hub:
         """Unified out-of-tokens / out-of-context state for one agent, or None when healthy."""
         return exhausted.status(self, a, use=use)
 
-    def agent_view(self, a, leads=None, marks=None, use=None):
+    def register_agent_pid(self, aid, pid, start_time=None):
+        """Record a live hub-launched process `(pid, start_time_ticks)` for `aid` (never the hub's own PID)."""
+        p = int(pid)
+        if p <= 1 or p == os.getpid():
+            raise ValueError("cannot register invalid or hub PID")
+        if not aid or aid in ("owner", "system") or not self.s.agent(aid):
+            raise LookupError(str(aid))
+        st = barrier._proc_start_time(p) if start_time is None else int(start_time)
+        if st is None:
+            raise ValueError(f"cannot determine process start_time for PID {p}")
+        self._agent_pids[p] = (aid, int(st))
+
+    def unregister_agent_pid(self, pid):
+        self._agent_pids.pop(int(pid), None)
+
+    def live_agent_pids(self):
+        """Return `{pid: (agent_id, start_time_ticks)}` for live hub-recorded processes verified against
+        `/proc/<pid>/stat` starttime; prunes stale or reused PIDs (F02)."""
+        own = os.getpid()
+        pids = {}
+        for p, rec in list(getattr(self, "_agent_pids", {}).items()):
+            if not isinstance(rec, (tuple, list)) or len(rec) != 2:
+                self._agent_pids.pop(p, None)
+                continue
+            aid, rec_st = rec
+            live_st = barrier._proc_start_time(p) if (p and int(p) != own) else None
+            if live_st is not None and rec_st is not None and int(live_st) == int(rec_st):
+                ag = self.s.agent(aid)
+                if ag and not ag.get("gone") and ag.get("provider") != "shell":
+                    pids[int(p)] = (aid, int(rec_st))
+                else:
+                    self._agent_pids.pop(p, None)
+            else:
+                self._agent_pids.pop(p, None)
+        for aid, term in list((getattr(self.t, "terms", None) or {}).items()):
+            ag = self.s.agent(aid)
+            if not ag or ag.get("gone") or ag.get("provider") == "shell":
+                continue
+            st = getattr(term, "state", None) or {}
+            for pk, sk in (("holder_pid", "holder_start"), ("pid", "pid_start")):
+                p, rec_st = st.get(pk), st.get(sk)
+                if p and rec_st is not None and int(p) != own:
+                    live_st = barrier._proc_start_time(int(p))
+                    if live_st is not None and int(live_st) == int(rec_st):
+                        pids[int(p)] = (aid, int(rec_st))
+        try:
+            for r in self.s.q(
+                "SELECT id, to_agent, pid, pid_start FROM messages WHERE state='delivering' AND pid IS NOT NULL"
+            ):
+                p, rec_st, aid = r.get("pid"), r.get("pid_start"), r.get("to_agent")
+                if p and rec_st is not None and int(p) != own and aid:
+                    live_st = barrier._proc_start_time(int(p))
+                    if live_st is not None and int(live_st) == int(rec_st):
+                        ag = self.s.agent(aid)
+                        if ag and not ag.get("gone") and ag.get("provider") != "shell":
+                            pids[int(p)] = (aid, int(rec_st))
+        except Exception:
+            pass
+        return pids
+
+    _SAFE_QUEUE_REASONS = frozenset({
+        "the agent is paused; unpause it to deliver",
+        "the project is paused; unpause it to deliver",
+        "auto-clearing its context; typed once the new session starts",
+        "moving to another account",
+        "waiting for input",
+        "no input box found on the agent's screen",
+        "slash command waits for an idle prompt",
+        "the agent is in a turn",
+        "unsent text in its composer",
+        "its screen just changed; typing once it holds still for 1.5 s",
+    })
+
+    @classmethod
+    def _redact_queue_reason(cls, qr_text):
+        """Scrub terminal-captured or dynamic queue_reason text on redacted panels including BLIND_UI (F07)."""
+        if not qr_text:
+            return None
+        if qr_text in cls._SAFE_QUEUE_REASONS:
+            return qr_text
+        if qr_text.startswith("unsent text in its composer"):
+            return "unsent text in its composer"
+        if qr_text.startswith("out of context:"):
+            return f"out of context: {collar.REDACTED_MARKER}"
+        if qr_text.startswith("out of tokens:"):
+            return f"out of tokens: {collar.REDACTED_MARKER}"
+        if qr_text.startswith("the CLI ") and qr_text.endswith("; answer it in the terminal"):
+            return "waiting for input"
+        return collar.REDACTED_MARKER
+
+    def _media_access_error(self, meta, *, viewer=None, viewer_verified=False, me=None):
+        """Shared source-panel & project authorization check for GET /api/media/<id> and POST /api/media/<id>/save (F15b)."""
+        if not isinstance(meta, dict):
+            return "media metadata unavailable"
+        uploaded_by = meta.get("uploaded_by")
+        scope_ag = meta.get("scope")
+        agent_ag = meta.get("agent")
+        caller_is_owner = (viewer is None or viewer == "owner") and not viewer_verified and me is None
+        if (not isinstance(uploaded_by, str) or not uploaded_by.strip()) and (
+            collar.has_any_active(self) or not caller_is_owner
+        ):
+            return "media lacks trusted uploader attribution"
+        for cand in (uploaded_by, scope_ag, agent_ag):
+            if cand and cand not in ("owner", "system", "omni"):
+                if collar.is_redacted(self, cand, viewer, verified=viewer_verified):
+                    return "media redacted by panel collar"
+        if me and not barrier.unlimited(me["project"]):
+            projs = set()
+            mproj = meta.get("project")
+            if mproj and mproj not in ("unsorted",):
+                projs.add(mproj)
+            for cand in (uploaded_by, scope_ag, agent_ag):
+                if cand and cand not in ("owner", "system", "omni"):
+                    ag_c = self.s.agent(cand)
+                    if ag_c and ag_c.get("project"):
+                        projs.add(ag_c["project"])
+            if not projs:
+                return "media lacks verifiable project attribution"
+            if me["project"] not in projs:
+                reads_m = set((self.s.project(me["project"]) or {}).get("reads") or [])
+                if not (projs & reads_m):
+                    return "media belongs to another project"
+        return None
+
+    def upload_access_error(self, uid, *, viewer=None, viewer_verified=False, me=None):
+        """Shared fail-closed provenance, project, and collar check for upload downloads and prompt builders (F15a, V5-S2-03).
+        Must run inside `collar._COLLAR_LOCK` (re-entrant)."""
+        with collar._COLLAR_LOCK:
+            umeta, meta_status = upload_meta_checked(uid)
+            if meta_status != "ok":
+                return "upload lacks verifiable provenance metadata"
+            owner_ag = umeta.get("agent_id")
+            meta_proj = umeta.get("project_id")
+            ulinks = list(umeta.get("links") or [])
+            if not isinstance(owner_ag, str) or not owner_ag.strip():
+                return "upload lacks verifiable agent attribution"
+            if owner_ag not in ("owner", "system") and not self.s.agent(owner_ag):
+                return "upload agent attribution could not be verified"
+            try:
+                mrows = self.s.q(
+                    "SELECT id, from_agent, to_agent FROM messages WHERE attachments LIKE ?",
+                    (f'%"{uid}"%',),
+                )
+            except Exception:
+                return "failed to verify upload message provenance"
+            if me and not barrier.unlimited(me["project"]):
+                projs = set()
+                if meta_proj:
+                    projs.add(meta_proj)
+                if owner_ag not in ("owner", "system"):
+                    ag_o = self.s.agent(owner_ag)
+                    if ag_o and ag_o.get("project"):
+                        projs.add(ag_o["project"])
+                for r_u in mrows:
+                    for k_u in ("from_agent", "to_agent"):
+                        aid_u = r_u.get(k_u)
+                        if aid_u and aid_u not in ("owner", "system"):
+                            ag_u = self.s.agent(aid_u)
+                            if ag_u and ag_u.get("project"):
+                                projs.add(ag_u["project"])
+                for lk in ulinks:
+                    if lk.get("project_id"):
+                        projs.add(lk["project_id"])
+                if not projs:
+                    return "upload lacks verifiable project attribution"
+                if me["project"] not in projs:
+                    reads_u = set((self.s.project(me["project"]) or {}).get("reads") or [])
+                    if not (projs & reads_u):
+                        return "upload belongs to another project"
+            if owner_ag not in ("owner", "system"):
+                if collar.is_redacted(self, owner_ag, viewer, verified=viewer_verified):
+                    return "attachment redacted by panel collar"
+            for r_u in mrows:
+                to_u, frm_u = r_u.get("to_agent"), r_u.get("from_agent")
+                if to_u and collar.is_redacted(self, to_u, viewer, verified=viewer_verified):
+                    return "attachment redacted by panel collar"
+                if (frm_u and frm_u not in ("owner", "system")
+                        and collar.is_redacted(self, frm_u, viewer, verified=viewer_verified)
+                        and not (viewer_verified and to_u == viewer)):
+                    return "attachment redacted by panel collar"
+            for lk in ulinks:
+                to_u, frm_u = lk.get("to"), lk.get("from")
+                if to_u and collar.is_redacted(self, to_u, viewer, verified=viewer_verified):
+                    return "attachment redacted by panel collar"
+                if (frm_u and frm_u not in ("owner", "system")
+                        and collar.is_redacted(self, frm_u, viewer, verified=viewer_verified)
+                        and not (viewer_verified and to_u == viewer)):
+                    return "attachment redacted by panel collar"
+            return None
+
+    # F04-AUDIT-REDACTION: exact fixed route templates (never echo caller-supplied segments in identifier positions).
+    _AUDIT_ROUTE_PATTERNS = (
+        (re.compile(r"/api/auth"), "/api/auth"),
+        (re.compile(r"/api/uploads"), "/api/uploads"),
+        (re.compile(r"/api/uploads/[^/]+"), "/api/uploads/<id>"),
+        (re.compile(r"/api/omni/upload"), "/api/omni/upload"),
+        (re.compile(r"/api/omni/transcribe"), "/api/omni/transcribe"),
+        (re.compile(r"/api/omni/prompt"), "/api/omni/prompt"),
+        (re.compile(r"/api/omni/cancel"), "/api/omni/cancel"),
+        (re.compile(r"/api/omni/state"), "/api/omni/state"),
+        (re.compile(r"/api/omni/stream"), "/api/omni/stream"),
+        (re.compile(r"/api/omni/health"), "/api/omni/health"),
+        (re.compile(r"/api/media/[^/]+"), "/api/media/<id>"),
+        (re.compile(r"/api/media/[^/]+/save"), "/api/media/<id>/save"),
+        (re.compile(r"/api/messages"), "/api/messages"),
+        (re.compile(r"/api/messages/[^/]+"), "/api/messages/<id>"),
+        (re.compile(r"/api/messages/[^/]+/cancel"), "/api/messages/<id>/cancel"),
+        (re.compile(r"/api/messages/[^/]+/retry"), "/api/messages/<id>/retry"),
+        (re.compile(r"/api/agents"), "/api/agents"),
+        (re.compile(r"/api/agents/[^/]+"), "/api/agents/<id>"),
+        (re.compile(r"/api/agents/[^/]+/interrupt"), "/api/agents/<id>/interrupt"),
+        (re.compile(r"/api/agents/[^/]+/clear"), "/api/agents/<id>/clear"),
+        (re.compile(r"/api/agents/[^/]+/compact"), "/api/agents/<id>/compact"),
+        (re.compile(r"/api/agents/[^/]+/relaunch"), "/api/agents/<id>/relaunch"),
+        (re.compile(r"/api/agents/[^/]+/start"), "/api/agents/<id>/start"),
+        (re.compile(r"/api/agents/[^/]+/stop"), "/api/agents/<id>/stop"),
+        (re.compile(r"/api/agents/[^/]+/account"), "/api/agents/<id>/account"),
+        (re.compile(r"/api/agents/[^/]+/choose"), "/api/agents/<id>/choose"),
+        (re.compile(r"/api/agents/[^/]+/use-credits"), "/api/agents/<id>/use-credits"),
+        (re.compile(r"/api/agents/[^/]+/recap/seen"), "/api/agents/<id>/recap/seen"),
+        (re.compile(r"/api/agents/[^/]+/collar/break-glass"), "/api/agents/<id>/collar/break-glass"),
+        (re.compile(r"/api/agents/[^/]+/collar/release"), "/api/agents/<id>/collar/release"),
+        (re.compile(r"/api/projects"), "/api/projects"),
+        (re.compile(r"/api/projects/[^/]+"), "/api/projects/<id>"),
+        (re.compile(r"/api/projects/[^/]+/queue"), "/api/projects/<id>/queue"),
+        (re.compile(r"/api/projects/[^/]+/queue/claim"), "/api/projects/<id>/queue/claim"),
+        (re.compile(r"/api/projects/[^/]+/queue/[^/]+"), "/api/projects/<id>/queue/<id>"),
+        (re.compile(r"/api/projects/[^/]+/queue/[^/]+/start"), "/api/projects/<id>/queue/<id>/start"),
+        (re.compile(r"/api/projects/[^/]+/queue/[^/]+/heartbeat"), "/api/projects/<id>/queue/<id>/heartbeat"),
+        (re.compile(r"/api/projects/[^/]+/queue/[^/]+/done"), "/api/projects/<id>/queue/<id>/done"),
+        (re.compile(r"/api/projects/[^/]+/queue/[^/]+/fail"), "/api/projects/<id>/queue/<id>/fail"),
+        (re.compile(r"/api/projects/[^/]+/queue/[^/]+/cancel"), "/api/projects/<id>/queue/<id>/cancel"),
+        (re.compile(r"/api/projects/[^/]+/queue/[^/]+/pause"), "/api/projects/<id>/queue/<id>/pause"),
+        (re.compile(r"/api/projects/[^/]+/queue/[^/]+/resume"), "/api/projects/<id>/queue/<id>/resume"),
+        (re.compile(r"/api/projects/[^/]+/queue/[^/]+/release"), "/api/projects/<id>/queue/<id>/release"),
+        (re.compile(r"/api/projects/[^/]+/queue/[^/]+/retry"), "/api/projects/<id>/queue/<id>/retry"),
+        (re.compile(r"/api/projects/[^/]+/nodes/[^/]+"), "/api/projects/<id>/nodes/<id>"),
+        (re.compile(r"/api/projects/[^/]+/nodes/pickup"), "/api/projects/<id>/nodes/pickup"),
+        (re.compile(r"/api/projects/[^/]+/nodes/standardize"), "/api/projects/<id>/nodes/standardize"),
+        (re.compile(r"/api/projects/[^/]+/nodes/fold"), "/api/projects/<id>/nodes/fold"),
+        (re.compile(r"/api/projects/[^/]+/team"), "/api/projects/<id>/team"),
+        (re.compile(r"/api/work"), "/api/work"),
+        (re.compile(r"/api/work/[^/]+"), "/api/work/<id>"),
+        (re.compile(r"/api/notifications"), "/api/notifications"),
+        (re.compile(r"/api/notifications/ack-all"), "/api/notifications/ack-all"),
+        (re.compile(r"/api/notifications/[^/]+/ack"), "/api/notifications/<id>/ack"),
+        (re.compile(r"/api/decisions"), "/api/decisions"),
+        (re.compile(r"/api/decisions/[^/]+"), "/api/decisions/<id>"),
+        (re.compile(r"/api/decisions/[^/]+/answer"), "/api/decisions/<id>/answer"),
+        (re.compile(r"/api/decisions/[^/]+/cancel"), "/api/decisions/<id>/cancel"),
+        (re.compile(r"/api/inbox/[^/]+/done"), "/api/inbox/<id>/done"),
+        (re.compile(r"/api/inbox/[^/]+/adopt"), "/api/inbox/<id>/adopt"),
+        (re.compile(r"/api/jobs"), "/api/jobs"),
+        (re.compile(r"/api/jobs/adopt"), "/api/jobs/adopt"),
+        (re.compile(r"/api/jobs/[^/]+/stop"), "/api/jobs/<id>/stop"),
+        (re.compile(r"/api/chains"), "/api/chains"),
+        (re.compile(r"/api/chains/tick"), "/api/chains/tick"),
+        (re.compile(r"/api/chains/pools/[^/]+"), "/api/chains/pools/<id>"),
+        (re.compile(r"/api/chains/[^/]+/pause"), "/api/chains/<id>/pause"),
+        (re.compile(r"/api/chains/[^/]+/resume"), "/api/chains/<id>/resume"),
+        (re.compile(r"/api/chains/[^/]+/cancel"), "/api/chains/<id>/cancel"),
+        (re.compile(r"/api/chains/[^/]+/retry"), "/api/chains/<id>/retry"),
+        (re.compile(r"/api/ledger/[^/]+/propose"), "/api/ledger/<id>/propose"),
+        (re.compile(r"/api/branches"), "/api/branches"),
+        (re.compile(r"/api/notes"), "/api/notes"),
+        (re.compile(r"/api/fieldnotes"), "/api/fieldnotes"),
+        (re.compile(r"/api/reply"), "/api/reply"),
+        (re.compile(r"/api/focus"), "/api/focus"),
+        (re.compile(r"/api/broadcast"), "/api/broadcast"),
+        (re.compile(r"/api/dispatch"), "/api/dispatch"),
+        (re.compile(r"/api/spawn"), "/api/spawn"),
+        (re.compile(r"/api/summon"), "/api/summon"),
+        (re.compile(r"/api/helpers"), "/api/helpers"),
+        (re.compile(r"/api/attest"), "/api/attest"),
+        (re.compile(r"/api/settings"), "/api/settings"),
+        (re.compile(r"/api/restart"), "/api/restart"),
+        (re.compile(r"/api/queue/lull"), "/api/queue/lull"),
+        (re.compile(r"/api/fleet/halt"), "/api/fleet/halt"),
+        (re.compile(r"/api/fleet/resume"), "/api/fleet/resume"),
+        (re.compile(r"/api/fleet/guards"), "/api/fleet/guards"),
+        (re.compile(r"/api/fleet/probe"), "/api/fleet/probe"),
+        (re.compile(r"/api/fleet/hosts"), "/api/fleet/hosts"),
+        (re.compile(r"/api/quota/plan"), "/api/quota/plan"),
+        (re.compile(r"/api/quota/lease"), "/api/quota/lease"),
+        (re.compile(r"/api/quota/release"), "/api/quota/release"),
+        (re.compile(r"/api/quota/report-429"), "/api/quota/report-429"),
+        (re.compile(r"/api/sweeps"), "/api/sweeps"),
+        (re.compile(r"/api/sweeps/[^/]+/cancel"), "/api/sweeps/<id>/cancel"),
+        (re.compile(r"/api/collapse/wake"), "/api/collapse/wake"),
+        (re.compile(r"/api/seal/arm"), "/api/seal/arm"),
+        (re.compile(r"/api/seal/break"), "/api/seal/break"),
+        (re.compile(r"/api/seal/disarm"), "/api/seal/disarm"),
+        (re.compile(r"/api/seal/release"), "/api/seal/release"),
+        (re.compile(r"/api/seal/witness"), "/api/seal/witness"),
+        (re.compile(r"/api/sessions/resume"), "/api/sessions/resume"),
+        (re.compile(r"/api/retention/run"), "/api/retention/run"),
+        (re.compile(r"/api/autopilot"), "/api/autopilot"),
+        (re.compile(r"/api/autopilot/run"), "/api/autopilot/run"),
+        (re.compile(r"/api/credits/config"), "/api/credits/config"),
+        (re.compile(r"/api/vast/toggle"), "/api/vast/toggle"),
+        (re.compile(r"/api/vast/config"), "/api/vast/config"),
+        (re.compile(r"/api/vast/destroy"), "/api/vast/destroy"),
+        (re.compile(r"/api/vast/tick"), "/api/vast/tick"),
+        (re.compile(r"/api/phone/pair"), "/api/phone/pair"),
+        (re.compile(r"/api/phone/unpair"), "/api/phone/unpair"),
+        (re.compile(r"/api/orphans/prompt"), "/api/orphans/prompt"),
+    )
+    _INTERNAL_AUDIT_ENDPOINTS = frozenset({
+        "send", "note", "notify", "ask", "reply", "work", "fieldnotes", "omni", "uploads",
+        "media_upload", "media_transcribe", "media_save", "focus", "notifications", "jobs",
+        "chain", "helpers", "quota", "create_agent", "agent_action", "message_cancel",
+        "message_retry", "queue", "project", "agent", "collar", "choose", "broadcast",
+        "attest", "dispatch", "spawn", "summon", "sweeps", "collapse", "decisions",
+        "inbox", "ledger", "branches", "settings", "phone", "fleet", "retention", "sessions",
+        "vast", "autopilot", "credits", "seal", "context", "decision", "omni_prompt",
+        "lock:interrupt", "lock:switch_account", "lock:use_credits", "lock:relaunch",
+        "lock:clear", "lock:compact", "lock:stop", "lock:choose", "lock:terminal_input",
+        "lock:omni_prompt", "lock:delete",
+    })
+    _CANONICAL_AUDIT_TEMPLATES = frozenset(tpl for _rx, tpl in _AUDIT_ROUTE_PATTERNS) | frozenset({"/api/<other>", "/<other>"})
+    _ALLOWED_AUDIT_ENDPOINTS = (
+        _INTERNAL_AUDIT_ENDPOINTS
+        | frozenset(f"GET:{t}" for t in _CANONICAL_AUDIT_TEMPLATES)
+        | frozenset(f"POST:{t}" for t in _CANONICAL_AUDIT_TEMPLATES)
+        | frozenset(f"PUT:{t}" for t in _CANONICAL_AUDIT_TEMPLATES)
+        | frozenset(f"PATCH:{t}" for t in _CANONICAL_AUDIT_TEMPLATES)
+        | frozenset(f"DELETE:{t}" for t in _CANONICAL_AUDIT_TEMPLATES)
+    )
+
+    @classmethod
+    def _audit_endpoint(cls, path):
+        """Map URL path to an exact fixed canonical route template (never echoing caller words, F04-AUDIT-REDACTION)."""
+        clean = "/" + "/".join(seg for seg in str(path or "").split("/") if seg)
+        for rx, tpl in cls._AUDIT_ROUTE_PATTERNS:
+            if rx.fullmatch(clean):
+                return tpl
+        return "/api/<other>" if clean.startswith("/api/") else "/<other>"
+
+    def agent_view(self, a, leads=None, marks=None, use=None, viewer=None, viewer_verified=False):
         qr = self.s.one("SELECT COUNT(*) n, MIN(created_at) since, (SELECT error FROM messages WHERE to_agent=? AND "
                         "state='queued' ORDER BY created_at LIMIT 1) why FROM messages WHERE to_agent=? AND "
                         "state='queued'", (a["id"], a["id"]))
@@ -1035,9 +1444,25 @@ class Hub:
         block = None if (st["running"] or a["mode"] == "omni") else self.t.launch_block(a)
         term = self.t.term(a["id"]) if st["running"] else None
         asking = term.dialog() if term and a["provider"] != "shell" else None
-        blind = self.is_blind(a["id"])
-        dialog_choices = term.choices() if (asking and term) else None
+        col = collar.public_view(self, a["id"])
+        blind = self.is_blind(a["id"]) or col["mode"] != "OPEN" or col["logic_only_lock"]
+        redacted = collar.is_redacted(self, a["id"], viewer, verified=viewer_verified)
+        sealed_or_locked = (col["mode"] in collar.SEALED_MODES) or bool(col["logic_only_lock"])
+        if redacted and sealed_or_locked:
+            # D07: sealed/locked panels suppress terminal-derived dialog, choices, and composer/queue diagnostics
+            asking = None
+            dialog_choices = None
+            queue_reason = None
+        else:
+            dialog_choices = term.choices() if (asking and term) else None
+            qr_text = why[len("waiting: "):] if why.startswith("waiting: ") else why or None
+            if redacted:
+                qr_text = self._redact_queue_reason(qr_text)
+            queue_reason = qr_text
         ex = self.agent_exhausted(a, use=use)
+        if redacted and ex:
+            # F07: suppress terminal/transcript-derived exhaustion reason on redacted panels.
+            ex = exhausted.redact(ex)
         leads = leads if leads is not None else {a["project"]: self.lead_of(a["project"])}
         marks = marks if marks is not None else {a["project"]: nodes.marks(self, a["project"], lead=leads.get(a["project"]))}
         return {"id": a["id"], "project": a["project"], "title": a["title"], "provider": a["provider"],
@@ -1045,33 +1470,30 @@ class Hub:
                 "session_id": a["session_id"], "cwd": a["cwd"], "mode": a["mode"],
                 "lead": leads.get(a["project"]) == a["id"], "role": a.get("role"), "ghost": bool(a.get("ghost")),
                 "blind": blind,
+                "collar": col,
                 "marks": (marks.get(a["project"]) or {}).get(a["id"]) or {},  # lead/architect/illustrator: on or auto
                 "state": st["state"], "running": st["running"],
                 "pid": st["pid"], "started_at": st["started_at"], "last_activity": a["last_activity"],
-                "last_text": "" if blind else (a["last_text"] or ""), "launch_block": block, "queued": q, "paused": bool(a.get("paused")),
+                "last_text": "" if redacted else (a["last_text"] or ""), "launch_block": block, "queued": q, "paused": bool(a.get("paused")),
                 "exhausted": ex, "use_credits": bool(a.get("use_credits")),
                 "attest": claims.required(self.s, a),
                 "queued_since": qr["since"], "asking": asking, "dialog_choices": dialog_choices,
-                "queue_reason": why[len("waiting: "):] if why.startswith("waiting: ") else why or None,
+                "queue_reason": queue_reason,
                 "switching": self.t.switching.get(a["id"]),
                 "context_tokens": a.get("context_tokens"), "context_window": a.get("context_window"),
-                "recap": None if blind else memory.recap(self.s, a)}  # the conversation that ended before this one, until dismissed
+                "recap": None if redacted else memory.recap(self.s, a)}  # the conversation that ended before this one, until dismissed
 
     def blind_agents(self):
         return set(self.s.setting("blind_agents", []) or [])
 
     def is_blind(self, aid):
-        return aid in self.blind_agents()
+        if aid in self.blind_agents():
+            return True
+        col = collar.get_collar(self, aid)
+        return col["mode"] != "OPEN" or col["logic_only_lock"]
 
-    def set_blind(self, aid, on):
-        cur = self.blind_agents()
-        if on:
-            cur.add(aid)
-        else:
-            cur.discard(aid)
-        self.s.set_setting("blind_agents", sorted(cur))
-        self.s.event(aid, "system", f"blind curtain {'enabled' if on else 'disabled'}")
-        return bool(on)
+    def set_blind(self, aid, on, viewer=None):
+        return collar.set_blind(self, aid, on, viewer=viewer)
 
     def tab_order(self, pid):
         return self.s.setting(f"tab_order:{pid}", []) or []
@@ -1109,7 +1531,7 @@ class Hub:
                 "cwd": self.project_dir(p),
                 "sources": p.get("sources") or []}
 
-    def overview(self):
+    def overview(self, viewer=None, *, viewer_verified=False):
         raw = self.s.agents()
         projs = self.s.projects()
         stored_all = self.s.setting(nodes.SETTING, {}) or {}
@@ -1131,9 +1553,12 @@ class Hub:
                 if u.get("credits"):
                     u["credits"] = credits.apply_price(u["credits"], usd_per_1k)
         self.handoff.set_usage(use)
-        agents = [self.agent_view(a, leads, marks, use=use) for a in raw]
+        agents = [self.agent_view(a, leads, marks, use=use, viewer=viewer, viewer_verified=viewer_verified) for a in raw]
         inbox.expire_blocking(self)
-        open_decs = self.s.decisions(open_only=True)
+        open_decs = [
+            self._redact_decision_for(d, viewer, viewer_verified=viewer_verified)
+            for d in self.s.decisions(open_only=True)
+        ]
         dec_counts = {}
         for d in open_decs:
             dec_counts[d.get("project")] = dec_counts.get(d.get("project"), 0) + 1
@@ -1156,41 +1581,123 @@ class Hub:
         disk = code_fingerprint()
         code = {"running": CODE_AT_START, "disk": disk, "stale": disk != CODE_AT_START,
                 "started_at": iso_from_epoch(STARTED_AT)}
-        work = fleet.work_list(self, status="all")["items"]
+        work = fleet.work_list(self, status="all", viewer=viewer, viewer_verified=viewer_verified)["items"]
         return {"ts": now(), "code": code, "router": None, "setup_needed": not config.configured(), "focus": self.focus, "projects": projects, "agents": agents, "accounts": accts,
                 "fleet": hosts.summary(self), "vast": self.vast.status(), "inbox": inbox.badge(self), "decisions": open_decs,
                 "work": [w for w in work if w["open"]] + [w for w in work if not w["open"]][:30]}
 
-    def pending_messages(self, aid):
+    def pending_messages(self, aid, viewer=None, *, viewer_verified=True):
         if not self.s.agent(aid):
             raise LookupError(aid)
-        return {"agent": self.agent_view(self.s.agent(aid)), "messages": [self.msg_view(m) for m in self.s.q(
-            "SELECT * FROM messages WHERE to_agent=? AND state='queued' ORDER BY created_at, id", (aid,))]}
+        return {"agent": self.agent_view(self.s.agent(aid), viewer=viewer, viewer_verified=viewer_verified),
+                "messages": [self._redact_msg_for(m, viewer, viewer_verified=viewer_verified) for m in self.s.q(
+                    "SELECT * FROM messages WHERE to_agent=? AND state='queued' ORDER BY created_at, id", (aid,))]}
 
-    def cancel_message(self, mid):
-        with self.s.tx():
-            m = self.s.message(mid)
-            if not m:
-                raise LookupError(mid)
-            if m["state"] != "queued":
-                raise ValueError("This message has already left the queue; it cannot be canceled here.")
-            self.s.x("UPDATE messages SET state='interrupted', error='canceled by the owner', finished_at=? WHERE id=?",
-                     (now(), mid))
-        return self.msg_view(self.s.message(mid))
+    _COLLAR_AUDIT_EVENT_KINDS = frozenset({
+        "collar_updated", "collar_egress_blocked", "collar_lock_released", "collar_break_glass",
+    })
+
+    def agent_events(self, aid, after=0, limit=200, viewer=None, *, viewer_verified=False):
+        """Return agent event stream with non-audit event text redacted for collared/blinded panels."""
+        rows = self.s.events(aid, after, limit)
+        if not collar.is_redacted(self, aid, viewer, verified=viewer_verified):
+            return rows
+        out = []
+        for ev in rows:
+            if ev.get("kind") in self._COLLAR_AUDIT_EVENT_KINDS:
+                if ev.get("kind") == "collar_egress_blocked":
+                    try:
+                        meta = json.loads(ev.get("text") or "{}")
+                        if isinstance(meta, dict) and "endpoint" in meta:
+                            ep = str(meta.get("endpoint") or "")
+                            if ep not in self._ALLOWED_AUDIT_ENDPOINTS:
+                                meta["endpoint"] = "<redacted>"
+                                ev = {**ev, "text": json.dumps(meta, sort_keys=True, separators=(",", ":"))}
+                    except ValueError:
+                        ev = {**ev, "text": collar.REDACTED_MARKER, "redacted": True}
+                out.append(ev)
+            else:
+                out.append({**ev, "text": collar.REDACTED_MARKER, "redacted": True})
+        return out
+
+    def cancel_message(self, mid, *, viewer=None, viewer_verified=False):
+        with collar._COLLAR_LOCK:
+            if viewer and viewer not in ("owner", "system"):
+                collar.check_egress(self, viewer, "message_cancel")
+            with self.s.tx():
+                m = self.s.message(mid)
+                if not m:
+                    raise LookupError(mid)
+                if m["state"] != "queued":
+                    raise ValueError("This message has already left the queue; it cannot be canceled here.")
+                self.s.x("UPDATE messages SET state='interrupted', error='canceled by the owner', finished_at=? WHERE id=?",
+                         (now(), mid))
+            updated = self.s.message(mid)
+        return self._redact_msg_for(updated, viewer, viewer_verified=viewer_verified)
 
     def msg_view(self, m):
         read_at = m.get("read_at")
         view = {"id": m["id"], "to": m["to_agent"], "from": m["from_agent"], "body": m["body"], "state": m["state"],
                 "attempts": m["attempts"], "created_at": m["created_at"], "delivered_at": m["delivered_at"],
                 "read_at": read_at, "finished_at": m["finished_at"], "reply": m["reply"], "error": m["error"],
-                "hop": m["hop"], "mode": m.get("mode") or "queue",
+                "hop": m["hop"], "mode": m.get("mode") or "queue", "sterile": bool(m.get("sterile")),
                 "attachments": [{"id": u, "url": f"/api/uploads/{u}", "media_type": upload_path(u)[1]}
                                 for u in json.loads(m.get("attachments") or "[]")]}
         if m["state"] == "delivered" and read_at:
             view["status_note"] = f"read at {read_at[11:16]}, reply when its turn ends"
         return view
 
-    def project_detail(self, pid):
+    def _redact_msg_for(self, m, viewer, *, viewer_verified=True):
+        view = self.msg_view(m)
+        to_red = collar.is_redacted(self, m["to_agent"], viewer, verified=viewer_verified)
+        frm_red = (m["from_agent"] not in (None, "owner", "system")
+                   and collar.is_redacted(self, m["from_agent"], viewer, verified=viewer_verified)
+                   and not (viewer_verified and m["to_agent"] == viewer)
+                   and not collar.is_sterile_egress_text(m.get("body") or ""))
+        brief_red = False
+        if m.get("brief_meta"):
+            bmeta, bvalid = nodes.parse_brief_meta(m)
+            if not bvalid:
+                brief_red = True
+            elif bmeta and (
+                collar.generation(self) != bmeta.get("source_gen")
+                or any(collar.is_redacted(self, cid, viewer, verified=viewer_verified)
+                       for cid in (bmeta.get("contributors") or ()))
+            ):
+                brief_red = True
+        elif nodes.looks_like_legacy_brief(m) and (collar.generation(self) > 0 or collar.has_any_active(self)):
+            brief_red = True
+        if to_red or frm_red or brief_red:
+            view["body"] = collar.REDACTED_MARKER
+            if view.get("reply"):
+                view["reply"] = collar.REDACTED_MARKER
+            if view.get("error"):
+                view["error"] = collar.REDACTED_MARKER
+            view["attachments"] = []
+            view["redacted"] = True
+        return view
+
+    def _redact_decision_for(self, d, viewer=None, *, viewer_verified=False):
+        """Redact decision question/options/answer/choice/token/reason whenever its author panel is blinded/collared (V6-S2-04)."""
+        row = dict(d)
+        aid = row.get("agent")
+        if aid and collar.is_redacted(self, aid, viewer, verified=viewer_verified):
+            if "question" in row:
+                row["question"] = collar.REDACTED_MARKER
+            if "options" in row:
+                row["options"] = []
+            if row.get("answer"):
+                row["answer"] = collar.REDACTED_MARKER
+            if row.get("choice"):
+                row["choice"] = collar.REDACTED_MARKER
+            if row.get("token"):
+                row["token"] = collar.REDACTED_MARKER
+            if row.get("reason"):
+                row["reason"] = collar.REDACTED_MARKER
+            row["redacted"] = True
+        return row
+
+    def project_detail(self, pid, viewer=None, *, viewer_verified=True):
         if pid == "unsorted" and not self.s.project("unsorted"):
             p = {"id": "unsorted", "name": "Unsorted sessions", "goal": "Sessions not matched to a project",
                  "next_step": "", "status_note": "", "archived": False, "updated_at": None, "sources": []}
@@ -1198,19 +1705,22 @@ class Hub:
             p = self.s.project(pid)
         if not p:
             return None
-        agents = [self.agent_view(a) for a in self.s.agents() if a["project"] == pid]
+        agents = [self.agent_view(a, viewer=viewer, viewer_verified=viewer_verified) for a in self.s.agents() if a["project"] == pid]
         ids = [a["id"] for a in agents]
         msgs = []
         for aid in ids:
             msgs += self.s.messages(agent=aid, limit=50)
         msgs = sorted({m["id"]: m for m in msgs}.values(), key=lambda m: m["created_at"], reverse=True)[:50]
         return {"project": self.project_view(p, agents), "agents": agents,
-                "sources": self.source_cache.get(pid, []), "messages": [self.msg_view(m) for m in msgs[:20]],
-                "decisions": self.s.decisions(pid)}
+                "sources": self.source_cache.get(pid, []), "messages": [self._redact_msg_for(m, viewer, viewer_verified=viewer_verified) for m in msgs[:20]],
+                "decisions": [self._redact_decision_for(d, viewer, viewer_verified=viewer_verified) for d in self.s.decisions(pid)]}
 
     # ---------- actions ----------
-    def send(self, body):
-        to, text = body.get("to"), (body.get("body") or "").strip()
+    def send(self, body, *, viewer=..., viewer_verified=True, expected_gen=None, media_ids=None):
+        raw_body = body.get("body")
+        to, text = body.get("to"), (raw_body or "").strip()
+        orig_text = text
+        idem = body.get("idem") or body.get("client_msg_id")
         attachments = [a for a in (body.get("attachments") or []) if isinstance(a, str)]
         for uid in attachments:
             if not upload_path(uid)[0]:
@@ -1218,7 +1728,20 @@ class Hub:
         if not to or not (text or attachments):
             raise ValueError("to and a body or an attachment are required")
         agent = self.s.agent(to)
-        sender = self.s.agent(body.get("from")) if body.get("from") not in (None, "owner", "system") else None
+        frm = body.get("from")
+        is_owner = frm in (None, "owner")
+        sender_id = None if frm in (None, "owner", "system") else frm
+        sender = self.s.agent(sender_id) if sender_id else None
+        # Enforce deterministic information-control collar BEFORE claims.on_send, cross-project wrappers, or lead-wake.
+        pre_target = to
+        if (not agent or agent["gone"]) and self.s.project(to):
+            pre_target = self.lead_of(to) or to
+        collar_check = collar.check_send(
+            self, sender_id, pre_target,
+            raw_body if raw_body is not None else text,
+            attachments, is_owner=is_owner,
+        )
+        sterile_egress = bool(collar_check["sterile_egress"])
         if sender and agent and agent.get("ghost") and (sender.get("ghost") or not barrier.unlimited(sender["project"])):
             # to every agent a ghost does not exist (but to the owner's own project, which manages it for the owner)
             raise LookupError(f"no agent or project called {to}")
@@ -1235,7 +1758,7 @@ class Hub:
                                      (agent["id"], sender["id"]))
             if lead and lead != agent["id"] and not wrote_first:
                 to, agent = lead, self.s.agent(lead)
-            if agent["id"] == lead and not wrote_first and text:
+            if agent["id"] == lead and not wrote_first and text and not sterile_egress:
                 text = (f"[Switchboard: from {sender['id']} on project {sender['project']}, written to project "
                         f"{agent['project']}. You hold its Lead seat: answer it yourself or pass it to the agent of "
                         f"your project who knows (`sb context` lists them), and reply with `sb send {sender['id']} "
@@ -1254,7 +1777,7 @@ class Hub:
             if not lead:
                 raise ValueError(f"project {to} has no agent that can take a message")
             to, agent = lead, self.s.agent(lead)
-            if sender and sender["project"] != agent["project"] and text:
+            if sender and sender["project"] != agent["project"] and text and not sterile_egress:
                 text = (f"[Switchboard: from {sender['id']} on project {sender['project']}, written to project "
                         f"{agent['project']}. You hold its Lead seat: answer it yourself or pass it to the agent of "
                         f"your project who knows (`sb context` lists them), and reply with `sb send {sender['id']} "
@@ -1263,15 +1786,30 @@ class Hub:
             raise LookupError(f"unknown agent {to}")
         if agent["provider"] == "shell":
             raise ValueError(f"{to} is a plain shell; messages go to agents")
-        if sender and text:  # "are you sure?": the jobs and files a claim names are looked at (switchboard/claims.py)
+        # D11: always re-run full collar.check_send on the resolved sender/recipient after any redirect or wake
+        # (including same-ID wakes), and re-verify atomically under _COLLAR_LOCK at enqueue time.
+        collar_check = collar.check_send(
+            self, sender_id, agent["id"],
+            raw_body if raw_body is not None else orig_text,
+            attachments, is_owner=is_owner,
+        )
+        sterile_egress = bool(collar_check["sterile_egress"])
+        if sterile_egress:
+            text = orig_text
+        if sender and text and not sterile_egress:  # "are you sure?": the jobs and files a claim names are looked at (switchboard/claims.py)
             text = claims.on_send(self, sender, text)
-        if text and body.get("from") != "system" and not text.startswith("/") and claims.required(self.s, agent):
+        if text and body.get("from") != "system" and not text.startswith("/") and not sterile_egress and claims.required(self.s, agent):
             text += "\n" + claims.FOOTER  # the attest box: every request it gets says a receipt is expected
         self.check_cross_project(body.get("from"), agent)
         ex_warn = None
         use = self.handoff.cached_usage()
         ex = self.agent_exhausted(agent, use=use)
         if ex:
+            ex_shown = (
+                exhausted.redact(ex)
+                if collar.is_redacted(self, agent["id"], sender_id, verified=(not is_owner))
+                else ex
+            )
             if body.get("from") not in (None, "owner", "system"):
                 peers = []
                 if sender and (sender["project"] == agent["project"] or barrier.unlimited(sender["project"])):
@@ -1280,11 +1818,10 @@ class Hub:
                             continue
                         if not self.agent_exhausted(p_ag, use=use):
                             peers.append(p_ag["id"])
-                raise ValueError(exhausted.format_refusal(agent, ex, peers=peers))
+                raise ValueError(exhausted.format_refusal(agent, ex_shown, peers=peers))
             if not exhausted.is_recovery_slash(text):
-                label = "out of context" if ex["kind"] == "out_of_context" else "out of tokens"
-                ex_warn = f"{agent['id']} is {label}: {ex['reason']}"
-        nodes.brief_if_new(self, agent)  # a seat that never ran is briefed ahead of its first message
+                label = "out of context" if ex_shown["kind"] == "out_of_context" else "out of tokens"
+                ex_warn = f"{agent['id']} is {label}: {ex_shown['reason']}"
         hop = int(body.get("hop") or 0)
         if hop > 6:
             raise PermissionError(f"hop limit: this message is {hop} agent hops from the owner; stop and report")
@@ -1292,8 +1829,69 @@ class Hub:
             (agent.get("default_mode") or "queue")
         if agent["mode"] == "terminal":
             mode = "queue"  # typed into the terminal once its composer is empty
-        m, dup = self.s.enqueue(to, text, frm=body.get("from") or "owner", idem=body.get("idem"),
-                                hop=hop, wait_reply=bool(body.get("wait")), attachments=attachments, mode=mode)
+        with collar._COLLAR_LOCK:
+            if expected_gen is not None and collar.generation(self) != expected_gen:
+                raise PermissionError("collar generation changed before message enqueue")
+            live_agent_pre = self.s.agent(to)
+            if not live_agent_pre or live_agent_pre.get("gone"):
+                raise LookupError(f"no agent called {to}")
+            final_check = collar.check_send(
+                self, sender_id, live_agent_pre["id"],
+                raw_body if raw_body is not None else orig_text,
+                attachments, is_owner=is_owner,
+            )
+            sterile_egress = bool(final_check["sterile_egress"])
+            if sterile_egress:
+                text = orig_text
+                if mode in ("inject", "interrupt"):
+                    mode = "queue"  # F09b/F10a: sterile triggers run in a dedicated queued turn, never inject/interrupt
+            # V6-S2-03 + V9-S2-02 + V10-S2-01: atomically re-fetch live target/sender rows, re-verify collar
+            # generation, upload authorization, and media authorization (for BOTH recipient AND sender including
+            # owner) inside ONE SQLite tx BEFORE enqueuing any first-use seat brief or message row.
+            with self.s.tx():
+                if expected_gen is not None and collar.generation(self) != expected_gen:
+                    raise PermissionError("collar generation changed before message enqueue")
+                live_agent = self.s.agent(to)
+                if not live_agent or live_agent.get("gone"):
+                    raise LookupError(f"no agent called {to}")
+                live_sender = self.s.agent(sender_id) if sender_id else None
+                if sender_id and (not live_sender or live_sender.get("gone")):
+                    raise PermissionError(f"unknown or removed sender {sender_id}")
+                if not is_owner and live_sender and live_agent:
+                    self.check_cross_project(body.get("from"), live_agent)
+                snd_viewer = None if is_owner else sender_id
+                snd_verified = False if is_owner else (True if viewer is ... else bool(viewer_verified))
+                snd_me = None if is_owner else (
+                    live_sender if (live_sender and not barrier.unlimited(live_sender["project"])) else None
+                )
+                if attachments:
+                    for uid in attachments:
+                        uerr = self.upload_access_error(
+                            uid, viewer=snd_viewer, viewer_verified=snd_verified, me=snd_me,
+                        )
+                        if uerr:
+                            raise PermissionError(uerr)
+                if media_ids:
+                    if sterile_egress:
+                        raise PermissionError("media references are forbidden on sterile turns")
+                    rcpt_me = live_agent if (live_agent and not barrier.unlimited(live_agent["project"])) else None
+                    for med_id in media_ids:
+                        mm, mstatus = ingine.media_meta_checked(med_id)
+                        if mstatus != "ok" or not mm:
+                            raise PermissionError("attached media metadata unreadable or invalid")
+                        merr = self._media_access_error(mm, viewer=live_agent["id"], viewer_verified=True, me=rcpt_me)
+                        if merr:
+                            raise PermissionError(merr)
+                        serr = self._media_access_error(
+                            mm, viewer=snd_viewer, viewer_verified=snd_verified, me=snd_me,
+                        )
+                        if serr:
+                            raise PermissionError(serr)
+                nodes.brief_if_new(self, live_agent)  # a seat that never ran is briefed ONLY after all checks pass
+                m, dup = self.s.enqueue(to, text, frm=body.get("from") or "owner", idem=idem,
+                                        hop=hop, wait_reply=bool(body.get("wait")), attachments=attachments,
+                                        mode=mode, sterile=sterile_egress)
+                agent = live_agent
         if not dup and (body.get("from") or "owner") == "owner" and agent.get("project") and not agent.get("ghost"):
             if shared.detect_note_kind(text) == "ethnographic":
                 shared.record_ethnographic_note(self.s, agent["project"], text, frm="owner")
@@ -1304,11 +1902,30 @@ class Hub:
                     pass
         if not dup and m["state"] == "queued":
             if mode == "inject" and not self.r.inject(m):
-                self.s.x("UPDATE messages SET mode='queue' WHERE id=?", (m["id"],))
+                self.s.x("UPDATE messages SET mode='queue' WHERE id=? AND state='queued'", (m["id"],))
             elif mode == "interrupt":
-                self.r.interrupt(to, note="stopped by the owner to send a new message")
+                # V5-S2-06: commit interrupt state under _COLLAR_LOCK, then release lock BEFORE pipe/kill/tmux I/O.
+                io_handles = None
+                with collar._COLLAR_LOCK:
+                    cur_m = self.s.message(m["id"])
+                    if cur_m and cur_m["state"] == "queued":
+                        try:
+                            collar.check_send(
+                                self, sender_id, to,
+                                raw_body if raw_body is not None else orig_text,
+                                attachments, is_owner=is_owner,
+                            )
+                            collar.check_lock_action(self, to, "interrupt")
+                            io_handles = self.r.interrupt_locked(to, note="stopped by the owner to send a new message")
+                        except PermissionError:
+                            self.s.x("UPDATE messages SET mode='queue' WHERE id=? AND state='queued'", (m["id"],))
+                if io_handles is not None:
+                    self.r._interrupt_io(io_handles)
             m = self.s.message(m["id"])
-        out = {"message": self.msg_view(m), "duplicate": dup}
+        resp_viewer = sender_id if viewer is ... else viewer
+        resp_verified = True if viewer is ... else bool(viewer_verified)
+        msg_out = self._redact_msg_for(m, resp_viewer, viewer_verified=resp_verified) if dup else self.msg_view(m)
+        out = {"message": msg_out, "duplicate": dup}
         if ex_warn:
             out["warning"] = ex_warn
         return out
@@ -1327,6 +1944,7 @@ class Hub:
         a = self.s.agent(aid)
         if not a:
             raise LookupError(aid)
+        collar.check_lock_action(self, aid, "switch_account")
         kinds = {x["name"]: x["kind"] for x in discovery.accounts()}
         if kinds.get(account) != a["provider"]:
             raise ValueError(f"{account} is not a {a['provider']} account")
@@ -1347,6 +1965,7 @@ class Hub:
         a = self.s.agent(aid)
         if not a or a.get("gone"):
             raise LookupError(aid)
+        collar.check_lock_action(self, aid, "use_credits")
         if a["provider"] != "antigravity":
             raise ValueError(f"{aid} is a {a['provider']} agent; extra usage credits apply only to Antigravity agents")
         want = bool(on)
@@ -1374,6 +1993,9 @@ class Hub:
         wait = dict(self.s.setting("gathering", {}) or {})
         out = {"account": account, "moved": [], "waiting": []}
         for a in self.s.agents():
+            if collar.is_locked(self, a["id"]):
+                wait.pop(a["id"], None)
+                continue
             if a["provider"] != kind or a["account"] == account:
                 wait.pop(a["id"], None)
             elif a["mode"] == "terminal" and self.t.running(a["id"]):
@@ -1397,7 +2019,7 @@ class Hub:
         wait = self.s.setting("gathering", {}) or {}
         for aid, account in list(wait.items()):
             a = self.s.agent(aid)
-            if not a or a["account"] == account or a["mode"] != "terminal":
+            if not a or a["account"] == account or a["mode"] != "terminal" or collar.is_locked(self, aid):
                 self.gather_drop(aid)
                 continue
             if aid in self.t.switching or (self.t.running(aid) and (self.t.busy(aid) or self.t.status(a)["state"] != "idle")):
@@ -1437,15 +2059,22 @@ class Hub:
         for a in self.s.agents():
             if a.get("gone") or a["provider"] not in exhausted.PROVIDERS or not self.t.running(a["id"]):
                 continue
-            ex = self.agent_exhausted(a, use=use)
-            if not ex:
-                continue
-            if ex["kind"] == "out_of_tokens" and ex["source"] == "account_quota":
-                key = (a["account"], ex.get("resets") or "")
-                by_acct.setdefault(key, (ex, []))[1].append(a["id"])
-            elif ex["kind"] == "out_of_context" and not autoclear.holding(self.s, a["id"]):
-                self.notify(a["id"], f"is out of context ({ex['reason']}); agent pings are blocked until cleared/compacted",
-                            kind="context", idem=f"ctx-exhausted:{a['id']}:{a.get('session_id') or 'none'}")
+            # F07-NOTIFICATION-REDACTION: linearize exhaustion selection + collar redaction + notification write under _COLLAR_LOCK.
+            with collar._COLLAR_LOCK:
+                ex = self.agent_exhausted(a, use=use)
+                if not ex:
+                    continue
+                if ex["kind"] == "out_of_tokens" and ex["source"] == "account_quota":
+                    key = (a["account"], ex.get("resets") or "")
+                    by_acct.setdefault(key, (ex, []))[1].append(a["id"])
+                elif ex["kind"] == "out_of_context" and not autoclear.holding(self.s, a["id"]):
+                    ex_reason = (
+                        collar.REDACTED_MARKER
+                        if collar.is_redacted(self, a["id"], None, verified=False)
+                        else ex["reason"]
+                    )
+                    self.notify(a["id"], f"is out of context ({ex_reason}); agent pings are blocked until cleared/compacted",
+                                kind="context", idem=f"ctx-exhausted:{a['id']}:{a.get('session_id') or 'none'}")
         for (acct_name, resets), (ex, aids) in by_acct.items():
             self.notify(None, f"{acct_name}: out of tokens ({ex['reason']}; {len(aids)} running agent"
                         f"{'' if len(aids) == 1 else 's'} blocked from pings: {', '.join(aids[:5])})",
@@ -1453,6 +2082,10 @@ class Hub:
                         project="switchboard", source=acct_name)
 
     def create_agent(self, b):
+        collar.check_egress(
+            self, b.get("from"), "create_agent",
+            byte_len=len(str(b.get("prompt") or b.get("title") or "").encode("utf-8")),
+        )
         provider = b.get("provider")
         if not provider and b.get("account"):
             provider = next((a["kind"] for a in discovery.accounts() if a["name"] == b["account"]), None)
@@ -1499,7 +2132,10 @@ class Hub:
                               "ghost": 1 if b.get("ghost") else 0,
                               "last_activity": now()})
         if b.get("prompt"):
-            self.s.enqueue(aid, b["prompt"], frm=b.get("from") or "owner", idem=b.get("idem"))
+            self.s.enqueue(
+                aid, b["prompt"], frm=b.get("from") or "owner", idem=b.get("idem"),
+                brief_meta=b.get("brief_meta"),
+            )
         return self.agent_view(a)
 
     def adopt(self, aid):
@@ -1547,33 +2183,36 @@ class Hub:
         text = (text or "").strip()
         if not text:
             raise ValueError("text is required")
-        a = self.s.agent(agent) if agent else None
-        if project and project != "unsorted" and not self.s.project(project):  # only a project the caller named
-            raise ValueError(f"no project {project}")
-        project = project or (a or {}).get("project")
-        if not a:
-            source = notice_source(source, text)
-        if not project or project == "unsorted":
-            project = self.adopted_project(source, paths)
-        level = "info" if level == "info" else "need"
-        with self.s.tx():
-            if idem:
-                existing = self.s.one("SELECT * FROM notifications WHERE idem=?", (idem,))
-                if existing:
-                    return existing
-            # CLI invocations have fresh idempotency keys. Repeating the same open
-            # notification must not multiply the owner's requests. Decisions retain
-            # their own identity so each question can still be answered separately.
-            if kind == "notify" and level == "need":
-                existing = self.s.one("SELECT * FROM notifications WHERE agent IS ? AND project IS ? "
-                                      "AND kind=? AND level=? AND text=? AND acked_at IS NULL "
-                                      "ORDER BY created_at DESC LIMIT 1", (agent, project, kind, level, text))
-                if existing:
-                    return existing
-            nid = new_id("n")
-            self.s.x("INSERT OR IGNORE INTO notifications(id,idem,agent,project,kind,level,text,created_at,source) VALUES(?,?,?,?,?,?,?,?,?)",
-                     (nid, idem or nid, agent, project, kind, level, text, now(), None if a else source))
-            return self.s.one("SELECT * FROM notifications WHERE idem=?", (idem or nid,))
+        with collar._COLLAR_LOCK:
+            if kind == "notify" and agent and agent not in ("owner", "system"):
+                collar.check_egress(self, agent, "notify", byte_len=len(text.encode("utf-8")))
+            a = self.s.agent(agent) if agent else None
+            if project and project != "unsorted" and not self.s.project(project):  # only a project the caller named
+                raise ValueError(f"no project {project}")
+            project = project or (a or {}).get("project")
+            if not a:
+                source = notice_source(source, text)
+            if not project or project == "unsorted":
+                project = self.adopted_project(source, paths)
+            level = "info" if level == "info" else "need"
+            with self.s.tx():
+                if idem:
+                    existing = self.s.one("SELECT * FROM notifications WHERE idem=?", (idem,))
+                    if existing:
+                        return existing
+                # CLI invocations have fresh idempotency keys. Repeating the same open
+                # notification must not multiply the owner's requests. Decisions retain
+                # their own identity so each question can still be answered separately.
+                if kind == "notify" and level == "need":
+                    existing = self.s.one("SELECT * FROM notifications WHERE agent IS ? AND project IS ? "
+                                          "AND kind=? AND level=? AND text=? AND acked_at IS NULL "
+                                          "ORDER BY created_at DESC LIMIT 1", (agent, project, kind, level, text))
+                    if existing:
+                        return existing
+                nid = new_id("n")
+                self.s.x("INSERT OR IGNORE INTO notifications(id,idem,agent,project,kind,level,text,created_at,source) VALUES(?,?,?,?,?,?,?,?,?)",
+                         (nid, idem or nid, agent, project, kind, level, text, now(), None if a else source))
+                return self.s.one("SELECT * FROM notifications WHERE idem=?", (idem or nid,))
 
     def adopted_project(self, source, paths=()):
         """The project a notice with no agent behind it belongs to, or None: the owner's standing choice for its
@@ -1615,17 +2254,27 @@ class Hub:
                         moved += 1
         return {"id": iid, "project": project, "source": source, "moved": moved}
 
-    def notifications(self):
-        self.s.x("UPDATE notifications SET acked_at=? WHERE acked_at IS NULL AND level='info' AND created_at<?",
-                 (now(), iso_from_epoch(time.time() - 3600)))
-        rows = self.s.q("SELECT * FROM notifications WHERE acked_at IS NULL ORDER BY (level='need') DESC, created_at")
-        return {"items": rows, "need": sum(1 for r in rows if r["level"] == "need")}
+    def notifications(self, *, viewer=None, viewer_verified=False):
+        with collar._COLLAR_LOCK:
+            self.s.x("UPDATE notifications SET acked_at=? WHERE acked_at IS NULL AND level='info' AND created_at<?",
+                     (now(), iso_from_epoch(time.time() - 3600)))
+            rows = self.s.q("SELECT * FROM notifications WHERE acked_at IS NULL ORDER BY (level='need') DESC, created_at")
+            out = []
+            for r in rows:
+                item = dict(r)
+                if item.get("agent") and collar.is_redacted(self, item["agent"], viewer, verified=viewer_verified):
+                    item["text"] = collar.REDACTED_MARKER
+                    item["redacted"] = True
+                out.append(item)
+            return {"items": out, "need": sum(1 for r in out if r["level"] == "need")}
 
-    def ack(self, nid=None, where=None, args=()):
-        if nid:
-            self.s.x("UPDATE notifications SET acked_at=? WHERE id=? AND acked_at IS NULL", (now(), nid))
-        else:
-            self.s.x(f"UPDATE notifications SET acked_at=? WHERE acked_at IS NULL AND {where or '1=1'}", (now(), *args))
+    def ack(self, nid=None, where=None, args=(), *, actor="owner"):
+        with collar._COLLAR_LOCK:
+            collar.check_egress(self, actor, "notifications", byte_len=0)
+            if nid:
+                self.s.x("UPDATE notifications SET acked_at=? WHERE id=? AND acked_at IS NULL", (now(), nid))
+            else:
+                self.s.x(f"UPDATE notifications SET acked_at=? WHERE acked_at IS NULL AND {where or '1=1'}", (now(), *args))
 
     def waiting_changed(self, aid, waiting, why=""):
         """A terminal is stuck on a question only the owner can answer (permission or trust prompt), or no longer."""
@@ -1654,13 +2303,16 @@ class Hub:
         p = self.s.project(pid) if pid else None
         if not p or not task:
             raise ValueError("project (an existing project id) and task are required")
+        collar.check_egress(self, b.get("from"), "dispatch", byte_len=len(task.encode("utf-8")))
         self.check_cross_project(b.get("from"), {"id": pid, "project": pid})
         hold = inbox.dispatch_paused(self.s, project=pid)
         if hold:
             raise ValueError(f"dispatch paused on project {pid} awaiting human attestation {hold['id']}")
         if b.get("idem"):
-            m = self.s.one("SELECT to_agent FROM messages WHERE idem=?", (b["idem"],))
-            if m and self.s.agent(m["to_agent"]):
+            frm = b.get("from") or "owner"
+            m = self.s.one("SELECT to_agent FROM messages WHERE from_agent=? AND (client_idem=? OR idem=?)",
+                           (frm, b["idem"], b["idem"]))
+            if m and self.s.agent(m["to_agent"]) and self.s.agent(m["to_agent"]).get("project") == pid:
                 return {"agent": self.agent_view(self.s.agent(m["to_agent"])), "duplicate": True}
         prov, model, acct = (b.get("provider") or "").strip() or None, b.get("model"), b.get("account")
         if not prov and model:
@@ -1715,34 +2367,89 @@ class Hub:
             self._decision_cond.notify_all()
 
     def answer(self, did, answer, by="owner"):
-        d = self.s.decision(did)
-        if not d:
-            raise LookupError(did)
-        if d["state"] != "open":
-            return d
-        self.s.x("UPDATE decisions SET state='answered', answer=?, answered_at=?, answered_by=? WHERE id=? AND state='open'",
-                 (answer, now(), by, did))
-        self.ack(where="idem=?", args=(f"decision:{did}",))
+        is_orphan = False
+        with collar._COLLAR_LOCK:
+            collar.check_egress(self, by, "decision", byte_len=len(str(answer or "").encode("utf-8")))
+            with self.s.tx():
+                d = self.s.decision(did)
+                if not d:
+                    raise LookupError(did)
+                if d["state"] != "open":
+                    return d
+                if d["agent"] and self.s.agent(d["agent"]):
+                    collar.check_inbound(
+                        self, None if by in (None, "owner") else by, d["agent"],
+                        is_owner=(by in (None, "owner")), text=answer or "",
+                    )
+                is_orphan = bool(self.s.setting(f"orphan_dec:{did}"))
+                self.s.x("UPDATE decisions SET state='answered', answer=?, answered_at=?, answered_by=? WHERE id=? AND state='open'",
+                         (answer, now(), by, did))
+                self.ack(where="idem=?", args=(f"decision:{did}",), actor="system")
+                if not is_orphan and d["agent"] and self.s.agent(d["agent"]):
+                    if d.get("blocking"):
+                        self.s.event(d["agent"], "system", f"owner attested decision {did}: {answer[:140]}")
+                    else:
+                        self.s.enqueue(d["agent"], f"Owner answered your question {did} (\"{d['question']}\"): {answer}",
+                                       frm="owner", idem=f"answer:{did}")
         self.wake_decisions()
-        acted = orphans.handle_answer(self, did, answer)
-        if not acted and d["agent"] and self.s.agent(d["agent"]):
-            if d.get("blocking"):
-                self.s.event(d["agent"], "system", f"owner attested decision {did}: {answer[:140]}")
-            else:
-                self.s.enqueue(d["agent"], f"Owner answered your question {did} (\"{d['question']}\"): {answer}",
-                               frm="owner", idem=f"answer:{did}")
+        if is_orphan:
+            orphans.handle_answer(self, did, answer)
         return self.s.decision(did)
 
 
     def terminal_session(self, sock, a, start):
         """One browser terminal: replay scrollback, stream coalesced output, forward keys and resizes."""
         aid = a["id"]
+        init_blocked = None
+        with collar._COLLAR_LOCK:
+            if collar.is_locked(self, aid):
+                try:
+                    collar.check_lock_action(self, aid, "terminal_input")
+                except PermissionError as e:
+                    init_blocked = str(e)
+                else:
+                    init_blocked = collar.LOCK_REFUSAL
+            elif collar.is_redacted(self, aid, None, verified=False):
+                init_blocked = "agent is blinded/collared; terminal stream redacted"
+        if init_blocked is not None:
+            try:
+                sock.send(json.dumps({"t": "blocked", "reason": init_blocked}))
+            except (OSError, ConnectionError):
+                pass
+            sock.close()
+            return
         cond = threading.Condition()
         pending = bytearray()
         pending_chunks = 0
         want_resync = False
         want_reset = False
         exit_event = None  # (True, code) when CLI exits
+
+        def _curtain_reason():
+            with collar._COLLAR_LOCK:
+                if collar.is_locked(self, aid):
+                    return collar.LOCK_REFUSAL
+                if collar.is_redacted(self, aid, None, verified=False):
+                    return "agent is blinded/collared; terminal stream redacted"
+                return None
+
+        def send_replay(buf_bytes, max_bytes=terminals.BROWSER_REPLAY_MAX, atomic=False):
+            if not buf_bytes:
+                return False
+            # V5-S2-06: check collar + build replay payload under _COLLAR_LOCK, release lock BEFORE sock.send().
+            with collar._COLLAR_LOCK:
+                if _curtain_reason():
+                    return False
+                if atomic:
+                    payload = terminals.atomic_replay(buf_bytes, max_bytes)
+                else:
+                    replay = terminals.clean_tail(buf_bytes, max_bytes)
+                    if len(replay) > 4096:
+                        payload = terminals.SYNC_BEGIN + terminals.strip_sync(replay) + terminals.SYNC_END
+                    else:
+                        payload = terminals.balance_sync(replay)
+            sock.send(payload)
+            return True
 
         def status(**kw):
             st = self.t.status(self.s.agent(aid))
@@ -1756,10 +2463,17 @@ class Hub:
             try:
                 self.t.launch(a)
             except PermissionError as e:
-                sock.send(terminals.balance_sync(terminals.clean_tail(self.t.scrollback(aid), terminals.BROWSER_REPLAY_MAX)))
+                # D15: route launch-error scrollback through guarded send_replay serialized with _COLLAR_LOCK
+                send_replay(self.t.scrollback(aid))
                 sock.send(json.dumps({"t": "blocked", "reason": str(e)}))
+                if _curtain_reason():
+                    sock.close()
+                    return
             except Exception as e:
                 sock.send(json.dumps({"t": "blocked", "reason": f"launch failed: {e}"}))
+                if _curtain_reason():
+                    sock.close()
+                    return
         t = self.t.term(aid)
         behind = threading.Event()
 
@@ -1800,18 +2514,6 @@ class Hub:
                     return
                 exit_event = (True, payload)
                 cond.notify()
-
-        def send_replay(buf_bytes, max_bytes=terminals.BROWSER_REPLAY_MAX, atomic=False):
-            if not buf_bytes:
-                return
-            if atomic:
-                sock.send(terminals.atomic_replay(buf_bytes, max_bytes))
-                return
-            replay = terminals.clean_tail(buf_bytes, max_bytes)
-            if len(replay) > 4096:
-                sock.send(terminals.SYNC_BEGIN + terminals.strip_sync(replay) + terminals.SYNC_END)
-            else:
-                sock.send(terminals.balance_sync(replay))
 
         stream_filter = terminals.BrowserStreamFilter()
         RESYNC_COALESCE_S = 0.25
@@ -1863,6 +2565,14 @@ class Hub:
                         chunk = None
                         ex = None
                 try:
+                    reason = _curtain_reason()
+                    if reason:
+                        try:
+                            sock.send(json.dumps({"t": "blocked", "reason": reason}))
+                        except (OSError, ConnectionError):
+                            pass
+                        sock.close()
+                        return
                     if do_reset:
                         stream_filter.reset()
                         wait_s = None
@@ -1883,15 +2593,31 @@ class Hub:
                     elif chunk is not None:
                         frames, wait_s = stream_filter.feed(chunk, time.monotonic())
                         for fr in frames:
+                            # V5-S2-06: check collar under _COLLAR_LOCK, release lock BEFORE writing to socket.
+                            reason = _curtain_reason()
+                            if reason:
+                                sock.send(json.dumps({"t": "blocked", "reason": reason}))
+                                sock.close()
+                                return
                             sock.send(fr)
                     elif ex is not None:
                         for fr in stream_filter.flush():
+                            reason = _curtain_reason()
+                            if reason:
+                                sock.send(json.dumps({"t": "blocked", "reason": reason}))
+                                sock.close()
+                                return
                             sock.send(fr)
                         wait_s = None
                         sock.send(json.dumps({"t": "exit", "code": ex[1]}))
                     elif wait_s is not None:
                         frames, wait_s = stream_filter.poll(time.monotonic())
                         for fr in frames:
+                            reason = _curtain_reason()
+                            if reason:
+                                sock.send(json.dumps({"t": "blocked", "reason": reason}))
+                                sock.close()
+                                return
                             sock.send(fr)
                 except (OSError, ConnectionError):
                     return
@@ -1926,11 +2652,19 @@ class Hub:
                         t.listeners.add(listener)
                 try:
                     if msg.get("t") == "i" and isinstance(msg.get("d"), str):
-                        cur.note_owner_input(msg["d"])
-                        cur.write(msg["d"])
+                        with collar._COLLAR_LOCK:
+                            collar.check_lock_action(self, aid, "terminal_input")
+                            if collar.is_redacted(self, aid, None, verified=False):
+                                raise PermissionError("agent is blinded/collared; terminal input refused")
+                            cur.note_owner_input(msg["d"])
+                            cur.write(msg["d"])
                     elif msg.get("t") == "r":
-                        cur.resize(msg.get("cols") or 120, msg.get("rows") or 40)
+                        if not _curtain_reason():
+                            cur.resize(msg.get("cols") or 120, msg.get("rows") or 40)
                     elif msg.get("t") == "redraw":
+                        reason = _curtain_reason()
+                        if reason:
+                            raise PermissionError(reason)
                         with cond:
                             pending.clear()
                             pending_chunks = 0
@@ -1938,6 +2672,13 @@ class Hub:
                             want_reset = True
                             cond.notify()
                         cur.redraw(msg.get("cols") or None, msg.get("rows") or None)
+                except PermissionError as e:
+                    try:
+                        sock.send(json.dumps({"t": "blocked", "reason": str(e)}))
+                    except (OSError, ConnectionError):
+                        pass
+                    sock.close()
+                    break
                 except (OSError, ConnectionError, ValueError):
                     pass
         except (OSError, ConnectionError, ValueError):
@@ -1956,7 +2697,7 @@ def make_handler(hub):
         def log_message(self, *a):
             pass
 
-        def _json(self, code, obj, etag=None, raw_bytes=None):
+        def _json(self, code, obj, etag=None, raw_bytes=None, extra_headers=()):
             data = raw_bytes if raw_bytes is not None else json.dumps(obj, default=str).encode()
             use_gzip = len(data) > 4096 and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
             if use_gzip:
@@ -1969,6 +2710,8 @@ def make_handler(hub):
                     self.send_header("Vary", "Accept-Encoding")
                 if etag:
                     self.send_header("ETag", etag)
+                for hk, hv in extra_headers:
+                    self.send_header(hk, hv)
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
@@ -1976,39 +2719,106 @@ def make_handler(hub):
             except (BrokenPipeError, ConnectionResetError):  # the caller hung up (a timed-out CLI, a closed page)
                 self.close_connection = True
 
+        def _provided_owner_token(self):
+            """Extract caller-supplied owner token from X-Switchboard-Owner-Token header or sb_owner cookie."""
+            hdr = self.headers.get(barrier.OWNER_TOKEN_HEADER)
+            if hdr:
+                return hdr
+            cookie_hdr = self.headers.get("Cookie") or ""
+            for part in cookie_hdr.split(";"):
+                if "=" in part:
+                    ck, cv = part.split("=", 1)
+                    if ck.strip() == barrier.OWNER_COOKIE and cv.strip():
+                        return cv.strip()
+            return None
+
+        def _owner_token_valid(self):
+            """Verify cryptographic per-state-dir owner token from header or HttpOnly sb_owner cookie (F03)."""
+            expected = getattr(hub, "owner_token", None)
+            if not expected:
+                return False
+            hdr = self.headers.get(barrier.OWNER_TOKEN_HEADER)
+            if hdr and barrier.verify_owner_token(hdr, expected):
+                return True
+            cookie_hdr = self.headers.get("Cookie") or ""
+            for part in cookie_hdr.split(";"):
+                if "=" in part:
+                    ck, cv = part.split("=", 1)
+                    if ck.strip() == barrier.OWNER_COOKIE and barrier.verify_owner_token(cv.strip(), expected):
+                        return True
+            return False
+
         def _body(self):
             n = int(self.headers.get("Content-Length") or 0)
-            if not n:
-                return {}
-            body = json.loads(self.rfile.read(n) or b"{}")
-            viewer = self.viewer
-            if viewer:
-                body["from"] = viewer
+            body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+            if not isinstance(body, dict):
+                raise ValueError("request body must be a JSON object")
+            if self.viewer_verified and self.viewer:
+                body["from"] = self.viewer
                 if body.get("project"):
-                    hub.context_scope(viewer, pid=body["project"])
+                    hub.context_scope(self.viewer, pid=body["project"])
                 for key in ("agent", "beside"):
                     if body.get(key):
-                        hub.context_scope(viewer, aid=body[key])
+                        hub.context_scope(self.viewer, aid=body[key])
+            elif not self.owner_at_keys:
+                raise PermissionError("unauthenticated mutation refused; authenticate as a hub-recorded agent or owner")
             return body
 
         def _identify(self):
-            """Who this request is from (self.viewer: an agent id, or None for the owner), judged from the calling
-            process wherever the request changes something: the claim in the header proves nothing (switchboard/barrier.py).
-            Reads go by the claim: they cost a /proc scan and change nothing, and the same user can read the files."""
+            """Derive caller identity and `self.actor` once per request from kernel peer inspection + owner token.
+
+            - `self.viewer_verified` is True ONLY when `barrier.identify` matched an actual hub-recorded
+              live agent process `(pid, start_time)` in the caller's ancestry (F02).
+            - `self.owner_at_keys` is True ONLY when the caller presented a valid `owner.token` (header or
+              `sb_owner` cookie), has kernel UID matching the hub UID, and has zero agent ancestry (F03).
+            - `self.actor` is `self.viewer` if `self.viewer_verified`, `"owner"` if `self.owner_at_keys`,
+              else `None` (fail closed on every mutation, F01).
+            """
             claim = self.headers.get("X-Switchboard-Agent")
-            self.viewer, self.owner_at_keys = (claim if claim and claim != "owner" else None), False
-            if self.command == "GET" and not self.path.startswith("/ws/"):
-                return
-            c = barrier.identify(self.client_address[1], self.server.server_port)
+            claimed_agent = claim if claim and claim != "owner" else None
+            self.viewer, self.owner_at_keys, self.viewer_verified, self.actor = None, False, False, None
+            c = barrier.identify(
+                self.client_address[1], self.server.server_port,
+                hub_agent_pids=hub.live_agent_pids(),
+                owner_token_valid=self._owner_token_valid(),
+            )
+            if c is None:
+                c = barrier.NOBODY
+            self._caller = c
+            is_auth_route = (self.command == "POST" and urlparse(self.path).path == "/api/auth")
             if c.unmanaged:
-                raise PermissionError("this looks like an agent running outside Switchboard or detached from its "
-                                      "session, so the hub will not take its word for who it is; call sb from the "
-                                      "agent's own session")
+                if self.command != "GET" and not is_auth_route:
+                    raise PermissionError("this looks like an agent running outside Switchboard or detached from its "
+                                          "session, so the hub will not take its word for who it is; call sb from the "
+                                          "agent's own session")
+                return
+            if c.verified and c.agent:
+                self.viewer = c.agent
+                self.viewer_verified = True
+                self.actor = c.agent
+                return
             if c.agent:
                 self.viewer = c.agent
-            elif self.viewer and c.owner_surface and not hub.s.agent(self.viewer):
-                self.viewer = None  # the owner's own terminal, e.g. a tmux session name sb took for an agent
-            self.owner_at_keys = c.owner_surface and not self.viewer
+                self.viewer_verified = False
+                self.actor = None
+                return
+            if c.owner_surface:
+                if claimed_agent and hub.s.agent(claimed_agent):
+                    # Explicit claim of an existing agent id without recorded-agent ancestry never escalates to owner
+                    # or verified agent identity.
+                    self.viewer = claimed_agent
+                    self.viewer_verified = False
+                    self.owner_at_keys = False
+                    self.actor = None
+                    return
+                self.owner_at_keys = True
+                self.actor = "owner"
+                return
+            if claimed_agent:
+                self.viewer = claimed_agent
+            self.viewer_verified = False
+            self.owner_at_keys = False
+            self.actor = None
 
         def _scope(self, path, me):
             """The checks that need the thing named in the path: an agent acts only on its own project's."""
@@ -2059,49 +2869,69 @@ def make_handler(hub):
             self.wfile.write(data)
             return None
 
-        def _media_file(self, path, media):
-            """Serve a local media file with HTTP Range support (video/audio seeking)."""
-            size = os.path.getsize(path)
-            rng = self.headers.get("Range") or ""
-            start, end = 0, size - 1
-            status = 200
-            m = re.match(r"bytes=(\d*)-(\d*)", rng.strip())
-            if m and size > 0:
-                s_raw, e_raw = m.group(1), m.group(2)
-                if s_raw:
-                    start = min(int(s_raw), size - 1)
-                    end = min(int(e_raw), size - 1) if e_raw else size - 1
-                elif e_raw:
-                    start = max(0, size - int(e_raw))
-                    end = size - 1
-                if start > end:
-                    self.send_response(416)
-                    self.send_header("Content-Range", f"bytes */{size}")
-                    self.end_headers()
+        def _media_file(self, path, media, *, fd=None, size=None, preloaded=None, start_gen=None):
+            """Serve a local media file with HTTP Range support (video/audio seeking) strictly OUTSIDE `_COLLAR_LOCK` (V5-S2-06)."""
+            try:
+                if size is None:
+                    size = os.fstat(fd).st_size if fd is not None else os.path.getsize(path)
+                rng = self.headers.get("Range") or ""
+                start, end = 0, size - 1
+                status = 200
+                m = re.match(r"bytes=(\d*)-(\d*)", rng.strip())
+                if m and size > 0:
+                    s_raw, e_raw = m.group(1), m.group(2)
+                    if s_raw:
+                        start = min(int(s_raw), size - 1)
+                        end = min(int(e_raw), size - 1) if e_raw else size - 1
+                    elif e_raw:
+                        start = max(0, size - int(e_raw))
+                        end = size - 1
+                    if start > end:
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{size}")
+                        self.end_headers()
+                        return None
+                    status = 206
+                length = max(0, end - start + 1) if size else 0
+                self.send_response(status)
+                self.send_header("Content-Type", media or "application/octet-stream")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(length))
+                if status == 206:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                self.send_header("Cache-Control", "private, max-age=86400")
+                self.end_headers()
+                if preloaded is not None:
+                    self.wfile.write(preloaded[start:start + length])
                     return None
-                status = 206
-            length = max(0, end - start + 1) if size else 0
-            self.send_response(status)
-            self.send_header("Content-Type", media or "application/octet-stream")
-            self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Content-Length", str(length))
-            if status == 206:
-                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-            self.send_header("Cache-Control", "private, max-age=86400")
-            self.end_headers()
-            with open(path, "rb") as f:
-                f.seek(start)
-                rem = length
-                while rem > 0:
-                    chunk = f.read(min(65536, rem))
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    rem -= len(chunk)
-            return None
+                if fd is not None:
+                    f = os.fdopen(fd, "rb")
+                    fd = None
+                else:
+                    f = open(path, "rb")
+                with f:
+                    f.seek(start)
+                    rem = length
+                    while rem > 0:
+                        if start_gen is not None and collar.generation(hub) != start_gen:
+                            self.close_connection = True
+                            break
+                        chunk = f.read(min(65536, rem))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        rem -= len(chunk)
+                return None
+            finally:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
 
-        def _omni_sse(self, scope, project=None):
-            """Stream live Omni SSE events (delta, emerging, item, status, error, done) to the browser."""
+        def _omni_sse(self, scope, project=None, *, viewer=None, viewer_verified=False):
+            """Stream live Omni SSE events (delta, emerging, item, status, error, done) to the browser.
+            Enforces viewer-aware collar redaction per event under `_COLLAR_LOCK` before writing outside the lock (V6-S2-01)."""
             import queue as _q
             q = hub.omni.subscribe(scope, project=project)
             self.send_response(200)
@@ -2117,7 +2947,12 @@ def make_handler(hub):
                 while True:
                     try:
                         msg = q.get(timeout=15)
-                        body = json.dumps(msg["data"], ensure_ascii=False, separators=(",", ":"))
+                        proj_data = hub.omni.project_event(
+                            scope, msg["event"], msg["data"], viewer=viewer, viewer_verified=viewer_verified,
+                        )
+                        if proj_data is None:
+                            continue
+                        body = json.dumps(proj_data, ensure_ascii=False, separators=(",", ":"))
                         frame = f"event: {msg['event']}\ndata: {body}\n\n".encode("utf-8")
                         self.wfile.write(frame)
                         self.wfile.flush()
@@ -2144,30 +2979,76 @@ def make_handler(hub):
             return None
 
         def _guard(self, fn):
-            why = self._refuse(write=self.command in ("POST", "PATCH", "DELETE"))
+            why = self._refuse(write=self.command in ("POST", "PUT", "PATCH", "DELETE"))
             if why:
+                self.close_connection = True
                 return self._json(403, {"error": why})
             try:
                 self._identify()
                 path = urlparse(self.path).path
-                if self.viewer:
-                    me = hub.s.agent(self.viewer)
-                    if not me or me["gone"]:
-                        raise PermissionError("unknown or removed agent")
-                    if me.get("ghost"):  # sealed: its own short route list, whatever its project
-                        if not ghost.may(self.command, path, me):
-                            raise PermissionError(ghost.REFUSAL)
-                    elif not barrier.agent_may(self.command, path, me["project"]):
-                        raise PermissionError(barrier.refusal(path))
-                    named = re.match(r"/api/agents/([\w.-]+)", path)
-                    if named and named.group(1) != me["id"] and (hub.s.agent(named.group(1)) or {}).get("ghost") \
-                            and (me.get("ghost") or not barrier.unlimited(me["project"])):
-                        raise LookupError(named.group(1))  # to every agent a ghost does not exist (but to the
-                        # owner's own project: it starts, stops and removes one when the owner asks)
-                    if not me.get("ghost"):
-                        self._scope(path, me)
-                elif self.command != "GET" and not self.owner_at_keys and not barrier.agent_may(self.command, path):
-                    raise PermissionError(barrier.refusal(path))
+                if self.command == "POST" and path == "/api/auth":
+                    res = fn()
+                    if res is not None:
+                        code, obj = res
+                        self._json(code, obj)
+                    return
+                if self.command == "GET":
+                    if self.viewer_verified and self.viewer:
+                        me = hub.s.agent(self.viewer)
+                        if not me or me["gone"]:
+                            raise PermissionError("unknown or removed agent")
+                        if me.get("ghost"):
+                            if not ghost.may("GET", path, me):
+                                raise PermissionError(ghost.REFUSAL)
+                        elif not barrier.agent_may("GET", path, me["project"]):
+                            raise PermissionError(barrier.refusal(path))
+                        named = re.match(r"/api/agents/([\w.-]+)", path)
+                        if named and named.group(1) != me["id"] and (hub.s.agent(named.group(1)) or {}).get("ghost") \
+                                and (me.get("ghost") or not barrier.unlimited(me["project"])):
+                            raise LookupError(named.group(1))
+                        if not me.get("ghost"):
+                            self._scope(path, me)
+                    elif self.owner_at_keys:
+                        pass
+                    else:
+                        if not barrier.anonymous_may("GET", path):
+                            raise PermissionError(
+                                "unverified read refused; authenticate as a hub-recorded agent or owner"
+                            )
+                        self.viewer = None
+                        self.viewer_verified = False
+                        self.actor = None
+                else:
+                    # F01: EVERY mutation requires verified live hub-recorded agent OR authenticated owner.
+                    # Never grant mutation authority from an unverified agent claim or fall back to owner!
+                    if self.actor is None or not (self.viewer_verified or self.owner_at_keys):
+                        raise PermissionError(
+                            "unauthenticated mutation refused; authenticate as a hub-recorded agent or owner"
+                        )
+                    if self.viewer_verified:
+                        me = hub.s.agent(self.viewer)
+                        if not me or me["gone"]:
+                            raise PermissionError("unknown or removed agent")
+                        if me.get("ghost"):
+                            if not ghost.may(self.command, path, me):
+                                raise PermissionError(ghost.REFUSAL)
+                        elif not barrier.agent_may(self.command, path, me["project"]):
+                            raise PermissionError(barrier.refusal(path))
+                        named = re.match(r"/api/agents/([\w.-]+)", path)
+                        if named and named.group(1) != me["id"] and (hub.s.agent(named.group(1)) or {}).get("ghost") \
+                                and (me.get("ghost") or not barrier.unlimited(me["project"])):
+                            raise LookupError(named.group(1))
+                        if not me.get("ghost"):
+                            self._scope(path, me)
+                        # F04: defense-in-depth egress enforcement on every shared mutation (including maintainer routes),
+                        # leaving fine-grained send/self-collar routes to their dedicated handlers.
+                        is_send = (self.command == "POST" and path == "/api/messages")
+                        is_self_patch = (self.command == "PATCH" and path == f"/api/agents/{self.viewer}")
+                        if not is_send and not is_self_patch:
+                            collar.check_egress(
+                                hub, self.actor, f"{self.command}:{hub._audit_endpoint(path)}",
+                                byte_len=int(self.headers.get("Content-Length") or 0),
+                            )
                 res = fn()
                 if res is None:
                     return
@@ -2200,7 +3081,12 @@ def make_handler(hub):
                         return self._json(403, {"error": "terminals are for the owner's dashboard"})
                 except PermissionError as e:
                     return self._json(403, {"error": str(e)})
-                return self._terminal_ws(m.group(1), qs.get("start") != "0")
+                aid = m.group(1)
+                if collar.is_locked(hub, aid):
+                    return self._json(409, {"error": collar.LOCK_REFUSAL})
+                if collar.is_redacted(hub, aid, None, verified=False):
+                    return self._json(409, {"error": "agent is blinded/collared; terminal stream redacted"})
+                return self._terminal_ws(aid, qs.get("start") != "0")
             if path == "/seal/interstitial":
                 if self._refuse():
                     return self._json(403, {"error": self._refuse()})
@@ -2212,6 +3098,12 @@ def make_handler(hub):
 
             def route():
                 viewer = self.viewer
+                viewer_verified = bool(getattr(self, "viewer_verified", False))
+                # Never trust an unverified ?from= query parameter to spoof agent identity on reads.
+                if viewer:
+                    qs["from"] = viewer
+                else:
+                    qs.pop("from", None)
                 me = hub.s.agent(viewer) if viewer else None
                 if me and barrier.unlimited(me["project"]):  # the owner's own project sees what the owner sees
                     qs["from"] = viewer
@@ -2223,7 +3115,7 @@ def make_handler(hub):
                             hub.context_scope(viewer, pid=qs["project"])
                         qs["project"] = me["project"]
                 if path == "/api/overview":
-                    view = hub.overview()
+                    view = hub.overview(viewer=viewer, viewer_verified=viewer_verified)
                     if me:
                         out = hub.s.outside(me["project"])
                         if not (barrier.unlimited(me["project"]) or out["read"] or out["write"]):
@@ -2254,24 +3146,31 @@ def make_handler(hub):
                     self._json(200, None, etag=etag, raw_bytes=b'{"ts":' + json.dumps(ts).encode() + tail)
                     return None
                 if path == "/api/notifications":
+                    if not self.owner_at_keys or self.viewer_verified:
+                        raise PermissionError("notifications inbox is strictly owner-only")
                     return 200, hub.notifications()
                 if path == "/api/setup":
                     return 200, hub.setup_view()
                 if path == "/api/brief":
-                    return 200, fleet.brief(hub, max(1, min(float(qs.get("hours", 24)), 24 * 30)))
+                    return 200, fleet.brief(hub, max(1, min(float(qs.get("hours", 24)), 24 * 30)),
+                                            viewer=viewer, viewer_verified=viewer_verified)
                 if path == "/api/broadcasts":
-                    return 200, {"broadcasts": fleet.broadcasts(hub, float(qs.get("hours", 24)))}
+                    return 200, {"broadcasts": fleet.broadcasts(hub, float(qs.get("hours", 24)),
+                                                                viewer=viewer, viewer_verified=viewer_verified)}
                 if path == "/api/work":
-                    return 200, fleet.work_list(hub, qs.get("project"), qs.get("status", "open"), qs.get("agent"))
+                    return 200, fleet.work_list(
+                        hub, qs.get("project"), qs.get("status", "open"), qs.get("agent"),
+                        viewer=viewer, viewer_verified=viewer_verified,
+                    )
                 if path == "/api/orphans":
                     pd = int(qs["paused_days"]) if qs.get("paused_days") else orphans.DEFAULT_PAUSED_DAYS
                     sd = int(qs["stale_days"]) if qs.get("stale_days") else orphans.DEFAULT_STALE_WORK_DAYS
                     return 200, orphans.scan(hub, project=qs.get("project") or None, paused_days=pd, stale_work_days=sd)
                 m = re.fullmatch(r"/api/work/(\d+)", path)
                 if m:
-                    return 200, fleet.work_item(hub, m.group(1))
+                    return 200, fleet.work_item(hub, m.group(1), viewer=viewer, viewer_verified=viewer_verified)
                 if path == "/api/inbox":  # the owner's inbox: open decisions and needs, per project
-                    got = inbox.items(hub, qs.get("project") or None)
+                    got = inbox.items(hub, qs.get("project") or None, viewer=viewer, viewer_verified=viewer_verified)
                     if me:  # what a ghost asked the owner is the owner's to see, not the project's agents'
                         hide = ghost.ids(hub.s) - {me["id"]}
                         for k, v in list(got.items()) if isinstance(got, dict) else []:
@@ -2282,14 +3181,16 @@ def make_handler(hub):
                     return 200, got
                 m = re.fullmatch(r"/api/decisions/([\w.-]+)/wait", path)
                 if m:
-                    return 200, inbox.wait_decision(hub, m.group(1), timeout=float(qs.get("timeout") or 20))
+                    out = inbox.wait_decision(hub, m.group(1), timeout=float(qs.get("timeout") or 20))
+                    return 200, hub._redact_decision_for(out, viewer, viewer_verified=viewer_verified)
                 m = re.fullmatch(r"/api/decisions/([\w.-]+)", path)
                 if m:
                     inbox.expire_blocking(hub)
                     d = hub.s.decision(m.group(1))
                     if not d:
                         raise LookupError(m.group(1))
-                    return 200, {**d, **inbox.decision_outcome(d)}
+                    rd = hub._redact_decision_for(d, viewer, viewer_verified=viewer_verified)
+                    return 200, hub._redact_decision_for({**rd, **inbox.decision_outcome(rd)}, viewer, viewer_verified=viewer_verified)
                 if path == "/api/fleet":  # the inventory: every host, its capacity, jobs, untracked work (docs/FLEET.md)
                     view = hosts.fleet_view(hub)
                     idle = leasedecay.view(hub)  # an idle lease shows how long and what standing it has left
@@ -2342,8 +3243,10 @@ def make_handler(hub):
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/context", path)
                 if m:
                     if qs.get("q"):
-                        return 200, hub.context_search(m.group(1), qs["q"], qs.get("from"), qs.get("limit", 20))
-                    return 200, hub.project_context(m.group(1), qs.get("from"), qs.get("notes", 12))
+                        return 200, hub.context_search(m.group(1), qs["q"], qs.get("from"), qs.get("limit", 20),
+                                                       viewer_verified=viewer_verified)
+                    return 200, hub.project_context(m.group(1), qs.get("from"), qs.get("notes", 12),
+                                                    viewer_verified=viewer_verified)
                 if path == "/api/whoami":  # the caller's own launch note again (sb whoami): who it is, what it may reach
                     me = hub.s.agent(qs.get("from") or "")
                     if not me or me.get("gone"):
@@ -2353,8 +3256,10 @@ def make_handler(hub):
                                  "model": me.get("model"), "note": shared.launch_note(me)}
                 if path == "/api/context":  # an agent's own project: sb context without --project
                     if qs.get("q"):
-                        return 200, hub.context_search(None, qs["q"], qs.get("from"), qs.get("limit", 20))
-                    return 200, hub.project_context(None, qs.get("from"), qs.get("notes", 12))
+                        return 200, hub.context_search(None, qs["q"], qs.get("from"), qs.get("limit", 20),
+                                                       viewer_verified=viewer_verified)
+                    return 200, hub.project_context(None, qs.get("from"), qs.get("notes", 12),
+                                                    viewer_verified=viewer_verified)
                 if path == "/api/trust":  # owner: per agent, the claims the hub checked and how many did not hold
                     return 200, claims.ledger(hub.s, float(qs.get("hours") or 168))
                 if path == "/api/agents/attest":  # which agents have the attest box ticked
@@ -2369,15 +3274,15 @@ def make_handler(hub):
                     return 200, res
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/(wiki|nodes|brief)", path)
                 if m and m.group(2) == "wiki":  # the project's live wiki; ?format=md for the page
-                    w = nodes.wiki(hub, m.group(1), qs.get("from"))
+                    w = nodes.wiki(hub, m.group(1), viewer, viewer_verified=viewer_verified)
                     return 200, ({"project": w["project"], "markdown": nodes.markdown(w)} if qs.get("format") == "md" else w)
                 if m and m.group(2) == "nodes":
                     hub.context_scope(qs.get("from"), m.group(1), read=True)
                     return 200, nodes.seats(hub, m.group(1))
                 if m:  # what a seat that starts clean is told (?provider= shapes it for that account type)
                     return 200, {"project": m.group(1), "role": qs.get("role"),
-                                 "brief": nodes.brief(hub, m.group(1), qs.get("role") or "lead", qs.get("from"),
-                                                      qs.get("provider") or None)}
+                                 "brief": nodes.brief(hub, m.group(1), qs.get("role") or "lead", viewer,
+                                                      qs.get("provider") or None, viewer_verified=viewer_verified)}
                 if path == "/api/queue/lull":
                     return 200, queues.lull_status(hub)
                 if path == "/api/seal":
@@ -2396,10 +3301,10 @@ def make_handler(hub):
                         max_per_account=int(qs.get("max_per_account", quota.DEFAULT_MAX_PER_ACCOUNT)),
                     )
                 if path == "/api/sweeps":
-                    return 200, {"sweeps": spawner.SWEEPS.list_sweeps(project=qs.get("project") or None)}
+                    return 200, {"sweeps": getattr(hub, "sweeps", spawner.SWEEPS).list_sweeps(project=qs.get("project") or None)}
                 m = re.fullmatch(r"/api/sweeps/([\w.-]+)", path)
                 if m:
-                    return 200, spawner.SWEEPS.get(m.group(1))
+                    return 200, getattr(hub, "sweeps", spawner.SWEEPS).get(m.group(1))
                 if path == "/api/collapse":
                     return 200, collapse.status(hub, project=qs.get("project") or None)
                 if path == "/api/collapse/stale":
@@ -2427,14 +3332,15 @@ def make_handler(hub):
                     return 200, queues.show(hub.s, m.group(1), int(m.group(2)))
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/memory", path)  # project memory (switchboard/memory.py)
                 if m or path == "/api/memory":
-                    return 200, memory.view(hub, m.group(1) if m else None, qs.get("from"), qs.get("n", 8))
+                    return 200, memory.view(hub, m.group(1) if m else None, qs.get("from"), qs.get("n", 8),
+                                            viewer_verified=viewer_verified)
                 m = re.fullmatch(r"/api/memory/(\d+)", path)
                 if m:
                     return 200, memory.entry(hub, m.group(1), qs.get("from"), qs.get("tail", 0), qs.get("at", 0),
-                                             qs.get("around", 2))
+                                             qs.get("around", 2), viewer_verified=viewer_verified)
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/memory/versions", path)  # owner only
                 if m:
-                    return 200, memory.versions(hub, m.group(1))
+                    return 200, memory.versions(hub, m.group(1), viewer=viewer, viewer_verified=viewer_verified)
                 if path == "/api/memory/usage":  # owner only, like /api/retention: not in barrier.AGENT_ROUTES
                     return 200, memory.usage(hub.s)
                 if path == "/api/retention":
@@ -2453,30 +3359,39 @@ def make_handler(hub):
                     )
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/team", path)
                 if m:  # owner only: the project's agents and the traffic between them (the Team view)
-                    return 200, team.view(hub, m.group(1), qs.get("hours", 24))
+                    return 200, team.view(hub, m.group(1), qs.get("hours", 24),
+                                          viewer=viewer, viewer_verified=viewer_verified)
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/memfiles", path)
                 if m:  # owner only: the project's auto-memory files, who wrote each, and its outlines
                     return 200, rewind.memory_files(hub, m.group(1), qs.get("agent") or None)
                 m = re.fullmatch(r"/api/agents/([\w.-]+)/moments", path)
                 if m:  # owner only: the points an agent can be rewound to
+                    if collar.is_redacted(hub, m.group(1), viewer, verified=viewer_verified):
+                        raise PermissionError("agent is blinded/collared; transcript redacted")
                     return 200, rewind.moments(hub, m.group(1))
                 m = re.fullmatch(r"/api/agents/([\w.-]+)/records", path)
                 if m:  # owner only: every entry of one of its conversations, to pick one to edit
+                    if collar.is_redacted(hub, m.group(1), viewer, verified=viewer_verified):
+                        raise PermissionError("agent is blinded/collared; transcript redacted")
                     return 200, rewind.records(hub, m.group(1), qs.get("session") or None, qs.get("before"),
                                                qs.get("limit", 60))
                 m = re.fullmatch(r"/api/agents/([\w.-]+)/record", path)
                 if m:  # owner only: one record of a transcript, ready to edit
+                    if collar.is_redacted(hub, m.group(1), viewer, verified=viewer_verified):
+                        raise PermissionError("agent is blinded/collared; transcript redacted")
                     return 200, rewind.record(hub, m.group(1), qs.get("session") or None, qs.get("at", -1))
                 m = re.fullmatch(r"/api/agents/([\w.-]+)/trace", path)
                 if m:  # owner only: one agent's context over its session (the Context view)
+                    if collar.is_redacted(hub, m.group(1), viewer, verified=viewer_verified):
+                        raise PermissionError("agent is blinded/collared; transcript redacted")
                     return 200, hub.agent_trace(m.group(1))
                 m = re.fullmatch(r"/api/agents/([\w.-]+)/context", path)
                 if m:
                     return 200, hub.agent_context(m.group(1), qs.get("from"), qs.get("n", 12),
-                                                  qs.get("tools") in ("1", "true"))
+                                                  qs.get("tools") in ("1", "true"), viewer_verified=viewer_verified)
                 m = re.fullmatch(r"/api/projects/([\w.-]+)", path)
                 if m:
-                    d = hub.project_detail(m.group(1))
+                    d = hub.project_detail(m.group(1), viewer=viewer, viewer_verified=viewer_verified)
                     if not d:
                         raise LookupError(m.group(1))
                     return 200, d
@@ -2485,6 +3400,8 @@ def make_handler(hub):
                     a = hub.s.agent(m.group(1))
                     if not a:
                         raise LookupError(m.group(1))
+                    if collar.is_redacted(hub, a["id"], viewer, verified=viewer_verified):
+                        return 200, {"entries": [], "has_more": False, "redacted": True}
                     p = discovery.transcript_path(a["provider"], a["session_id"])
                     chat = transcript.read_chat(p, a["provider"], int(qs.get("limit", 40)),
                                                 qs.get("before"), qs.get("after"))
@@ -2506,6 +3423,8 @@ def make_handler(hub):
                     a = hub.s.agent(m.group(1))
                     if not a or not a["session_id"]:
                         raise LookupError(m.group(1))
+                    if collar.is_redacted(hub, a["id"], viewer, verified=viewer_verified):
+                        raise PermissionError("agent is blinded/collared; image redacted")
                     p = discovery.transcript_path(a["provider"], a["session_id"])
                     data, media = transcript.image_at(p, a["provider"], qs.get("entry"), qs.get("n", 0))
                     return self._bytes(data, media)
@@ -2514,10 +3433,12 @@ def make_handler(hub):
                 if path == "/api/omni/state":
                     return 200, hub.omni.state(qs.get("scope") or qs.get("agent") or omni.GLOBAL_SCOPE,
                                                limit=min(int(qs.get("limit", 60)), 200),
-                                               project=qs.get("project") or None)
+                                               project=qs.get("project") or None,
+                                               viewer=viewer, viewer_verified=viewer_verified)
                 if path == "/api/omni/stream":
                     return self._omni_sse(qs.get("scope") or qs.get("agent") or omni.GLOBAL_SCOPE,
-                                          project=qs.get("project") or None)
+                                          project=qs.get("project") or None,
+                                          viewer=viewer, viewer_verified=viewer_verified)
                 m = re.fullmatch(r"/api/ledger/([\w.-]+)", path)
                 if m:
                     scope = m.group(1)
@@ -2563,26 +3484,96 @@ def make_handler(hub):
                     return 200, rec
                 m = re.fullmatch(r"/api/media/([\w.-]+)", path)
                 if m:
-                    meta = ingine.media_meta(m.group(1))
-                    if not meta:
-                        raise LookupError(m.group(1))
-                    return self._media_file(meta["path"], meta["media_type"])
+                    # F15b + V5-S2-06: validate and open/snapshot under _COLLAR_LOCK, release lock BEFORE socket write.
+                    m_fd, m_preloaded, m_size, m_type, m_path, m_gen = None, None, 0, None, None, None
+                    with collar._COLLAR_LOCK:
+                        meta, mstatus = ingine.media_meta_checked(m.group(1))
+                        if mstatus == "missing":
+                            raise LookupError(m.group(1))
+                        if mstatus != "ok":
+                            return 403, {"error": "media metadata unreadable or invalid"}
+                        err = hub._media_access_error(meta, viewer=viewer, viewer_verified=viewer_verified, me=me)
+                        if err:
+                            return 403, {"error": err}
+                        m_gen = collar.generation(hub)
+                        m_path = meta["path"]
+                        m_type = meta["media_type"]
+                        import stat as _stat
+                        flags_r = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                        try:
+                            m_fd = os.open(m_path, flags_r)
+                            mst = os.fstat(m_fd)
+                            if not _stat.S_ISREG(mst.st_mode):
+                                os.close(m_fd)
+                                m_fd = None
+                                return 403, {"error": "media file unavailable"}
+                            m_size = mst.st_size
+                            if m_size <= 16 * 1024 * 1024:
+                                try:
+                                    mf = os.fdopen(m_fd, "rb")
+                                except Exception:
+                                    os.close(m_fd)
+                                    m_fd = None
+                                    raise
+                                m_fd = None
+                                with mf:
+                                    m_preloaded = mf.read()
+                        except FileNotFoundError:
+                            raise LookupError(m.group(1))
+                        except OSError:
+                            if m_fd is not None:
+                                try:
+                                    os.close(m_fd)
+                                except OSError:
+                                    pass
+                            return 403, {"error": "media file unavailable"}
+                    return self._media_file(
+                        m_path, m_type, fd=m_fd, size=m_size, preloaded=m_preloaded, start_gen=m_gen,
+                    )
                 m = re.fullmatch(r"/api/uploads/([\w.-]+)", path)
                 if m:
-                    p, media = upload_path(m.group(1))
-                    if not p:
-                        raise LookupError(m.group(1))
-                    return self._bytes(open(p, "rb").read(), media)
+                    uid = m.group(1)
+                    # F15a + V5-S2-06 + V7-S2-03: validate sidecar, message links, collar/project, and read bytes
+                    # non-blockingly under _COLLAR_LOCK, releasing the lock BEFORE writing to the client socket.
+                    with collar._COLLAR_LOCK:
+                        p, media = upload_path(uid)
+                        if not p:
+                            raise LookupError(uid)
+                        err = hub.upload_access_error(uid, viewer=viewer, viewer_verified=viewer_verified, me=me)
+                        if err:
+                            return 403, {"error": err}
+                        import stat as _stat
+                        flags_r = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                        try:
+                            ufd = os.open(p, flags_r)
+                            try:
+                                ust = os.fstat(ufd)
+                                if not _stat.S_ISREG(ust.st_mode):
+                                    return 403, {"error": "upload file unavailable"}
+                                uf = os.fdopen(ufd, "rb")
+                                ufd = None
+                            finally:
+                                if ufd is not None:
+                                    os.close(ufd)
+                            with uf:
+                                raw_bytes = uf.read()
+                        except FileNotFoundError:
+                            raise LookupError(uid)
+                        except OSError:
+                            return 403, {"error": "upload file unavailable"}
+                    return self._bytes(raw_bytes, media)
                 m = re.fullmatch(r"/api/agents/([\w.-]+)/events", path)
                 if m:
-                    return 200, {"events": hub.s.events(m.group(1), int(qs.get("after", 0)),
-                                                        min(int(qs.get("limit", 200)), 1000))}
+                    return 200, {"events": hub.agent_events(
+                        m.group(1), int(qs.get("after", 0)), min(int(qs.get("limit", 200)), 1000),
+                        viewer=viewer, viewer_verified=viewer_verified,
+                    )}
                 m = re.fullmatch(r"/api/agents/([\w.-]+)", path)
                 if m:
                     a = hub.s.agent(m.group(1))
                     if not a:
                         raise LookupError(m.group(1))
-                    return 200, hub.agent_view(a)
+                    return 200, hub.agent_view(a, viewer=viewer, viewer_verified=viewer_verified)
                 if path == "/api/inbox":  # the owner's inbox: open decisions and needs, per project
                     return 200, inbox.items(hub, qs.get("project") or None)
                 if path == "/api/fleet":  # the inventory: every host, its capacity, jobs, untracked work (docs/FLEET.md)
@@ -2598,14 +3589,15 @@ def make_handler(hub):
                     return 200, jobs.show(hub, m.group(1), int(qs.get("log", 40)))
                 if path == "/api/agents":
                     use = hub.handoff.cached_usage()
-                    return 200, {"agents": [hub.agent_view(a, use=use) for a in hub.s.agents() if not me or (
+                    return 200, {"agents": [hub.agent_view(a, use=use, viewer=viewer, viewer_verified=viewer_verified)
+                                            for a in hub.s.agents() if not me or (
                         a["project"] == me["project"] and (not a.get("ghost") or a["id"] == me["id"]
                                                            or barrier.unlimited(me["project"])))]}
                 m = re.fullmatch(r"/api/agents/([\w.-]+)/queue", path)
                 if m:
-                    return 200, hub.pending_messages(m.group(1))
+                    return 200, hub.pending_messages(m.group(1), viewer=viewer, viewer_verified=viewer_verified)
                 if path == "/api/messages":
-                    return 200, {"messages": [hub.msg_view(x) for x in hub.s.messages(
+                    return 200, {"messages": [hub._redact_msg_for(x, viewer, viewer_verified=viewer_verified) for x in hub.s.messages(
                         qs.get("agent"), qs.get("state"), min(int(qs.get("limit", 50)), 500))
                         if not me or (hub.s.agent(x["to_agent"]) or {}).get("project") == me["project"]]}
                 m = re.fullmatch(r"/api/messages/([\w.-]+)", path)
@@ -2613,7 +3605,7 @@ def make_handler(hub):
                     x = hub.s.message(m.group(1))
                     if not x:
                         raise LookupError(m.group(1))
-                    return 200, hub.msg_view(x)
+                    return 200, hub._redact_msg_for(x, viewer, viewer_verified=viewer_verified)
                 raise LookupError(path)
 
             self._guard(route)
@@ -2622,66 +3614,164 @@ def make_handler(hub):
             path = urlparse(self.path).path
 
             def route():
+                if path == "/api/auth":
+                    c = self._caller
+                    # F03-AUTH-PEER: explicitly reject unresolved peers, incomplete ancestry, and any agent process.
+                    if (not c or c.pid is None or c.unmanaged or c.verified or c.agent
+                            or not getattr(c, "ancestry_complete", False)):
+                        return 403, {"error": "owner authentication is not available to unresolved or agent processes"}
+                    peer_uid = barrier._socket_uid(self.client_address[1], self.server.server_port)
+                    if peer_uid is None or int(peer_uid) != os.getuid():
+                        return 403, {"error": "owner authentication requires verified matching local UID"}
+                    n = int(self.headers.get("Content-Length") or 0)
+                    raw_b = json.loads(self.rfile.read(n) or b"{}") if n else {}
+                    if not isinstance(raw_b, dict):
+                        return 403, {"error": "invalid owner authentication payload"}
+                    # OWNER-AUTH-CREDENTIAL-FORMS: accept explicit JSON token, else valid header OR sb_owner cookie.
+                    if "token" in raw_b:
+                        tok_ok = barrier.verify_owner_token(raw_b.get("token"), getattr(hub, "owner_token", None))
+                    else:
+                        tok_ok = self._owner_token_valid()
+                    if not tok_ok:
+                        return 403, {"error": "invalid owner token"}
+                    cookie = f"{barrier.OWNER_COOKIE}={hub.owner_token}; Path=/; HttpOnly; SameSite=Strict"
+                    self._json(200, {"ok": True}, extra_headers=(("Set-Cookie", cookie),))
+                    return None
                 if path == "/api/uploads":
                     n = int(self.headers.get("Content-Length") or 0)
+                    collar.check_egress(hub, self.actor, "uploads", byte_len=n)
                     if n > 15 * 1024 * 1024:
                         raise ValueError("image must be 15 MB or smaller")
                     media = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-                    return 200, save_upload(self.rfile.read(n), media)
+                    raw_data = self.rfile.read(n)
+                    # F04-TOCTOU: linearize egress check with durable save under _COLLAR_LOCK after reading body.
+                    with collar._COLLAR_LOCK:
+                        collar.check_egress(hub, self.actor, "uploads", byte_len=len(raw_data))
+                        ag_up = hub.s.agent(self.viewer) if (self.viewer_verified and self.viewer) else None
+                        return 200, save_upload(
+                            raw_data, media,
+                            agent_id=self.actor,
+                            project_id=(ag_up or {}).get("project"),
+                        )
                 if path == "/api/omni/upload":
                     n = int(self.headers.get("Content-Length") or 0)
+                    collar.check_egress(hub, self.actor, "media_upload", byte_len=n)
                     if n > ingine.MAX_MEDIA_BYTES:
                         raise ValueError("media file exceeds 200 MB limit")
                     media = (self.headers.get("X-Media-Type") or self.headers.get("Content-Type") or
                              "application/octet-stream").split(";")[0].strip().lower()
                     qs_u = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
-                    return 200, ingine.save_media(
-                        self.rfile.read(n), media,
-                        project=qs_u.get("project") or self.headers.get("X-Project") or "switchboard",
-                        agent=qs_u.get("agent") or self.headers.get("X-Scope") or omni.GLOBAL_SCOPE,
-                        name=self.headers.get("X-Filename") or qs_u.get("name"),
-                    )
+                    raw_data = self.rfile.read(n)
+                    # F04-TOCTOU + F15b: recheck egress under _COLLAR_LOCK and record trusted uploader separately from scope.
+                    with collar._COLLAR_LOCK:
+                        collar.check_egress(hub, self.actor, "media_upload", byte_len=len(raw_data))
+                        req_scope = qs_u.get("agent") or self.headers.get("X-Scope") or omni.GLOBAL_SCOPE
+                        req_proj = qs_u.get("project") or self.headers.get("X-Project")
+                        me_up = hub.s.agent(self.viewer) if (self.viewer_verified and self.viewer) else None
+                        if me_up and not barrier.unlimited(me_up["project"]):
+                            if req_proj and req_proj != me_up["project"]:
+                                raise PermissionError("cannot upload media into another project")
+                            req_proj = me_up["project"]
+                            if req_scope not in (omni.GLOBAL_SCOPE, me_up["id"]):
+                                sc_ag = hub.s.agent(req_scope)
+                                if sc_ag and sc_ag.get("project") != me_up["project"]:
+                                    raise PermissionError("cannot upload media into another project's scope")
+                        proj_final = req_proj or (me_up.get("project") if me_up else None) or "switchboard"
+                        return 200, ingine.save_media(
+                            raw_data, media,
+                            project=proj_final,
+                            agent=req_scope,
+                            name=self.headers.get("X-Filename") or qs_u.get("name"),
+                            uploaded_by=self.actor,
+                            scope=req_scope,
+                        )
                 if path == "/api/omni/transcribe":
                     n = int(self.headers.get("Content-Length") or 0)
+                    collar.check_egress(hub, self.actor, "media_transcribe", byte_len=n)
                     if n <= 0 or n > 25 * 1024 * 1024:
                         raise ValueError("audio clip must be between 1 byte and 25 MB")
                     media = (self.headers.get("X-Media-Type") or self.headers.get("Content-Type") or
                              "audio/webm").split(";")[0].strip().lower()
                     qs_t = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
                     url = ingine.endpoint_url(hub.s)
-                    return 200, ingine.transcribe(
-                        url, qs_t.get("agent") or omni.GLOBAL_SCOPE,
-                        self.rfile.read(n), content_type=media,
-                        filename=self.headers.get("X-Filename") or "voice.webm",
-                    )
+                    raw_data = self.rfile.read(n)
+                    with collar._COLLAR_LOCK:
+                        collar.check_egress(hub, self.actor, "media_transcribe", byte_len=len(raw_data))
+                        return 200, ingine.transcribe(
+                            url, qs_t.get("agent") or omni.GLOBAL_SCOPE,
+                            raw_data, content_type=media,
+                            filename=self.headers.get("X-Filename") or "voice.webm",
+                        )
                 b = self._body()
                 if path == "/api/omni/prompt":
-                    return 200, hub.omni.submit(b)
+                    blen = len(json.dumps(b, default=str).encode("utf-8"))
+                    with collar._COLLAR_LOCK:
+                        collar.check_egress(hub, self.actor, "omni", byte_len=blen)
+                        egress_gen = collar.generation(hub)
+                    # V5-S2-06 + V8-S2-01: release outer _COLLAR_LOCK BEFORE OmniBus.submit() so worker
+                    # startup handoff (`ready_ev.wait()`) never deadlocks and routed `Hub.send(mode='interrupt')`
+                    # never executes `Runner._interrupt_io()` while holding `_COLLAR_LOCK`.
+                    return 200, hub.omni.submit(
+                        b, actor=self.actor, viewer_verified=bool(self.viewer_verified),
+                        expected_gen=egress_gen, check_sender_egress=True,
+                    )
                 if path == "/api/omni/cancel":
-                    return 200, hub.omni.cancel(b.get("agent") or b.get("scope") or omni.GLOBAL_SCOPE)
+                    with collar._COLLAR_LOCK:
+                        collar.check_egress(hub, self.actor, "omni")
+                        return 200, hub.omni.cancel(b.get("agent") or b.get("scope") or omni.GLOBAL_SCOPE)
                 m = re.fullmatch(r"/api/media/([\w.-]+)/save", path)
                 if m:
-                    pid = b.get("project")
-                    aid = b.get("agent")
-                    cwd = None
-                    if aid and hub.s.agent(aid):
-                        cwd = hub.s.agent(aid).get("cwd")
-                    elif pid and hub.s.project(pid):
-                        cwd = hub.ensure_project_dir(pid)
-                    else:
-                        cwd = config.workspace()
-                    return 200, ingine.save_media_to_project(m.group(1), cwd, b.get("filename"))
+                    blen = len(json.dumps(b, default=str).encode("utf-8"))
+                    with collar._COLLAR_LOCK:
+                        collar.check_egress(hub, self.actor, "media_save", byte_len=blen)
+                        meta, mstatus = ingine.media_meta_checked(m.group(1))
+                        if mstatus == "missing":
+                            raise LookupError(m.group(1))
+                        if mstatus != "ok":
+                            return 403, {"error": "media metadata unreadable or invalid"}
+                        me_m = hub.s.agent(self.viewer) if (self.viewer_verified and self.viewer) else None
+                        if me_m and barrier.unlimited(me_m["project"]):
+                            me_m = None
+                        err = hub._media_access_error(
+                            meta, viewer=self.viewer,
+                            viewer_verified=bool(self.viewer_verified), me=me_m,
+                        )
+                        if err:
+                            return 403, {"error": err}
+                        pid = b.get("project")
+                        aid = b.get("agent")
+                        cwd = None
+                        if aid and hub.s.agent(aid):
+                            cwd = hub.s.agent(aid).get("cwd")
+                        elif pid and hub.s.project(pid):
+                            cwd = hub.ensure_project_dir(pid)
+                        else:
+                            cwd = config.workspace()
+                        return 200, ingine.save_media_to_project(
+                            m.group(1), cwd, b.get("filename"),
+                            hub=hub, viewer=self.viewer,
+                            viewer_verified=bool(self.viewer_verified), me=me_m,
+                        )
                 m = re.fullmatch(r"/api/agents/([\w.-]+)/interrupt", path)
                 if m:
                     if not hub.s.agent(m.group(1)):
                         raise LookupError(m.group(1))
-                    hub.r.interrupt(m.group(1))
-                    return 200, hub.agent_view(hub.s.agent(m.group(1)))
+                    # V5-S2-06: commit interrupt state under _COLLAR_LOCK, release lock BEFORE pipe/kill/tmux I/O.
+                    with collar._COLLAR_LOCK:
+                        collar.check_egress(hub, self.actor, "agent_action", to_target=m.group(1))
+                        collar.check_lock_action(hub, m.group(1), "interrupt")
+                        io_handles = hub.r.interrupt_locked(m.group(1))
+                    hub.r._interrupt_io(io_handles)
+                    return 200, hub.agent_view(hub.s.agent(m.group(1)), viewer=self.viewer,
+                                               viewer_verified=bool(self.viewer_verified))
                 if path == "/api/messages":
-                    return 200, hub.send(b)
+                    return 200, hub.send(b, viewer=self.viewer,
+                                         viewer_verified=bool(getattr(self, "viewer_verified", False)))
                 if path == "/api/broadcast":
                     return 200, fleet.broadcast(hub, b)
                 if path == "/api/work":
+                    collar.check_egress(hub, self.viewer or b.get("from"), "work",
+                                        byte_len=len(str(b.get("title") or b.get("detail") or "").encode("utf-8")))
                     return 200, fleet.work_add(hub, b)
                 if path == "/api/orphans/prompt":
                     return 200, orphans.prompt_if_due(hub, force=bool(b.get("force")), project=b.get("project") or None)
@@ -2700,13 +3790,26 @@ def make_handler(hub):
                 if path == "/api/fleet/hosts":  # sb fleet add-host: probe first, then write the hosts file
                     return 200, hosts.add_host(b)
                 if path == "/api/jobs":  # sb run: the one way to launch work (docs/FLEET.md)
+                    actor = self.viewer or b.get("from") or b.get("agent")
+                    collar.check_egress(hub, actor, "jobs", byte_len=len(json.dumps(b, default=str).encode("utf-8")))
+                    if self.viewer:
+                        b["agent"] = self.viewer
+                        me_j = hub.s.agent(self.viewer)
+                        if me_j and not barrier.unlimited(me_j["project"]):
+                            b["project"] = me_j["project"]
                     return 200, jobs.submit(hub, b)
                 if path == "/api/jobs/adopt":
+                    actor = self.viewer or b.get("from") or b.get("agent")
+                    collar.check_egress(hub, actor, "jobs", byte_len=len(json.dumps(b, default=str).encode("utf-8")))
                     return 200, jobs.adopt(hub, b)
                 m = re.fullmatch(r"/api/jobs/([\w-]+)/stop", path)
                 if m:
-                    return 200, jobs.stop(hub, m.group(1), b.get("from") or "owner", b.get("reason") or "")
+                    actor = self.viewer or b.get("from") or "owner"
+                    collar.check_egress(hub, actor, "jobs", byte_len=len(str(b.get("reason") or "").encode("utf-8")))
+                    return 200, jobs.stop(hub, m.group(1), actor, b.get("reason") or "")
                 if path == "/api/chains":  # sb chain add
+                    actor = self.viewer or b.get("from") or b.get("agent")
+                    collar.check_egress(hub, actor, "chain", byte_len=len(json.dumps(b, default=str).encode("utf-8")))
                     if self.viewer:
                         b["agent"] = self.viewer
                         me_c = hub.s.agent(self.viewer)
@@ -2746,6 +3849,8 @@ def make_handler(hub):
                     hub.vast.wake()
                     return 200, hub.vast.status()
                 if path == "/api/queue/lull":
+                    collar.check_egress(hub, self.viewer or b.get("from"), "queue",
+                                        byte_len=len(json.dumps(b, default=str).encode("utf-8")))
                     ag = hub.s.agent(self.viewer) if self.viewer else None
                     scope = ag["project"] if (ag and not barrier.unlimited(ag["project"])) else None
                     return 200, queues.set_lull_config(hub.s, b, project_scope=scope)
@@ -2779,6 +3884,8 @@ def make_handler(hub):
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/queue", path)
                 if m:
                     actor = self.viewer or b.get("from") or b.get("requested_by") or "owner"
+                    collar.check_egress(hub, self.viewer or b.get("from"), "queue",
+                                        byte_len=len(json.dumps(b, default=str).encode("utf-8")))
                     if self.viewer:
                         b["requested_by"] = self.viewer
                     res = queues.enqueue(hub.s, m.group(1), b, actor=actor)
@@ -2787,7 +3894,9 @@ def make_handler(hub):
                     return 200, res
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/queue/claim", path)
                 if m:
-                    actor = b.get("claimed_by") or self.viewer or b.get("from") or "owner"
+                    actor = self.viewer or b.get("from") or b.get("claimed_by") or "owner"
+                    collar.check_egress(hub, self.viewer or b.get("from"), "queue",
+                                        byte_len=len(json.dumps(b, default=str).encode("utf-8")))
                     item = queues.claim(
                         hub.s, m.group(1), actor=actor, pool=b.get("pool"), kind=b.get("kind"),
                         max_priority=b.get("max_priority"), item_id=b.get("id"),
@@ -2797,35 +3906,59 @@ def make_handler(hub):
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/queue/(\d+)/(start|heartbeat|done|fail|cancel|pause|resume|release|retry)", path)
                 if m:
                     actor = self.viewer or b.get("from") or "owner"
+                    collar.check_egress(hub, actor, "queue", byte_len=len(json.dumps(b, default=str).encode("utf-8")))
                     res = queues.transition(hub.s, m.group(1), int(m.group(2)), m.group(3), b, actor=actor)
                     if vast.is_vast_pool(res.get("pool")):
                         hub.vast.wake()
                     return 200, res
                 m = re.fullmatch(r"/api/chains/pools/([\w.-]+)", path)
                 if m:
-                    return 200, chains.upsert_pool(hub, m.group(1), b)
+                    collar.check_egress(hub, self.actor, "chain",
+                                        byte_len=len(json.dumps(b, default=str).encode("utf-8")))
+                    return 200, chains.upsert_pool(hub, m.group(1), b, actor=self.actor)
                 m = re.fullmatch(r"/api/chains/(\d+)/(pause|resume|cancel|retry)", path)
                 if m:
                     tid, act = int(m.group(1)), m.group(2)
+                    actor = self.viewer or b.get("from") or "owner"
+                    collar.check_egress(hub, actor, "chain", byte_len=len(act.encode("utf-8")))
                     me_c = hub.s.agent(self.viewer) if self.viewer else None
                     if me_c and not barrier.unlimited(me_c["project"]):
                         cur_t = chains.show(hub, tid)
                         if cur_t.get("project") and cur_t["project"] != me_c["project"]:
                             raise PermissionError(f"chain #{tid} belongs to project {cur_t['project']}")
-                    return 200, chains.action(hub, tid, act, self.viewer or b.get("from") or "owner")
+                    return 200, chains.action(hub, tid, act, actor)
                 m = re.fullmatch(r"/api/messages/([\w.-]+)/cancel", path)
                 if m:
-                    return 200, hub.cancel_message(m.group(1))
+                    collar.check_egress(hub, self.actor, "message_cancel")
+                    return 200, hub.cancel_message(
+                        m.group(1), viewer=self.viewer,
+                        viewer_verified=bool(self.viewer_verified),
+                    )
                 m = re.fullmatch(r"/api/messages/([\w.-]+)/retry", path)
                 if m:
-                    x = hub.s.message(m.group(1))
-                    if not x:
-                        raise LookupError(m.group(1))
-                    if self.viewer and x["state"] == "held":
-                        raise PermissionError("that message was held by the project barrier; only the owner releases it")
-                    if x["state"] in ("failed", "held"):
-                        hub.s.x("UPDATE messages SET state='queued', error=NULL, turn_id=NULL WHERE id=?", (x["id"],))
-                    return 200, hub.msg_view(hub.s.message(x["id"]))
+                    with collar._COLLAR_LOCK:
+                        x = hub.s.message(m.group(1))
+                        if not x:
+                            raise LookupError(m.group(1))
+                        collar.check_egress(hub, self.actor, "message_retry", to_target=x["to_agent"])
+                        if self.viewer and x["state"] == "held":
+                            raise PermissionError("that message was held by the project barrier; only the owner releases it")
+                        if x["state"] in ("failed", "held"):
+                            frm_x = x.get("from_agent")
+                            is_own_x = frm_x in (None, "owner")
+                            sid_x = None if frm_x in (None, "owner", "system") else frm_x
+                            atts_x = json.loads(x.get("attachments") or "[]")
+                            chk_x = collar.check_send(hub, sid_x, x["to_agent"], x.get("body") or "", atts_x, is_owner=is_own_x)
+                            hub.s.x(
+                                "UPDATE messages SET state='queued', error=NULL, turn_id=NULL, "
+                                "sterile=CASE WHEN ? THEN 1 ELSE sterile END WHERE id=?",
+                                (1 if chk_x.get("sterile_egress") else 0, x["id"]),
+                            )
+                        out = hub._redact_msg_for(
+                            hub.s.message(x["id"]), self.viewer,
+                            viewer_verified=bool(self.viewer_verified),
+                        )
+                    return 200, out
                 if path == "/api/fleet/halt":  # sb halt: flag every host, stop tracked jobs, --workloads disables matches
                     return 200, hosts.halt(hub, b.get("from") or "owner", b.get("reason") or "", b.get("hosts") or None,
                                            bool(b.get("workloads")))
@@ -2841,13 +3974,27 @@ def make_handler(hub):
                 if path == "/api/fleet/hosts":  # sb fleet add-host: probe first, then write the hosts file
                     return 200, hosts.add_host(b)
                 if path == "/api/jobs":  # sb run: the one way to launch work (docs/FLEET.md)
+                    actor = self.viewer or b.get("from") or b.get("agent")
+                    collar.check_egress(hub, actor, "jobs", byte_len=len(json.dumps(b, default=str).encode("utf-8")))
+                    if self.viewer:
+                        b["agent"] = self.viewer
+                        me_j = hub.s.agent(self.viewer)
+                        if me_j and not barrier.unlimited(me_j["project"]):
+                            b["project"] = me_j["project"]
                     return 200, jobs.submit(hub, b)
                 if path == "/api/jobs/adopt":
+                    actor = self.viewer or b.get("from") or b.get("agent")
+                    collar.check_egress(hub, actor, "jobs", byte_len=len(json.dumps(b, default=str).encode("utf-8")))
                     return 200, jobs.adopt(hub, b)
                 m = re.fullmatch(r"/api/jobs/([\w-]+)/stop", path)
                 if m:
-                    return 200, jobs.stop(hub, m.group(1), b.get("from") or "owner", b.get("reason") or "")
+                    actor = self.viewer or b.get("from") or "owner"
+                    collar.check_egress(hub, actor, "jobs", byte_len=len(str(b.get("reason") or "").encode("utf-8")))
+                    return 200, jobs.stop(hub, m.group(1), actor, b.get("reason") or "")
                 if path == "/api/agents":
+                    b.pop("brief_meta", None)  # V6-S2-02: never accept untrusted caller brief provenance metadata
+                    collar.check_egress(hub, self.viewer or b.get("from"), "create_agent",
+                                        byte_len=len(str(b.get("prompt") or b.get("title") or "").encode("utf-8")))
                     if self.viewer and b.get("provider") == "shell":
                         raise PermissionError("a plain shell pane runs as the owner, so only the owner opens one")
                     return 200, hub.create_agent(b)
@@ -2855,37 +4002,62 @@ def make_handler(hub):
                     return 200, hub.dispatch(b)
                 if path == "/api/sessions/resume":
                     return 200, hub.resume_session(b)
+                m = re.fullmatch(r"/api/agents/([\w.-]+)/collar/break-glass", path)  # owner-only: never in AGENT_ROUTES
+                if m:
+                    if self.viewer or not self.owner_at_keys:
+                        raise PermissionError("collar break-glass is strictly owner-only")
+                    return 200, collar.break_glass(hub, m.group(1), b.get("reason") or "", actor="owner")
+                m = re.fullmatch(r"/api/agents/([\w.-]+)/collar/release", path)  # owner/internal only: never in AGENT_ROUTES
+                if m:
+                    if self.viewer or not self.owner_at_keys:
+                        raise PermissionError("collar release is strictly owner-only")
+                    return 200, collar.release_lock(
+                        hub,
+                        m.group(1),
+                        exit_kind=b.get("exit_kind") or "TERMINAL_CLEAN",
+                        receipt_sha256=b.get("receipt_sha256"),
+                        terminal_receipt=b.get("terminal_receipt") or b.get("receipt"),
+                        reason=b.get("reason") or "",
+                    )
                 m = re.fullmatch(r"/api/agents/([\w.-]+)/choose", path)  # owner only: answer an open CLI dialog under blind curtain
                 if m:
                     aid = m.group(1)
                     if not hub.s.agent(aid):
                         raise LookupError(aid)
-                    t = hub.t.term(aid)
-                    ch = t.choices() if t else None
-                    if not ch:
-                        raise ValueError("the terminal no longer shows an open choice")
-                    if b.get("index") is not None:
-                        k = int(b["index"])
-                        if not (0 <= k < len(ch["options"])):
-                            raise ValueError("option index out of range")
-                    else:
-                        k = inbox._pick(str(b.get("option") or b.get("answer") or ""), ch["options"])
-                        if k is None:
-                            raise ValueError("not one of its options: " + " / ".join(ch["options"]))
-                    if not t.choose(k):
-                        raise ValueError("the terminal's selection would not move")
-                    hub.ack(where="agent=? AND kind='waiting'", args=(aid,))
-                    hub.s.event(aid, "system", f"owner chose {ch['options'][k]!r} under blind curtain: {ch['question'][:150]}")
+                    with collar._COLLAR_LOCK:
+                        collar.check_egress(hub, self.actor, "choose", to_target=aid)
+                        collar.check_lock_action(hub, aid, "choose")
+                        t = hub.t.term(aid)
+                        ch = t.choices() if t else None
+                        if not ch:
+                            raise ValueError("the terminal no longer shows an open choice")
+                        if b.get("index") is not None:
+                            k = int(b["index"])
+                            if not (0 <= k < len(ch["options"])):
+                                raise ValueError("option index out of range")
+                        else:
+                            k = inbox._pick(str(b.get("option") or b.get("answer") or ""), ch["options"])
+                            if k is None:
+                                raise ValueError("not one of its options: " + " / ".join(ch["options"]))
+                        if not t.choose(k):
+                            raise ValueError("the terminal's selection would not move")
+                        hub.ack(where="agent=? AND kind='waiting'", args=(aid,), actor=self.actor)
+                        hub.s.event(aid, "system", f"owner chose {ch['options'][k]!r} under blind curtain: {ch['question'][:150]}")
                     return 200, {"ok": True, "chosen": ch["options"][k], "index": k}
                 m = re.fullmatch(r"/api/agents/([\w.-]+)/recap/seen", path)  # the owner read what happened before the clear
                 if m:
                     return 200, memory.recap_seen(hub.s, m.group(1), b.get("n") or 0)
                 m = re.fullmatch(r"/api/agents/([\w.-]+)/clear", path)
                 if m:
+                    collar.check_egress(hub, self.viewer, "agent_action", to_target=m.group(1))
+                    if collar.is_locked(hub, m.group(1)):
+                        raise PermissionError(collar.LOCK_REFUSAL)
                     return 200, hub.clear_chat(m.group(1))
                 if path == "/api/notifications":
                     if self.viewer:
                         b["agent"] = self.viewer
+                    collar.check_egress(hub, self.viewer or b.get("agent"), "notify",
+                                        byte_len=len(str(b.get("text") or "").encode("utf-8")))
                     routed = inbox.route_notify(hub, b.get("agent"), b.get("text"), b.get("level") or "need",
                                                 b.get("idem"), project=b.get("project") or None)
                     if routed:
@@ -2894,29 +4066,41 @@ def make_handler(hub):
                                            project=b.get("project") or None, source=b.get("unit") or None,
                                            paths=[x for x in (b.get("paths") or []) if isinstance(x, str)][:4])
                 if path == "/api/notifications/ack-all":
-                    hub.ack()
+                    collar.check_egress(hub, self.actor, "notifications")
+                    hub.ack(actor=self.actor)
                     return 200, hub.notifications()
                 m = re.fullmatch(r"/api/notifications/([\w.-]+)/ack", path)
                 if m:
-                    hub.ack(m.group(1))
+                    collar.check_egress(hub, self.actor, "notifications")
+                    hub.ack(m.group(1), actor=self.actor)
                     return 200, hub.notifications()
                 if path == "/api/focus":
-                    return 200, hub.set_focus(b.get("agent"), inbox=b.get("inbox") is True)
+                    if not self.owner_at_keys or self.viewer_verified:
+                        raise PermissionError("dashboard focus is strictly owner-only")
+                    blen = len(json.dumps(b, default=str).encode("utf-8"))
+                    with collar._COLLAR_LOCK:
+                        collar.check_egress(hub, self.actor, "focus", byte_len=blen)
+                        return 200, hub.set_focus(b.get("agent"), inbox=b.get("inbox") is True)
                 if path == "/api/restart":
                     return 200, hub.restart()
                 if path == "/api/notes":
                     return 200, hub.add_note(b)
                 if path == "/api/fieldnotes":
-                    frm = self.viewer or b.get("from") or "owner"
-                    pid = hub.context_scope(frm, b.get("project"))
+                    frm = self.actor
+                    collar.check_egress(hub, frm, "fieldnotes",
+                                        byte_len=len(str(b.get("text") or "").encode("utf-8")))
+                    pid = hub.context_scope(self.viewer if self.viewer_verified else None, b.get("project"))
                     if b.get("set_path"):
-                        p = fieldnotes.set_fieldnote_path(hub.s, pid, b["set_path"])
+                        if not self.owner_at_keys or self.viewer_verified or self.viewer:
+                            raise PermissionError("only the owner may change the fieldnotes destination path")
+                        p = fieldnotes.set_fieldnote_path(hub, pid, b["set_path"], actor="owner")
                         return 200, {**fieldnotes.status(hub, pid), "path": p}
                     text = b.get("text")
                     if text is None or not str(text).strip():
                         raise ValueError("text is required")
                     p, _ = fieldnotes.fieldnote_path(hub, pid)
-                    res = fieldnotes.append_fieldnote(p, str(text), title=b.get("title"))
+                    roots = fieldnotes.explicit_project_dirs(hub, pid)
+                    res = fieldnotes.append_fieldnote(p, str(text), title=b.get("title"), allowed_roots=roots)
                     try:
                         shared.record_ethnographic_note(hub.s, pid, str(text), frm=frm)
                     except Exception:
@@ -2933,6 +4117,8 @@ def make_handler(hub):
                         refresh=bool(b.get("refresh")),
                     )
                 if path == "/api/quota/lease":
+                    collar.check_egress(hub, self.viewer or b.get("from"), "quota",
+                                        byte_len=len(json.dumps(b, default=str).encode("utf-8")))
                     return 200, quota.GOVERNOR.lease(
                         hub,
                         provider=b.get("provider"),
@@ -2944,8 +4130,11 @@ def make_handler(hub):
                         holder=self.viewer or b.get("holder") or b.get("from") or "owner",
                     )
                 if path == "/api/quota/release":
+                    collar.check_egress(hub, self.viewer or b.get("from"), "quota")
                     return 200, quota.GOVERNOR.release(b.get("lease_id"))
                 if path == "/api/quota/report-429":
+                    collar.check_egress(hub, self.viewer or b.get("from"), "quota",
+                                        byte_len=len(str(b.get("reason") or "").encode("utf-8")))
                     return 200, quota.GOVERNOR.report_429(
                         hub,
                         account=b.get("account"),
@@ -2956,13 +4145,21 @@ def make_handler(hub):
                         reason=b.get("reason") or "HTTP 429 RESOURCE_EXHAUSTED",
                     )
                 if path == "/api/spawn":
-                    res = spawner.spawn_agent(hub, b, actor=self.viewer or b.get("from") or "owner")
+                    actor = self.viewer or b.get("from") or "owner"
+                    collar.check_egress(
+                        hub, actor, "spawn",
+                        byte_len=len(str(b.get("task") or b.get("prompt") or b.get("title") or "").encode("utf-8")),
+                    )
+                    res = spawner.spawn_agent(hub, b, actor=actor)
                     return (200 if res.get("ok") else 429), res
                 if path == "/api/sweeps":
-                    return 200, spawner.SWEEPS.start(hub, b, actor=self.viewer or b.get("from") or "owner")
+                    actor = self.viewer or b.get("from") or "owner"
+                    collar.check_egress(hub, actor, "sweep", byte_len=len(json.dumps(b, default=str).encode("utf-8")))
+                    return 200, getattr(hub, "sweeps", spawner.SWEEPS).start(hub, b, actor=actor)
                 m = re.fullmatch(r"/api/sweeps/([\w.-]+)/cancel", path)
                 if m:
-                    return 200, spawner.SWEEPS.cancel(m.group(1))
+                    collar.check_egress(hub, self.viewer or b.get("from"), "sweep")
+                    return 200, getattr(hub, "sweeps", spawner.SWEEPS).cancel(m.group(1))
                 if path == "/api/collapse":  # owner / switchboard maintainers only
                     if any(k in b for k in ("enabled", "idle_minutes", "lead_idle_minutes", "pin", "unpin")):
                         collapse.set_config(hub.s, b)
@@ -2974,6 +4171,7 @@ def make_handler(hub):
                     return 200, collapse.status(hub, project=b.get("project") or None)
                 if path == "/api/collapse/wake":
                     frm = self.viewer or b.get("from") or "owner"
+                    collar.check_egress(hub, frm, "collapse")
                     pid = hub.context_scope(frm, b.get("project")) if b.get("project") else None
                     aid = b.get("agent")
                     if aid and not pid:
@@ -3015,15 +4213,20 @@ def make_handler(hub):
                     return 200, rewind.edit_outline(hub, m.group(1), b)
                 m = re.fullmatch(r"/api/agents/([\w.-]+)/edit", path)
                 if m:  # owner only (not in barrier.AGENT_ROUTES): change one record of the agent's transcript
+                    if collar.is_locked(hub, m.group(1)):
+                        raise PermissionError(collar.LOCK_REFUSAL)
                     return 200, rewind.edit(hub, m.group(1), b)
                 m = re.fullmatch(r"/api/agents/([\w.-]+)/rewind/copies/delete", path)
                 if m:
                     return 200, rewind.delete_copies(m.group(1))
                 m = re.fullmatch(r"/api/agents/([\w.-]+)/rewind", path)
                 if m:  # owner only (not in barrier.AGENT_ROUTES): cuts the session transcript, keeps a copy
+                    if collar.is_locked(hub, m.group(1)):
+                        raise PermissionError(collar.LOCK_REFUSAL)
                     return 200, rewind.rewind(hub, m.group(1), b)
                 m = re.fullmatch(r"/api/agents/([\w.-]+)/compact", path)
                 if m:
+                    collar.check_egress(hub, self.viewer, "compact")
                     a = hub.s.agent(m.group(1))
                     if not a:
                         raise LookupError(m.group(1))
@@ -3040,6 +4243,8 @@ def make_handler(hub):
                         a["api_key"] = config.env_key(a["key_env"])
                     return 200, config.test_api(a)
                 if path == "/api/attest":  # an agent states a claim and its evidence; the hub checks it (sb attest)
+                    collar.check_egress(hub, self.viewer or b.get("from"), "attest",
+                                        byte_len=len(json.dumps(b, default=str).encode("utf-8")))
                     me = hub.s.agent(b.get("from") or "")
                     if not me or me.get("gone"):
                         raise ValueError("sb attest is run by an agent, inside its terminal")
@@ -3048,6 +4253,8 @@ def make_handler(hub):
                 if m:
                     scope = m.group(1)
                     caller_id = self.viewer or b.get("from") or "owner"
+                    collar.check_egress(hub, caller_id, "ledger_propose",
+                                        byte_len=len(json.dumps(b, default=str).encode("utf-8")))
                     actor = hub.s.agent(caller_id) if caller_id != "owner" else "owner"
                     if self.viewer:
                         me_ag = hub.s.agent(self.viewer)
@@ -3071,6 +4278,7 @@ def make_handler(hub):
                     return 200, {"ok": True, "entry": rec, "chain": ledger.verify_chain(scope)}
                 if path == "/api/branches":
                     caller_id = self.viewer or b.get("from") or "owner"
+                    collar.check_egress(hub, caller_id, "branch", byte_len=len(str(b.get("task") or "").encode("utf-8")))
                     me_ag = hub.s.agent(caller_id) if caller_id != "owner" else None
                     scope = (b.get("scope") or (me_ag["project"] if me_ag else None) or omni.GLOBAL_SCOPE).strip()
                     if self.viewer and me_ag and not barrier.unlimited(me_ag["project"]) and scope not in (me_ag["project"], me_ag["id"]):
@@ -3180,6 +4388,8 @@ def make_handler(hub):
                 if m:
                     return 200, memory.set_text(hub, m.group(1), b.get("text"), b.get("restore"))
                 if path == "/api/helpers":
+                    collar.check_egress(hub, self.viewer or b.get("from"), "helpers",
+                                        byte_len=len(str(b.get("task") or b.get("prompt") or "").encode("utf-8")))
                     return 200, helpers.start(hub, b)
                 if path == "/api/phone/pair":  # a one-time code for the QR (from this computer only)
                     if b.get("origin"):
@@ -3193,6 +4403,9 @@ def make_handler(hub):
                     return 200, phone.status()
                 m = re.fullmatch(r"/api/agents/([\w.-]+)/relaunch", path)
                 if m:
+                    collar.check_egress(hub, self.viewer, "agent_action", to_target=m.group(1),
+                                        byte_len=len(json.dumps(b, default=str).encode("utf-8")))
+                    collar.check_lock_action(hub, m.group(1), "relaunch")
                     return 200, hub.relaunch(m.group(1), b)
                 m = re.fullmatch(r"/api/agents/([\w.-]+)/credits", path)  # owner-only: toggle extra usage credits
                 if m:
@@ -3204,9 +4417,13 @@ def make_handler(hub):
                 m = re.fullmatch(r"/api/agents/([\w.-]+)/(start|stop|account)", path)
                 if m:
                     aid, act = m.groups()
+                    collar.check_egress(hub, self.viewer, "agent_action", to_target=aid,
+                                        byte_len=len(json.dumps(b, default=str).encode("utf-8")))
                     a = hub.s.agent(aid)
                     if not a:
                         raise LookupError(aid)
+                    if act in ("stop", "account"):
+                        collar.check_lock_action(hub, aid, act)
                     if act == "start":
                         hub.t.launch(a)
                     elif act == "stop":
@@ -3216,7 +4433,8 @@ def make_handler(hub):
                             hub.t.stop(aid, bool(b.get("confirm")))
                     else:
                         hub.switch_account(aid, b.get("account"), bool(b.get("confirm")))
-                    return 200, hub.agent_view(hub.s.agent(aid))
+                    return 200, hub.agent_view(hub.s.agent(aid), viewer=self.viewer,
+                                               viewer_verified=bool(getattr(self, "viewer_verified", False)))
                 if path == "/api/projects":
                     if not b.get("id"):
                         b["id"] = discovery.slug(b.get("name"))
@@ -3230,6 +4448,8 @@ def make_handler(hub):
                 if path == "/api/decisions":
                     if self.viewer:
                         b["agent"] = self.viewer
+                    collar.check_egress(hub, self.viewer or b.get("agent"), "ask",
+                                        byte_len=len(str(b.get("question") or "").encode("utf-8")))
                     if not b.get("question"):
                         raise ValueError("question is required")
                     if b.get("agent") and b["agent"] != "owner" and not hub.s.agent(b["agent"]):
@@ -3271,25 +4491,32 @@ def make_handler(hub):
                     return 200, hub.answer(m.group(1), (b.get("answer") or "").strip(), by=self.viewer or "owner")
                 m = re.fullmatch(r"/api/decisions/([\w.-]+)/cancel", path)
                 if m:
-                    return 200, inbox.cancel_decision(hub, m.group(1), by=self.viewer or "owner", reason=b.get("reason"))
+                    actor = self.viewer or b.get("from") or "owner"
+                    collar.check_egress(hub, actor, "decision", byte_len=len(str(b.get("reason") or "").encode("utf-8")))
+                    return 200, inbox.cancel_decision(hub, m.group(1), by=actor, reason=b.get("reason"))
                 m = re.fullmatch(r"/api/inbox/([\w.-]+)/adopt", path)  # file an item with no project under one
                 if m:
                     return 200, hub.adopt(m.group(1), (b.get("project") or "").strip())
                 m = re.fullmatch(r"/api/inbox/([\w.-]+)/done", path)  # cross one inbox item off (answer, ack or dismiss)
                 if m:
+                    actor = self.viewer or (b.get("from") or "owner")
+                    collar.check_egress(hub, actor, "inbox", byte_len=len(str(b.get("answer") or "").encode("utf-8")))
                     dec = hub.s.decision(m.group(1))
                     if dec and dec.get("blocking") and self.viewer:
                         raise PermissionError("human attestation can only be resolved by the owner")
                     return 200, inbox.done(hub, m.group(1), (b.get("answer") or "").strip() or None,
-                                           self.viewer or (b.get("from") or "owner"),
+                                           actor,
                                            quiet=bool(b.get("quiet")), cancel=bool(b.get("cancel")))
                 if path == "/api/reply":  # observed agent answering a pane pointer: sb reply <turn> "text"
                     turn = b.get("turn")
                     rows = hub.s.q("SELECT * FROM messages WHERE turn_id=?", (turn,))
                     if not rows:
                         raise LookupError(turn)
+                    reply_len = len(str(b.get("body") or "").encode("utf-8"))
                     if self.viewer:
                         hub.context_scope(self.viewer, aid=rows[0]["to_agent"])
+                        collar.check_egress(hub, self.viewer, "reply", byte_len=reply_len)
+                    collar.check_egress(hub, rows[0]["to_agent"], "reply", byte_len=reply_len)
                     hub.s.x("UPDATE messages SET reply=? WHERE turn_id=?", (b.get("body", "")[:20000], turn))
                     agent = hub.s.agent(rows[0]["to_agent"])
                     hub.r.route_replies(agent, rows, b.get("body", ""))
@@ -3304,10 +4531,12 @@ def make_handler(hub):
             def route():
                 m = re.fullmatch(r"/api/work/(\d+)", path)
                 if m:
-                    return 200, fleet.work_delete(hub, m.group(1))
+                    collar.check_egress(hub, self.viewer, "work")
+                    return 200, fleet.work_delete(hub, m.group(1), actor=self.viewer or "owner")
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/queue/(\d+)", path)  # owner/maintainer only
                 if m:
-                    return 200, queues.delete_item(hub.s, m.group(1), int(m.group(2)))
+                    collar.check_egress(hub, self.actor, "queue")
+                    return 200, queues.delete_item(hub.s, m.group(1), int(m.group(2)), actor=self.actor)
                 m = re.fullmatch(r"/api/projects/([\w.-]+)", path)  # owner only: not in barrier.AGENT_ROUTES
                 if m:
                     return 200, kill.kill_project(hub, m.group(1))
@@ -3315,6 +4544,9 @@ def make_handler(hub):
                 if not m or not hub.s.agent(m.group(1)):
                     raise LookupError(path)
                 aid = m.group(1)
+                collar.check_egress(hub, self.viewer, "agent", to_target=aid)
+                if collar.is_locked(hub, aid):
+                    raise PermissionError(collar.LOCK_REFUSAL)
                 if hub.s.agent(aid).get("ghost"):  # nothing of it stays but its edits to files
                     return 200, ghost.close(hub, aid)
                 if hub.t.running(aid):
@@ -3328,6 +4560,10 @@ def make_handler(hub):
 
         def _terminal_ws(self, aid, start):
             a = hub.s.agent(aid)
+            if a and collar.is_locked(hub, aid):
+                return self._json(409, {"error": collar.LOCK_REFUSAL})
+            if a and collar.is_redacted(hub, aid, None, verified=False):
+                return self._json(409, {"error": "agent is blinded/collared; terminal stream redacted"})
             key = self.headers.get("Sec-WebSocket-Key")
             if not a or not key or "websocket" not in (self.headers.get("Upgrade") or "").lower():
                 self.send_response(404 if not a else 400)
@@ -3350,58 +4586,83 @@ def make_handler(hub):
                 b = self._body()
                 m = re.fullmatch(r"/api/work/(\d+)", path)
                 if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    collar.check_egress(hub, actor, "work", byte_len=len(json.dumps(b, default=str).encode("utf-8")))
                     return 200, fleet.work_update(hub, m.group(1), b)
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/queue/(\d+)", path)
                 if m:
                     actor = self.viewer or b.get("from") or "owner"
+                    collar.check_egress(hub, actor, "queue", byte_len=len(json.dumps(b, default=str).encode("utf-8")))
                     return 200, queues.update_item(hub.s, m.group(1), int(m.group(2)), b, actor=actor)
                 m = re.fullmatch(r"/api/projects/([\w.-]+)", path)
                 if m:
-                    if not hub.s.project(m.group(1)):
-                        raise LookupError(m.group(1))
-                    if "tab_order" in b:
-                        hub.set_tab_order(m.group(1), b["tab_order"])
-                    allowed = {k: b[k] for k in ("name", "goal", "next_step", "status_note", "sources", "archived", "paused",
-                                                 "pinned", "lead") if k in b}
-                    if allowed.get("lead"):
-                        la = hub.s.agent(allowed["lead"])
-                        if not la or la["project"] != m.group(1):
-                            raise ValueError(f"{allowed['lead']} is not an agent on this project")
-                    if "lead" in allowed and not allowed["lead"]:
-                        allowed["lead"] = ""
-                    return 200, hub.s.upsert_project({"id": m.group(1), **allowed})
+                    actor = self.viewer or b.get("from") or "owner"
+                    blen = len(json.dumps(b, default=str).encode("utf-8"))
+                    # F04-PROJECT-WRITE-RACE: start store.tx() BEFORE check_egress inside _COLLAR_LOCK
+                    # so egress check + tab_order + upsert_project sit inside one unified locked transaction.
+                    with collar._COLLAR_LOCK:
+                        try:
+                            with hub.s.tx():
+                                collar.check_egress(hub, actor, "project", to_target=m.group(1), byte_len=blen)
+                                if not hub.s.project(m.group(1)):
+                                    raise LookupError(m.group(1))
+                                if "tab_order" in b:
+                                    hub.set_tab_order(m.group(1), b["tab_order"])
+                                allowed = {k: b[k] for k in ("name", "goal", "next_step", "status_note", "sources", "archived", "paused",
+                                                             "pinned", "lead") if k in b}
+                                if allowed.get("lead"):
+                                    la = hub.s.agent(allowed["lead"])
+                                    if not la or la["project"] != m.group(1):
+                                        raise ValueError(f"{allowed['lead']} is not an agent on this project")
+                                if "lead" in allowed and not allowed["lead"]:
+                                    allowed["lead"] = ""
+                                return 200, hub.s.upsert_project({"id": m.group(1), **allowed})
+                        except PermissionError:
+                            # Preserve audit record after tx rollback when check_egress denied the mutation.
+                            if actor and actor not in ("owner", "system"):
+                                col = collar.get_collar(hub, actor)
+                                if col["mode"] in collar.SEALED_MODES or col["logic_only_lock"]:
+                                    collar._log_blocked(hub.s, actor, m.group(1), "project", col["mode"], blen)
+                            raise
                 m = re.fullmatch(r"/api/agents/([\w.-]+)", path)
                 if m:
                     aid = m.group(1)
                     if not hub.s.agent(aid):
                         raise LookupError(aid)
-                    if "account" in b:
-                        hub.switch_account(aid, b["account"])
-                    upd = {}
-                    if "project" in b:
-                        if b["project"] and b["project"] != "unsorted" and not hub.s.project(b["project"]):
-                            raise ValueError(f"unknown project {b['project']}")
-                        upd.update(project=b["project"] or "unsorted", project_pinned=1)
-                    if "title" in b:
-                        upd["title"] = b["title"]
-                    if "paused" in b:
-                        upd["paused"] = int(bool(b["paused"]))
-                    for k in ("model", "effort", "permission_mode"):
-                        if k in b:
-                            upd[k] = b[k]
-                    if "blind" in b:
-                        want = bool(b["blind"])
-                        if self.viewer:
-                            me_ag = hub.s.agent(self.viewer)
-                            if me_ag and not barrier.unlimited(me_ag["project"]):
-                                target_ag = hub.s.agent(aid)
-                                if not target_ag or target_ag["project"] != me_ag["project"]:
-                                    raise PermissionError("agents may only change blind mode on their own project")
-                                if not want:
-                                    raise PermissionError("only the owner may unmask a blinded tab")
-                        hub.set_blind(aid, want)
-                    hub.s.set_agent(aid, **upd)
-                    return 200, hub.agent_view(hub.s.agent(aid))
+                    v_actor = self.viewer if self.viewer_verified else None
+                    with collar._COLLAR_LOCK:
+                        # D04: forbid sealed/locked agents from mutating shared agent metadata (title/model/effort/etc.)
+                        # or toggling blind on another panel.
+                        if v_actor:
+                            if any(k in b for k in ("title", "account", "project", "model", "effort", "permission_mode", "paused")) \
+                                    or ("blind" in b and aid != v_actor):
+                                collar.check_egress(hub, v_actor, "agent", to_target=aid,
+                                                    byte_len=len(json.dumps(b, default=str).encode("utf-8")))
+                        if collar.is_locked(hub, aid) and any(
+                            k in b for k in ("account", "project", "model", "effort", "permission_mode", "paused")
+                        ):
+                            raise PermissionError(collar.LOCK_REFUSAL)
+                        if "collar" in b:
+                            collar.set_collar(hub, aid, b["collar"], viewer=v_actor)
+                        if "blind" in b:
+                            hub.set_blind(aid, bool(b["blind"]), viewer=v_actor)
+                        if "account" in b:
+                            hub.switch_account(aid, b["account"])
+                        upd = {}
+                        if "project" in b:
+                            if b["project"] and b["project"] != "unsorted" and not hub.s.project(b["project"]):
+                                raise ValueError(f"unknown project {b['project']}")
+                            upd.update(project=b["project"] or "unsorted", project_pinned=1)
+                        if "title" in b:
+                            upd["title"] = b["title"]
+                        if "paused" in b:
+                            upd["paused"] = int(bool(b["paused"]))
+                        for k in ("model", "effort", "permission_mode"):
+                            if k in b:
+                                upd[k] = b[k]
+                        hub.s.set_agent(aid, **upd)
+                    return 200, hub.agent_view(hub.s.agent(aid), viewer=self.viewer,
+                                               viewer_verified=bool(self.viewer_verified))
                 raise LookupError(path)
 
             self._guard(route)
@@ -3439,13 +4700,12 @@ def main():
                                  "model": "claude-sonnet-5-5" if aid == "fake-1" else "claude-opus-5-5",
                                  "mode": "terminal", "cwd": ROOT, "state": "idle", "project_pinned": 1})
         hub.s.upsert_project({"id": "switchboard", "lead": "fake-1"})
-    hub.start()
-    srv = ThreadingHTTPServer(("127.0.0.1", PORT), make_handler(hub))
+    srv = hub.start(host="127.0.0.1", port=PORT)
     print(f"switchboard on http://127.0.0.1:{PORT}/", flush=True)
     try:
         srv.serve_forever()
     finally:
-        hub.stop_flag.set()
+        hub.stop()
 
 
 if __name__ == "__main__":

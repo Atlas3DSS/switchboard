@@ -123,17 +123,17 @@ class LeaseDecayTests(unittest.TestCase):
         # Primary lease A (GPU-a, 0% SM waiting on handoffs) + companion lease B (GPU-b, 99% SM) linked by note/unit
         lease_a = {
             "id": "gpu-20261130T001651Z-126379da", "label": "tandem-a", "project": "alpha", "status": "running",
-            "uuid": "GPU-a", "host": "v100", "unit": "sb-job-job-1129161651-3899a4.service",
+            "uuid": "GPU-a", "host": "compute-host-1", "unit": "sb-job-job-1129161651-3899a4.service",
             "note": "switchboard job job-1129161651-3899a4 (a1)",
         }
         lease_b = {
             "id": "gpu-20261130T001657Z-5cdf8e00", "label": "tandem-b", "project": "alpha", "status": "running",
-            "uuid": "GPU-b", "host": "v100", "note": "companion for job-1129161651-3899a4",
+            "uuid": "GPU-b", "host": "compute-host-1", "note": "companion for job-1129161651-3899a4",
         }
         # Unrelated lease C on the SAME host & project, idle at 0% SM, must NOT be shielded by B
         lease_c = {
             "id": "gpu-20261130T001700Z-deadbeef", "label": "unrelated", "project": "alpha", "status": "running",
-            "uuid": "GPU-c", "host": "v100", "unit": "sb-job-job-1129161700-999999.service",
+            "uuid": "GPU-c", "host": "compute-host-1", "unit": "sb-job-job-1129161700-999999.service",
             "note": "switchboard job job-1129161700-999999 (a1)",
         }
         did = []
@@ -161,11 +161,11 @@ class LeaseDecayTests(unittest.TestCase):
     def test_paired_peer_links_by_shared_unit_or_parent_id(self):
         # Linked purely by shared unit (or parent_id) with no job id in note
         la = {"id": "gpu-20261130T010000Z-aaaa1111", "label": "p1", "project": "alpha", "status": "running",
-              "uuid": "GPU-a", "host": "v100", "unit": "tandem-pair.service"}
+              "uuid": "GPU-a", "host": "compute-host-1", "unit": "tandem-pair.service"}
         lb = {"id": "gpu-20261130T010001Z-bbbb2222", "label": "p2", "project": "alpha", "status": "running",
-              "uuid": "GPU-b", "host": "v100", "unit": "tandem-pair.service"}
+              "uuid": "GPU-b", "host": "compute-host-1", "unit": "tandem-pair.service"}
         lc = {"id": "gpu-20261130T010002Z-cccc3333", "label": "p3", "project": "alpha", "status": "running",
-              "uuid": "GPU-c", "host": "v100", "parent_id": "gpu-20261130T010001Z-bbbb2222"}
+              "uuid": "GPU-c", "host": "compute-host-1", "parent_id": "gpu-20261130T010001Z-bbbb2222"}
         did = []
         for _ in range(46):
             self.t += 60

@@ -13,8 +13,10 @@ What this cannot stop: the same Unix user can write the HALT file itself, call s
 like the owner's terminal (`systemd-run --pty`). This barrier stops mistakes and casual workarounds; only a separate
 Unix user for agents would make it a wall against an agent working hard to get through.
 """
+import hmac
 import os
 import re
+import secrets
 from collections import namedtuple
 from urllib.parse import urlparse
 
@@ -41,6 +43,28 @@ _ROUTES = {
     "DELETE": rf"/api/work/\d+ /api/agents/{_ID}",
 }
 AGENT_ROUTES = {m: [re.compile(r) for r in rs.split()] for m, rs in _ROUTES.items()}
+# Routes strictly reserved for the human owner (never callable by any agent, including MAINTAINERS).
+_OWNER_ONLY_NEVER_AGENT = {
+    "GET": [
+        re.compile(r"/api/notifications"),
+    ],
+    "POST": [
+        re.compile(rf"/api/agents/{_ID}/collar/break-glass"),
+        re.compile(rf"/api/agents/{_ID}/collar/release"),
+        re.compile(r"/api/focus"),
+        re.compile(r"/api/notifications/ack-all"),
+        re.compile(rf"/api/notifications/{_ID}/ack"),
+    ],
+}
+# Explicit allowlist for anonymous / unverified GET reads (non-owner, non-verified peer processes).
+ANONYMOUS_READ_ROUTES = {
+    "GET": [re.compile(r) for r in (
+        r"/api/whoami",
+        r"/api/seal",
+        r"/api/seal/receipt",
+        r"/api/omni/health",
+    )],
+}
 # The owner's own project: Switchboard's agents are the owner's terminal on the whole
 # Switchboard. They are not limited like the others: every route, every project's agents, jobs and context.
 MAINTAINERS = "switchboard"
@@ -50,14 +74,21 @@ def unlimited(project):
     return project == MAINTAINERS
 
 BROWSERS = {"electron", "chrome", "chromium", "firefox", "firefox-bin", "brave", "msedge"}
-AGENT_CLIS = {"claude", "codex", "gemini", "hermes", "antigravity", "agy"}
+AGENT_CLIS = {"claude", "codex", "gemini", "hermes", "antigravity", "agy", "atlas-ingine"}
 OWNER_PROGRAMS = ("switchboard.gate",)  # the paired phone's gate
 
 
 def agent_may(method, path, project=None):
+    if any(r.fullmatch(path) for r in _OWNER_ONLY_NEVER_AGENT.get(method, ())):
+        return False
     if unlimited(project):
         return True
     return any(r.fullmatch(path) for r in AGENT_ROUTES.get(method, ()))
+
+
+def anonymous_may(method, path):
+    """True iff an unauthenticated, non-owner-surface caller may call `method path`."""
+    return any(r.fullmatch(path) for r in ANONYMOUS_READ_ROUTES.get(method, ()))
 
 
 def refusal(path):
@@ -73,8 +104,70 @@ def refusal(path):
 
 
 # ---------- who is on the other end of this socket ----------
-Caller = namedtuple("Caller", "pid agent unmanaged owner_surface")
-NOBODY = Caller(None, None, False, False)
+Caller = namedtuple("Caller", "pid agent unmanaged owner_surface verified ancestry_complete", defaults=(False, False))
+NOBODY = Caller(None, None, False, False, False, False)
+
+
+OWNER_TOKEN_HEADER = "X-Switchboard-Owner-Token"
+OWNER_COOKIE = "sb_owner"
+
+
+def owner_token_path(state_dir=None):
+    root = state_dir or os.path.expanduser(os.environ.get("SB_STATE", "~/.local/state/switchboard"))
+    return os.path.join(root, "owner.token")
+
+
+def ensure_owner_token(state_dir):
+    """Create (mode 0600) or load the per-state-dir cryptographic owner authentication secret."""
+    os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    path = owner_token_path(state_dir)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            tok = f.read().strip()
+        if len(tok) >= 32 and not any(c.isspace() for c in tok):
+            os.chmod(path, 0o600)
+            return tok
+    except OSError:
+        pass
+    tok = secrets.token_urlsafe(32)
+    tmp = f"{path}.tmp-{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(tok + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return tok
+
+
+def read_owner_token(state_dir=None):
+    """Read the per-state-dir owner token if present and readable, else None."""
+    try:
+        with open(owner_token_path(state_dir), "r", encoding="utf-8") as f:
+            tok = f.read().strip()
+        return tok if len(tok) >= 32 and not any(c.isspace() for c in tok) else None
+    except OSError:
+        return None
+
+
+def verify_owner_token(provided, expected):
+    """Constant-time verification of a caller-supplied owner token against the hub's secret."""
+    if not isinstance(provided, str) or not isinstance(expected, str) or not provided or not expected:
+        return False
+    try:
+        a = provided.strip().encode("utf-8")
+        b = expected.strip().encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return hmac.compare_digest(a, b)
 
 
 def _inode(client_port, server_port):
@@ -89,6 +182,37 @@ def _inode(client_port, server_port):
         except (OSError, ValueError, IndexError):
             continue
     return None
+
+
+def _socket_uid(client_port, server_port):
+    """Kernel socket owner UID from /proc/net/tcp{,6} (column 7), or None."""
+    for name in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(name) as f:
+                next(f, None)
+                for line in f:
+                    p = line.split()
+                    if int(p[1].rsplit(":", 1)[1], 16) == client_port and int(p[2].rsplit(":", 1)[1], 16) == server_port:
+                        return int(p[7])
+        except (OSError, ValueError, IndexError):
+            continue
+    return None
+
+
+def _proc_start_time(pid, proc="/proc"):
+    """Linux /proc/<pid>/stat field 22 (starttime in clock ticks since boot), or None."""
+    try:
+        p = int(pid)
+        if p <= 0:
+            return None
+        with open(f"{proc}/{p}/stat", "rb") as f:
+            stat = f.read().decode("utf-8", "replace")
+        if ")" not in stat:
+            return None
+        rest = stat.rsplit(")", 1)[1].split()
+        return int(rest[19])
+    except (OSError, ValueError, TypeError, IndexError):
+        return None
 
 
 def _holder(inode):
@@ -120,11 +244,16 @@ def _proc(pid):
     stat = _read(pid, "stat").decode("utf-8", "replace")
     if ")" not in stat:
         return None
-    rest = stat.rsplit(")", 1)[1].split()  # state ppid pgrp session tty_nr
+    rest = stat.rsplit(")", 1)[1].split()  # state ppid pgrp session tty_nr ... starttime(19)
     env = dict(kv.split("=", 1) for kv in _read(pid, "environ").decode("utf-8", "replace").split("\0") if "=" in kv)
     argv = _read(pid, "cmdline").decode("utf-8", "replace").split("\0")
+    try:
+        uid = os.stat(f"/proc/{int(pid)}").st_uid
+    except OSError:
+        uid = None
+    start_time = int(rest[19]) if len(rest) > 19 else None
     return {"pid": pid, "ppid": int(rest[1]), "tty": int(rest[4]), "comm": stat[stat.index("(") + 1:stat.rindex(")")],
-            "env": env, "argv": [a for a in argv if a]}
+            "start_time": start_time, "uid": uid, "env": env, "argv": [a for a in argv if a]}
 
 
 def _ours(env, server_port):
@@ -146,50 +275,87 @@ def _cgroup_is_agents(pid, hub_pid):
     return b"sb-job-" in mine or (b".service" in mine and mine == own)
 
 
-def identify(client_port, server_port, hub_pid=None):
-    """Who holds the client end of this connection. Caller.agent is the agent it descends from (the outermost SB_AGENT:
-    that one was set by the hub at launch, the inner ones by the process itself). Caller.unmanaged is an agent CLI or
-    an agent's detached child with no agent id to show for it. Caller.owner_surface is true only where a person can be
-    at the keyboard: a terminal, the dashboard or the phone gate, with no agent anywhere above it."""
+def identify(client_port, server_port, hub_pid=None, *, hub_agent_pids=None,
+             owner_token_valid=False, hub_uid=None, hub_start_time=None):
+    """Who holds the client end of this connection.
+
+    Caller.verified is True ONLY when an ancestor PID matches a hub-recorded live agent process in
+    `hub_agent_pids` (`{pid: (agent_id, start_time_ticks)}`) AND the live `/proc/<pid>/stat` start_time
+    matches the recorded launch generation (prevents PID-reuse spoofing).
+    An unmatched process setting `SB_AGENT` in its own environment is still restricted as `Caller.agent`
+    (never granted `owner_surface`), with `Caller.verified=False`.
+    Caller.unmanaged is an agent CLI or an agent's detached child with no agent id to show for it.
+    Caller.owner_surface is True ONLY when the caller presented a valid per-hub owner token
+    (`owner_token_valid=True`), has kernel peer UID equal to the hub UID, AND has ZERO recorded-agent,
+    SB_AGENT, agent-CLI, or agent-cgroup ancestry. Process-controlled names (`comm`/`argv`), TTY presence,
+    and hub ancestry NEVER grant owner authority.
+    """
     hub_pid = hub_pid or os.getpid()
+    hub_uid = os.getuid() if hub_uid is None else int(hub_uid)
+    hub_st = hub_start_time if hub_start_time is not None else _proc_start_time(hub_pid)
     inode = _inode(client_port, server_port)
+    sock_uid = _socket_uid(client_port, server_port) if inode else None
     pid = _holder(inode) if inode else None
     if not pid:
         return NOBODY
-    if pid == hub_pid:  # the hub's own threads
-        return Caller(pid, None, False, True)
-    agent, unmanaged, program, reached_hub, in_pane = None, False, False, False, False
-    first, cur = None, pid
-    while cur and cur > 1:
+    if pid == hub_pid:  # the hub's own process: still requires valid owner token + verified start_time/UID match
+        live_st = _proc_start_time(pid)
+        if hub_st is None or live_st is None or int(live_st) != int(hub_st):
+            return NOBODY
+        uid_ok = (sock_uid is not None and int(sock_uid) == hub_uid)
+        return Caller(pid, None, False, bool(owner_token_valid and uid_ok), False, True)
+    recorded_map = hub_agent_pids or {}
+    recorded_agent, agent, unmanaged, reached_hub, in_pane = None, None, False, False, False
+    ancestry_complete = False
+    first, cur, seen = None, pid, set()
+    while cur and cur > 1 and cur not in seen:
+        seen.add(cur)
         if cur == hub_pid:
-            reached_hub = True
+            cur_st = _proc_start_time(cur)
+            if hub_st is not None and cur_st is not None and int(cur_st) == int(hub_st):
+                reached_hub = True
+                ancestry_complete = True
+            else:
+                ancestry_complete = False
             break
         proc = _proc(cur)
         if not proc:
+            ancestry_complete = False
             break
         first = first or proc
+        if recorded_agent is None and cur in recorded_map:
+            rec = recorded_map[cur]
+            if isinstance(rec, (tuple, list)) and len(rec) == 2:
+                ra, rec_st = rec
+                proc_st = proc.get("start_time")
+                if (ra and ra not in ("owner", "system")
+                        and rec_st is not None and proc_st is not None
+                        and int(proc_st) == int(rec_st)):
+                    recorded_agent = ra
         if _ours(proc["env"], server_port):
             who = proc["env"].get("SB_AGENT")
-            if who and who != "owner":
+            if agent is None and who and who != "owner":
                 agent = who
-            if _is_cli(proc):
-                unmanaged = True
+        if _is_cli(proc):
+            unmanaged = True
         joined = " ".join(proc["argv"][:4])
         if "switchboard.ptyholder" in joined:
             in_pane = True
-        if proc["comm"] in BROWSERS or any(os.path.basename(a) in BROWSERS for a in proc["argv"][:1]) \
-                or any(x in joined for x in OWNER_PROGRAMS):
-            program = True
         cur = proc["ppid"]
+    if not ancestry_complete and cur == 1 and first is not None:
+        ancestry_complete = True
+    if recorded_agent:
+        return Caller(pid, recorded_agent, False, False, True, bool(ancestry_complete))
     if not first:
         return NOBODY
     if agent:
-        return Caller(pid, agent, False, False)
+        return Caller(pid, agent, False, False, False, bool(ancestry_complete))
     if not reached_hub and not in_pane and _ours(first["env"], server_port) and _cgroup_is_agents(pid, hub_pid):
         unmanaged = True
     if unmanaged:
-        return Caller(pid, None, True, False)
-    return Caller(pid, None, False, bool(program or first["tty"] or reached_hub))
+        return Caller(pid, None, True, False, False, bool(ancestry_complete))
+    uid_ok = (sock_uid is not None and int(sock_uid) == hub_uid)
+    return Caller(pid, None, False, bool(owner_token_valid and uid_ok and ancestry_complete), False, bool(ancestry_complete))
 
 
 # ---------- what an agent sees of the shared fleet ----------

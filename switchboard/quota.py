@@ -540,6 +540,9 @@ class QuotaGovernor:
             if retry_after_s is None and not reset_at:
                 wait_s = min(MAX_429_COOLDOWN_S, DEFAULT_429_COOLDOWN_S * (2 ** min(hits - 1, 3)))
             until = now_s + wait_s
+            if prev and prev.get("until_epoch", 0) > until:
+                until = prev["until_epoch"]
+                wait_s = max(1, int(math.ceil(until - now_s)))
             self._backoffs[acct] = {
                 "account": acct,
                 "until_epoch": until,
@@ -562,7 +565,7 @@ class QuotaGovernor:
             "ok": True,
             "account": acct,
             "backoff_seconds": wait_s,
-            "backoff_until": iso_from_epoch(now_s + wait_s),
+            "backoff_until": iso_from_epoch(until),
             "hits": hits,
             "recommendation": snap["recommendation"],
         }

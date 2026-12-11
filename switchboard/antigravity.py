@@ -925,7 +925,7 @@ TEXT_ONLY = ("This is a text-only consultation. Everything you need is in this c
              "(no shell, no file reads, no browser, no plans or artifacts): write your whole answer as your reply.")
 
 
-def consult(model, parts, timeout):
+def consult(model, parts, timeout, *, pre_spawn=None):
     """One agy print-mode conversation in an empty folder, on the subscription only (API keys are taken out of the
     environment): (answer, usage), or raises with what went wrong. Print mode denies every tool request."""
     import shutil
@@ -934,10 +934,28 @@ def consult(model, parts, timeout):
     env = {k: v for k, v in os.environ.items() if k not in API_KEYS}
     stdin = "".join(json.dumps({"event": "user", "message": {"role": "user", "content": p}}) + "\n" for p in parts)
     d = tempfile.mkdtemp(prefix="sb-agy-")
+    argv = [os.environ.get("SB_ANTIGRAVITY_BIN") or "agy", "--model", model, "--sandbox",
+            "--input-format", "stream-json", "--output-format", "stream-json", "-p="]
     try:
-        r = subprocess.run([os.environ.get("SB_ANTIGRAVITY_BIN") or "agy", "--model", model, "--sandbox",
-                            "--input-format", "stream-json", "--output-format", "stream-json", "-p="], input=stdin,
-                           capture_output=True, text=True, timeout=timeout, cwd=d, env=env)
+        if pre_spawn is not None:
+            from . import collar
+            with tempfile.TemporaryFile(mode="w+b") as pf:
+                pf.write(stdin.encode("utf-8"))
+                pf.flush()
+                pf.seek(0)
+                with collar._COLLAR_LOCK:
+                    pre_spawn()
+                    proc = subprocess.Popen(argv, stdin=pf, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                            text=True, cwd=d, env=env)
+            try:
+                out_s, err_s = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                raise
+            r = subprocess.CompletedProcess(argv, proc.returncode, out_s, err_s)
+        else:
+            r = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=timeout, cwd=d, env=env)
     finally:
         shutil.rmtree(d, ignore_errors=True)
     results = []

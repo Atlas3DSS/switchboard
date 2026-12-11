@@ -189,10 +189,13 @@ def attest(hub, agent, b, facts=None, has=None):
             ("att-" + os.urandom(4).hex(), agent["id"], agent.get("project"), now(), claim, "nothing named"))
         return {"ok": False, "receipt": None, "checks": [], "say": say}
     text = " ".join(jobs + files + [p for p, _ in quotes])
-    checks = verify(hub, {**agent, "cwd": None}, text, facts, intent=claim)
+    explicit_paths = list(dict.fromkeys(files + [p for p, _ in quotes]))
+    checks = verify(hub, {**agent, "cwd": None}, text, facts, intent=claim, explicit_paths=explicit_paths)
     seen = {c["what"] for c in checks}
     checks += [{"what": j, "ok": False, "why": "not a job id (they look like job-1118193748-e31456)"}
                for j in jobs if j not in seen]
+    checks += [{"what": p, "ok": False, "why": "not checked (exceeded check limit)"}
+               for p in explicit_paths if p not in seen]
     cfg = hosts.load_config()
     local = next(h for h in cfg["hosts"] if h["ssh"] is None)
     byname = {h["name"]: h for h in cfg["hosts"]}
@@ -323,13 +326,19 @@ def _claims_stopped(ctx):
     return False
 
 
-def verify(hub, agent, text, facts=_facts, intent=None):
+def verify(hub, agent, text, facts=_facts, intent=None, explicit_paths=None):
     """[{'what', 'ok', 'why'}] for the jobs and files a message names. Nothing named: an empty list. `intent`: the
     claim the named things are evidence for (sb attest), read for whether a job is reported as stopped."""
     cfg = hosts.load_config()
     local = next(h for h in cfg["hosts"] if h["ssh"] is None)
     byname = {h["name"]: h for h in cfg["hosts"]}
     jobs, paths = named(text, agent.get("cwd"))
+    if explicit_paths:
+        seen_p = set(paths)
+        for ep in explicit_paths:
+            if ep and ep not in seen_p:
+                paths.append(ep)
+                seen_p.add(ep)
     out = []
     for jid in jobs[:MAX_CHECKS]:
         j = hub.s.one("SELECT * FROM jobs WHERE id=?", (jid,))
@@ -778,6 +787,20 @@ def verify_proposal(
                     dirty = [ln for ln in (out2 or "").splitlines() if ln.strip()]
                     checks.append({"kind": "git", "what": f"{gcwd} clean", "ok": rc2 == 0 and not dirty,
                                    "why": "clean" if not dirty else f"{len(dirty)} dirty path(s)"})
+
+    # 5. Pre-validate declared supersedes targets before any ledger write (atomic commit invariant)
+    sup_in = [sup for sup in (mutations.get("supersedes") or []) if isinstance(sup, dict) and sup.get("target_id")]
+    if sup_in:
+        existing_ids = {r.get("id") for r in vledger.read_entries(scope) if r.get("id")}
+        for sup in sup_in:
+            tid = str(sup["target_id"])
+            if tid not in existing_ids:
+                checks.append({
+                    "kind": "supersede",
+                    "what": tid,
+                    "ok": False,
+                    "why": f"ledger entry {tid!r} not found in scope {scope!r}",
+                })
 
     if not checks and not allow_host_assert:
         checks.append({

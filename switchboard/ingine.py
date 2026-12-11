@@ -244,13 +244,14 @@ def _parse_sse_reasoning(obj):
 
 
 def stream_chat(url, scope, messages, model=None, persona=None, cancel_event=None,
-                on_delta=None, on_reasoning=None, on_emerging=None, on_item=None, timeout=300):
+                on_delta=None, on_reasoning=None, on_emerging=None, on_item=None, timeout=300,
+                sterile=False):
     """Stream POST /v1/chat/completions from local ingine-serve. Closes socket promptly when cancel_event is set
     (ingine-serve cancels within 50ms on socket close). Returns {text, reasoning, model, usage, items, elapsed_s, cancelled}."""
     body = {"messages": messages, "stream": True}
     if model:
         body["model"] = model
-    if persona:
+    if persona and not sterile:
         body["persona"] = persona
     payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
     req_headers = headers(scope, {
@@ -451,25 +452,28 @@ def _safe_slug(s, default="unsorted"):
     return clean[:64] or default
 
 
-def save_media(data, media_type, project="unsorted", agent="omni", name=None):
+def save_media(data, media_type, project="unsorted", agent="omni", name=None, *, uploaded_by=None, scope=None):
     """Persist generated or uploaded multimodal artifact in Switchboard state dir. Returns metadata dict."""
     media_type = (media_type or "application/octet-stream").split(";")[0].strip().lower()
     ext = MEDIA_TYPES.get(media_type, ".bin")
     if not data or len(data) > MAX_MEDIA_BYTES:
         raise ValueError("media payload must be between 1 byte and 200 MB")
     proj = _safe_slug(project, "unsorted")
+    scope_slug = _safe_slug(scope if scope is not None else agent, "omni")
     ag = _safe_slug(agent, "omni")
     mid = new_id("med")
     folder = os.path.join(media_root(), proj, ag)
     private_dir(folder)
     path = os.path.join(folder, mid + ext)
-    with open(path, "wb") as f:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
         f.write(data)
-    os.chmod(path, 0o600)
     meta = {
         "id": mid,
         "project": proj,
         "agent": ag,
+        "scope": scope_slug,
+        "uploaded_by": uploaded_by,
         "media_type": media_type,
         "ext": ext,
         "bytes": len(data),
@@ -480,30 +484,113 @@ def save_media(data, media_type, project="unsorted", agent="omni", name=None):
     }
     idx_dir = os.path.join(media_root(), ".index")
     private_dir(idx_dir)
-    with open(os.path.join(idx_dir, mid + ".json"), "w") as f:
-        json.dump(meta, f, separators=(",", ":"))
+    idx_path = os.path.join(idx_dir, mid + ".json")
+    tmp_path = f"{idx_path}.tmp-{os.getpid()}-{threading.get_ident()}"
+    ifd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(ifd, "w", encoding="utf-8") as f:
+            json.dump(meta, f, separators=(",", ":"))
+            f.flush()
+        os.replace(tmp_path, idx_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
     return meta
+
+
+def media_meta_checked(mid):
+    """Return `(meta_dict, status)` where status is `'ok'`, `'missing'`, or `'corrupt'` (F15b fail-closed)."""
+    import stat as _stat
+    if not mid or "/" in mid or ".." in mid or "\\" in mid:
+        return None, "corrupt"
+    p = os.path.join(media_root(), ".index", mid + ".json")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(p, flags)
+        try:
+            st = os.fstat(fd)
+            # F15b: verify regular file AND exact 0600 mode on the opened descriptor (zero pathname TOCTOU).
+            if not _stat.S_ISREG(st.st_mode) or _stat.S_IMODE(st.st_mode) != 0o600:
+                os.close(fd)
+                return None, "corrupt"
+            f = os.fdopen(fd, "r", encoding="utf-8")
+        except Exception:
+            os.close(fd)
+            raise
+        with f:
+            meta = json.load(f)
+    except FileNotFoundError:
+        return None, "missing"
+    except (OSError, ValueError):
+        return None, "corrupt"
+    if not isinstance(meta, dict) or meta.get("id") != mid:
+        return None, "corrupt"
+    mp = meta.get("path")
+    if not isinstance(mp, str) or not mp:
+        return None, "corrupt"
+    try:
+        mst = os.lstat(mp)
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError:
+        return None, "corrupt"
+    if not _stat.S_ISREG(mst.st_mode):
+        return None, "corrupt"
+    return meta, "ok"
 
 
 def media_meta(mid):
     """Look up stored media item metadata by id, or None."""
-    if not mid or "/" in mid or ".." in mid:
-        return None
-    p = os.path.join(media_root(), ".index", mid + ".json")
-    try:
-        meta = json.load(open(p))
-    except (OSError, ValueError):
-        return None
-    if not meta.get("path") or not os.path.isfile(meta["path"]):
-        return None
-    return meta
+    meta, status = media_meta_checked(mid)
+    return meta if status == "ok" else None
 
 
-def save_media_to_project(mid, project_cwd, filename=None):
-    """Copy a stored media item into <project_cwd>/outputs/omni/<filename>."""
-    meta = media_meta(mid)
-    if not meta:
+def adopt_legacy_media(mid, *, uploaded_by="owner", project=None, actor):
+    """Explicit owner-only migration helper stamping trusted `uploaded_by` onto a legacy media index (F15b)."""
+    if actor != "owner":
+        raise PermissionError("only the owner may adopt legacy media attribution")
+    if not isinstance(uploaded_by, str) or not uploaded_by.strip():
+        raise ValueError("uploaded_by is required")
+    meta, status = media_meta_checked(mid)
+    if status == "missing":
         raise LookupError(mid)
+    if status != "ok":
+        raise ValueError(f"media {mid} has unreadable or corrupt metadata index")
+    updated = dict(meta)
+    updated["uploaded_by"] = uploaded_by.strip()
+    if project:
+        updated["project"] = _safe_slug(project, updated.get("project") or "unsorted")
+    updated["migrated_legacy"] = True
+    idx_dir = os.path.join(media_root(), ".index")
+    private_dir(idx_dir)
+    idx_path = os.path.join(idx_dir, mid + ".json")
+    tmp_path = f"{idx_path}.tmp-{os.getpid()}-{threading.get_ident()}"
+    ifd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(ifd, "w", encoding="utf-8") as f:
+            json.dump(updated, f, separators=(",", ":"))
+            f.flush()
+        os.replace(tmp_path, idx_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return updated
+
+
+def save_media_to_project(mid, project_cwd, filename=None, *, hub=None, viewer=None, viewer_verified=False, me=None):
+    """Copy a stored media item into <project_cwd>/outputs/omni/<filename>.
+
+    F15b: fails closed when `hub` is omitted; validates trusted `uploaded_by`, panel collar, and project
+    authorization AND performs the atomic copy under `collar._COLLAR_LOCK`.
+    """
+    if hub is None:
+        raise PermissionError("save_media_to_project requires hub authorization context")
     if not project_cwd:
         raise ValueError("project working directory does not exist")
     blocked = [os.path.normpath(os.path.expanduser(p.strip()))
@@ -516,17 +603,112 @@ def save_media_to_project(mid, project_cwd, filename=None):
     real_cwd = os.path.realpath(norm_cwd)
     if any(real_cwd == b or real_cwd.startswith(b + "/") for b in blocked):
         raise PermissionError("refusing to save media inside blocked path")
-    out_dir = os.path.join(real_cwd, "outputs", "omni")
-    os.makedirs(out_dir, exist_ok=True)
-    base = _safe_slug(filename or meta.get("name") or (mid + meta["ext"]), mid + meta["ext"])
-    if not base.endswith(meta["ext"]) and "." not in base:
-        base += meta["ext"]
-    dest = os.path.join(out_dir, base)
-    if os.path.exists(dest):
-        stem, ext = os.path.splitext(base)
-        dest = os.path.join(out_dir, f"{stem}-{mid[-6:]}{ext}")
-    shutil.copy2(meta["path"], dest)
-    return {"id": mid, "saved_to": dest, "bytes": meta["bytes"]}
+
+    from . import barrier, collar, fieldnotes
+    import secrets as _secrets
+    with collar._COLLAR_LOCK:
+        meta, status = media_meta_checked(mid)
+        if status == "missing":
+            raise LookupError(mid)
+        if status != "ok":
+            raise PermissionError("media metadata unreadable or invalid")
+        eff_me = me
+        if eff_me is None and viewer_verified and viewer and hasattr(hub, "s"):
+            cand_me = hub.s.agent(viewer)
+            if cand_me and not barrier.unlimited(cand_me["project"]):
+                eff_me = cand_me
+        elif eff_me is not None and barrier.unlimited(eff_me.get("project")):
+            eff_me = None
+        if hasattr(hub, "_media_access_error"):
+            err = hub._media_access_error(meta, viewer=viewer, viewer_verified=viewer_verified, me=eff_me)
+            if err:
+                raise PermissionError(err)
+        else:
+            up = meta.get("uploaded_by")
+            caller_is_owner = (viewer is None or viewer == "owner") and not viewer_verified and eff_me is None
+            if (not isinstance(up, str) or not up.strip()) and (collar.has_any_active(hub) or not caller_is_owner):
+                raise PermissionError("media lacks trusted uploader attribution")
+            for cand in (up, meta.get("scope"), meta.get("agent")):
+                if cand and cand not in ("owner", "system", "omni"):
+                    if collar.is_redacted(hub, cand, viewer, verified=viewer_verified):
+                        raise PermissionError("media redacted by panel collar")
+        if eff_me is not None:
+            allowed_dirs = fieldnotes.explicit_project_dirs(hub, eff_me["project"])
+            if not allowed_dirs or not any(real_cwd == d or real_cwd.startswith(d + os.sep) for d in allowed_dirs):
+                raise PermissionError("destination directory is outside caller project")
+        # F15b: open real_cwd and intermediate outputs/omni via component-wise O_DIRECTORY | O_NOFOLLOW dir_fd
+        # so symlinked intermediate directories or root swaps cannot redirect the copy.
+        o_dir = getattr(os, "O_DIRECTORY", 0)
+        o_nofol = getattr(os, "O_NOFOLLOW", 0)
+        root_fd = fieldnotes._open_real_dirfd_nofollow(real_cwd)
+        out_fd = None
+        try:
+            cur_fd = root_fd
+            root_fd = None
+            for seg in ("outputs", "omni"):
+                try:
+                    nxt_fd = os.open(seg, os.O_RDONLY | o_dir | o_nofol, dir_fd=cur_fd)
+                except FileNotFoundError:
+                    os.mkdir(seg, 0o755, dir_fd=cur_fd)
+                    nxt_fd = os.open(seg, os.O_RDONLY | o_dir | o_nofol, dir_fd=cur_fd)
+                except OSError as e:
+                    raise PermissionError(f"refusing symlink or invalid output directory {seg!r}: {e}") from e
+                os.close(cur_fd)
+                cur_fd = nxt_fd
+            out_fd = cur_fd
+            out_dir = os.path.join(real_cwd, "outputs", "omni")
+            base = _safe_slug(filename or meta.get("name") or (mid + meta["ext"]), mid + meta["ext"])
+            if not base.endswith(meta["ext"]) and "." not in base:
+                base += meta["ext"]
+            final_name = base
+            try:
+                os.lstat(final_name, dir_fd=out_fd)
+                stem, ext = os.path.splitext(base)
+                final_name = f"{stem}-{mid[-6:]}{ext}"
+            except FileNotFoundError:
+                pass
+            dest = os.path.join(out_dir, final_name)
+            import stat as _stat
+            flags_r = os.O_RDONLY | o_nofol | getattr(os, "O_NONBLOCK", 0)
+            # V8-S2-03: track rfd ownership cleanly so a non-regular payload is never double-closed.
+            rfd = os.open(meta["path"], flags_r)
+            try:
+                rst = os.fstat(rfd)
+                if not _stat.S_ISREG(rst.st_mode):
+                    raise PermissionError("media payload is not a regular file")
+                sf = os.fdopen(rfd, "rb")
+                rfd = None
+            finally:
+                if rfd is not None:
+                    os.close(rfd)
+            with sf:
+                raw_bytes = sf.read()
+            tmp_name = f".{final_name}.tmp-{os.getpid()}-{_secrets.token_hex(4)}"
+            wfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofol, 0o600, dir_fd=out_fd)
+            try:
+                try:
+                    df = os.fdopen(wfd, "wb")
+                except Exception:
+                    os.close(wfd)
+                    raise
+                with df:
+                    df.write(raw_bytes)
+                    df.flush()
+                os.replace(tmp_name, final_name, src_dir_fd=out_fd, dst_dir_fd=out_fd)
+            except Exception:
+                try:
+                    os.unlink(tmp_name, dir_fd=out_fd)
+                except OSError:
+                    pass
+                raise
+            return {"id": mid, "saved_to": dest, "bytes": len(raw_bytes)}
+        finally:
+            for d_fd in (root_fd, out_fd):
+                if d_fd is not None:
+                    try:
+                        os.close(d_fd)
+                    except OSError:
+                        pass
 
 
 def encode_image_data_url(path, media_type):
@@ -549,16 +731,34 @@ def ensure_session_path(sid):
 
 
 def append_record(sid, rec):
-    """Append one turn/event record to the Switchboard-owned JSONL transcript for sid."""
+    """Append one turn/event record to the Switchboard-owned JSONL transcript for sid.
+
+    V8-S2-02: opens with O_NOFOLLOW | O_NONBLOCK and verifies S_ISREG(os.fstat(fd)) so a FIFO or
+    symlink at the transcript path fails immediately without blocking `_COLLAR_LOCK`.
+    """
+    import stat as _stat
     p = ensure_session_path(sid)
     rec = dict(rec)
     rec.setdefault("ts", now())
-    with open(p, "a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+    line = (json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_APPEND
+             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    fd = os.open(p, flags, 0o600)
     try:
-        os.chmod(p, 0o600)
-    except OSError:
-        pass
+        st = os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode):
+            raise PermissionError("transcript path is not a regular file")
+        # Harden file permissions BEFORE writing payload bytes and let any permission failure propagate.
+        os.fchmod(fd, 0o600)
+        view = memoryview(line)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write to transcript")
+            written += n
+    finally:
+        os.close(fd)
     return rec
 
 

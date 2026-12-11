@@ -212,15 +212,19 @@ class IngineOmniTests(unittest.TestCase):
 
     def test_media_storage_save_and_box_refusal(self):
         self.assertTrue(os.path.isdir(os.path.join(os.environ["SB_STATE"], "media")))
-        meta = ingine.save_media(TINY_PNG, "image/png", project="switchboard", agent="omni", name="test.png")
+        meta = ingine.save_media(TINY_PNG, "image/png", project="switchboard", agent="omni", name="test.png",
+                                 uploaded_by="owner")
         self.assertTrue(os.path.isfile(meta["path"]))
         self.assertEqual(ingine.media_meta(meta["id"])["bytes"], len(TINY_PNG))
-        dest = ingine.save_media_to_project(meta["id"], self.proj_dir)
+        # F15b: direct call without hub authorization context fails closed
+        with self.assertRaises(PermissionError):
+            ingine.save_media_to_project(meta["id"], self.proj_dir)
+        dest = ingine.save_media_to_project(meta["id"], self.proj_dir, hub=self.hub)
         self.assertTrue(os.path.isfile(dest["saved_to"]))
         self.assertIn(os.path.join("outputs", "omni"), dest["saved_to"])
         with mock.patch.dict(os.environ, {"SB_MEDIA_BLOCKED_PREFIXES": "/tmp/blocked_media"}):
             with self.assertRaises(PermissionError):
-                ingine.save_media_to_project(meta["id"], "/tmp/blocked_media/never_here")
+                ingine.save_media_to_project(meta["id"], "/tmp/blocked_media/never_here", hub=self.hub)
 
     def test_omni_bus_online_turn_ledger_and_transcript(self):
         q = self.hub.omni.subscribe("omni")

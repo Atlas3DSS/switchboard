@@ -132,11 +132,57 @@ class HubAway(Exception):
         self.code = code
 
 
+def _is_loopback_hub(url):
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").strip().lower()
+        return host in ("127.0.0.1", "localhost", "::1")
+    except Exception:
+        return False
+
+
+class _NoRedirectOwnerHandler(urllib.request.HTTPRedirectHandler):
+    """Never forward X-Switchboard-Owner-Token across redirects (and refuse redirects off loopback)."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if req.has_header("X-switchboard-owner-token") or req.has_header("X-Switchboard-Owner-Token"):
+            if not _is_loopback_hub(newurl):
+                raise urllib.error.HTTPError(req.full_url, code, "refused redirect of owner token off loopback", headers, fp)
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None and not _is_loopback_hub(newurl):
+            new_req.remove_header("X-switchboard-owner-token")
+            new_req.remove_header("X-Switchboard-Owner-Token")
+        return new_req
+
+
+_SB_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectOwnerHandler())
+
+
+def _owner_token():
+    """Read per-state-dir owner token when invoked as the owner targeting loopback (never sent off-loopback or for agents)."""
+    if not _is_loopback_hub(HUB):
+        return None
+    if os.environ.get("SB_AGENT") and os.environ.get("SB_AGENT") != "owner":
+        return None
+    env_tok = (os.environ.get("SB_OWNER_TOKEN") or "").strip()
+    if env_tok:
+        return env_tok
+    state_dir = os.environ.get("SB_STATE") or os.path.expanduser("~/.local/state/switchboard")
+    try:
+        with open(os.path.join(state_dir, "owner.token"), encoding="utf-8") as f:
+            tok = f.read().strip()
+        return tok or None
+    except OSError:
+        return None
+
+
 def call(method, path, body=None, retries=0, soft=False, timeout=30):
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(HUB + path, data=data, method=method, headers={"Content-Type": "application/json", "X-Switchboard-Agent": me()})
+    headers = {"Content-Type": "application/json", "X-Switchboard-Agent": me()}
+    tok = _owner_token()
+    if tok and _is_loopback_hub(HUB):
+        headers["X-Switchboard-Owner-Token"] = tok
+    req = urllib.request.Request(HUB + path, data=data, method=method, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _SB_OPENER.open(req, timeout=timeout) as r:
             return json.loads(r.read())
     except urllib.error.HTTPError as e:
         if retries and e.code in (502, 503, 504):

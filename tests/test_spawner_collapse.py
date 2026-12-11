@@ -621,6 +621,271 @@ class SpawnerAndCollapseTests(unittest.TestCase):
         self.assertIn("beta-lead", arc)
         self.assertEqual(self.store.agent("beta-lead")["gone"], 1)
 
+    def test_orphaned_on_disk_running_sweep_reconciles_on_get_list_cancel_and_startup(self):
+        mgr = spawner.SweepManager(governor=self.gov)
+        sdir = spawner.sweeps_dir()
+
+        def write_orphan(sid, tasks):
+            doc = {
+                "id": sid, "project": "alpha", "created_by": "owner", "state": "running",
+                "providers": ["antigravity"], "max_per_account": 2, "max_concurrency": 4,
+                "blind": False, "total": len(tasks),
+                "counts": {"pending": 0, "running": sum(1 for t in tasks if t["status"] == "running"),
+                           "done": sum(1 for t in tasks if t["status"] == "done"),
+                           "skipped_checkpoint": 0, "failed": 0, "cancelled": 0},
+                "by_account": {}, "created_at": now(), "finished_at": None, "tasks": tasks,
+            }
+            p = os.path.join(sdir, f"{sid}.json")
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump(doc, f)
+            return p
+
+        # Prepare a verified checkpoint for one orphaned task
+        chk_out = os.path.join(self.tmp.name, "t_chk.txt")
+        data = b"verified output\n"
+        with open(chk_out, "wb") as f:
+            f.write(data)
+        with open(spawner.receipt_path_for(chk_out), "w", encoding="utf-8") as f:
+            json.dump({"ok": True, "out_sha256": hashlib.sha256(data).hexdigest(),
+                       "account": "agy-best", "provider": "antigravity"}, f)
+
+        # 1. get() reconciles mixed orphaned sweep (1 done, 1 recovered via checkpoint, 1 interrupted)
+        p1 = write_orphan("sweep-orphan-1", [
+            {"id": "t1", "status": "done", "account": "oai", "provider": "codex", "out": None},
+            {"id": "t2", "status": "running", "account": None, "provider": None, "out": chk_out},
+            {"id": "t3", "status": "running", "account": None, "provider": None, "out": os.path.join(self.tmp.name, "missing.txt")},
+        ])
+        r1 = mgr.get("sweep-orphan-1")
+        self.assertEqual(r1["state"], "interrupted")
+        self.assertIsNotNone(r1["finished_at"])
+        self.assertEqual(r1["counts"]["running"], 0)
+        self.assertEqual(r1["counts"]["done"], 2)
+        self.assertEqual(r1["counts"]["interrupted"], 1)
+        by_id = {t["id"]: t for t in r1["tasks"]}
+        self.assertEqual(by_id["t2"]["status"], "done")
+        self.assertEqual(by_id["t2"]["account"], "agy-best")
+        self.assertEqual(by_id["t3"]["status"], "interrupted")
+        self.assertIn("hub restart", by_id["t3"]["error"])
+        # Persisted on disk too
+        disk1 = json.loads(open(p1, "r", encoding="utf-8").read())
+        self.assertEqual(disk1["state"], "interrupted")
+
+        # 2. cancel() reconciles an orphaned running sweep instead of raising LookupError
+        write_orphan("sweep-orphan-2", [{"id": "t1", "status": "running", "out": None}])
+        r2 = mgr.cancel("sweep-orphan-2")
+        self.assertEqual(r2["state"], "interrupted")
+        self.assertEqual(r2["counts"]["running"], 0)
+
+        # 3. reconcile_orphaned() marks an orphaned sweep whose tasks all have valid checkpoints as 'done'
+        write_orphan("sweep-orphan-3", [{"id": "t1", "status": "running", "out": chk_out}])
+        fixed = mgr.reconcile_orphaned()
+        self.assertIn("sweep-orphan-3", fixed)
+        self.assertEqual(mgr.get("sweep-orphan-3")["state"], "done")
+
+        # 4. list_sweeps() reconciles orphaned running sweeps on disk
+        write_orphan("sweep-orphan-4", [{"id": "t1", "status": "pending", "out": None}])
+        listed = {s["id"]: s for s in mgr.list_sweeps(project="alpha", limit=20)}
+        self.assertEqual(listed["sweep-orphan-4"]["state"], "interrupted")
+        self.assertEqual(listed["sweep-orphan-4"]["counts"]["pending"], 0)
+
+    def test_wake_project_lead_updates_model_on_provider_switch_and_preserves_lead_identity(self):
+        from switchboard import terminals
+        old_ts = iso_from_epoch(self.now_s - 7200)
+        self.store.x(
+            "INSERT INTO agents(id,project,title,provider,account,model,mode,session_id,cwd,paused,gone,state,last_activity,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,0,0,'idle',?,?)",
+            ("alpha-lead", "alpha", "Lead", "antigravity", "agy-mid", "gemini-4-neon-high", "terminal", "sid-lead", self.tmp.name, old_ts, old_ts),
+        )
+        self.store.x(
+            "INSERT INTO agents(id,project,title,provider,account,model,mode,session_id,cwd,paused,gone,state,last_activity,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,0,0,'idle',?,?)",
+            ("alpha-w1", "alpha", "Worker", "antigravity", "agy-mid", "gemini-4-neon-high", "terminal", "sid-w1", self.tmp.name, old_ts, old_ts),
+        )
+        # Simulate Hub.lead_of falling back to remaining live worker once lead has gone=1
+        def fallback_lead_of(pid):
+            p = self.store.project(pid)
+            if p and p.get("lead"):
+                la = self.store.agent(p["lead"])
+                if la and not la.get("gone"):
+                    return p["lead"]
+            live = [a for a in self.store.agents() if a.get("project") == pid and not a.get("gone")]
+            return live[0]["id"] if live else None
+
+        self.hub.lead_of = fallback_lead_of
+        collapse.run_collapse(self.hub, project="alpha", now_s=self.now_s)
+        arc = collapse.archived(self.store)
+        self.assertTrue(arc["alpha-lead"]["is_lead"])
+        self.assertFalse(arc["alpha-w1"]["is_lead"])
+
+        # Cross-provider wake (antigravity -> codex) wakes alpha-lead with a codex-compatible model
+        rw = iso_from_epoch(self.now_s + 86400)
+        use_codex_best = {
+            "agy-mid": {"limits": [{"key": "weekly", "used": 95, "resets": rw}]},
+            "oai": {"limits": [{"key": "weekly", "used": 10, "resets": rw}]},
+        }
+        accts = [
+            {"name": "agy-mid", "kind": "antigravity", "config_dir": "/tmp/agy-mid"},
+            {"name": "oai", "kind": "codex", "config_dir": "/tmp/oai"},
+        ]
+        res = collapse.wake_project_lead(
+            self.hub, "alpha", providers="antigravity,codex", governor=self.gov,
+            usage_override=use_codex_best, accounts_override=accts,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["agent"]["id"], "alpha-lead")
+        self.assertEqual(res["chosen_provider"], "codex")
+        woken = self.store.agent("alpha-lead")
+        self.assertEqual(woken["model"], spawner._pick_model("codex"))
+        argv = terminals.launch_argv(woken)
+        self.assertNotIn("gemini-4-neon-high", argv)
+
+    def test_reconcile_ignores_non_dict_sweep_json_and_handles_write_failure(self):
+        # Regression (GATE_2A bugs #2 and #3):
+        # 1) A sweep JSON file containing a JSON array `[]` (or non-dict JSON) must never raise AttributeError.
+        # 2) If atomic disk write fails (OSError), reconcile_orphaned() must NOT report that sweep as reconciled.
+        from unittest import mock
+
+        mgr = spawner.SweepManager(governor=self.gov)
+        sdir = spawner.sweeps_dir()
+        with open(os.path.join(sdir, "sweep-array.json"), "w", encoding="utf-8") as f:
+            f.write("[]\n")
+        with open(os.path.join(sdir, "sweep-scalar.json"), "w", encoding="utf-8") as f:
+            f.write("123\n")
+
+        # Valid orphaned running sweep alongside non-dict JSON files
+        orphan_path = os.path.join(sdir, "sweep-real-orphan.json")
+        orphan_doc = {
+            "id": "sweep-real-orphan", "project": "alpha", "created_by": "owner", "state": "running",
+            "providers": ["antigravity"], "max_per_account": 2, "max_concurrency": 2,
+            "blind": False, "total": 1, "counts": {"running": 1}, "by_account": {},
+            "created_at": now(), "finished_at": None,
+            "tasks": [{"id": "t1", "status": "running", "out": None}],
+        }
+        with open(orphan_path, "w", encoding="utf-8") as f:
+            json.dump(orphan_doc, f)
+
+        # Inject OSError on atomic write -> non-dict files skipped safely AND failed write NOT reported as fixed!
+        with mock.patch.object(spawner, "_atomic_write_bytes", side_effect=OSError("disk full")):
+            fixed_fail = mgr.reconcile_orphaned()
+        self.assertEqual(fixed_fail, [])
+        self.assertEqual(json.loads(open(orphan_path, encoding="utf-8").read())["state"], "running")
+
+        # Non-dict files do not break list_sweeps(), get(), or cancel()
+        self.assertIsInstance(mgr.list_sweeps(limit=20), list)
+        with self.assertRaises(LookupError):
+            mgr.get("sweep-array")
+        with self.assertRaises(LookupError):
+            mgr.cancel("sweep-array")
+
+        # Once disk writes succeed, reconcile_orphaned() reconciles the valid orphan cleanly while skipping []/123
+        with open(orphan_path, "w", encoding="utf-8") as f:
+            json.dump(orphan_doc, f)
+        fixed_ok = mgr.reconcile_orphaned()
+        self.assertEqual(fixed_ok, ["sweep-real-orphan"])
+        self.assertEqual(json.loads(open(orphan_path, encoding="utf-8").read())["state"], "interrupted")
+
+    def test_hub_start_binds_port_before_reconciling_orphaned_sweeps(self):
+        # Regression (GATE_2A bug #4): a second accidental hub starting on an already-bound port must fail at
+        # socket bind BEFORE calling reconcile_orphaned(), leaving the live hub's running sweeps untouched.
+        import socket
+        from unittest import mock
+        from switchboard import hub as hubmod, shared as sharedmod, terminals as termmod
+
+        sdir = spawner.sweeps_dir()
+        live_path = os.path.join(sdir, "sweep-live-hub.json")
+        live_doc = {
+            "id": "sweep-live-hub", "project": "alpha", "created_by": "owner", "state": "running",
+            "providers": ["antigravity"], "max_per_account": 2, "max_concurrency": 2,
+            "blind": False, "total": 1, "counts": {"running": 1}, "by_account": {},
+            "created_at": now(), "finished_at": None,
+            "tasks": [{"id": "t1", "status": "running", "out": None}],
+        }
+        with open(live_path, "w", encoding="utf-8") as f:
+            json.dump(live_doc, f)
+
+        # Occupy an ephemeral loopback port to simulate an already-running live hub
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(1)
+        busy_port = sock.getsockname()[1]
+
+        old_rg, old_out = sharedmod.read_grants, sharedmod.outside
+        with mock.patch.object(termmod, "PTY_DIR", os.path.join(self.tmp.name, "pty")):
+            hub2 = hubmod.Hub(Store(os.path.join(self.tmp.name, "hub2.db")))
+        hub2.sweeps = spawner.SweepManager(governor=self.gov)
+        # Keep background loops inert during this socket-bind/reconcile unit test
+        hub2.loop = lambda fn, every: None
+        hub2.vast.start_loop = lambda: None
+        try:
+            try:
+                with self.assertRaises(OSError):
+                    hub2.start(host="127.0.0.1", port=busy_port)
+                # Live hub's running sweep on disk MUST still be `running` (untouched!)
+                with open(live_path, encoding="utf-8") as f:
+                    self.assertEqual(json.load(f)["state"], "running")
+            finally:
+                sock.close()
+
+            # Once the port is free, Hub.start(port=...) binds first and THEN reconciles orphaned sweeps
+            srv = hub2.start(host="127.0.0.1", port=busy_port)
+            try:
+                self.assertIsNotNone(srv)
+                with open(live_path, encoding="utf-8") as f:
+                    self.assertEqual(json.load(f)["state"], "interrupted")
+            finally:
+                hub2.stop_flag.set()
+                srv.server_close()
+        finally:
+            hub2.s.db.close()
+            sharedmod.read_grants = old_rg
+            sharedmod.outside = old_out
+
+    def test_ephemeral_task_captures_error_tail_and_spills_cyber_policy_refusal(self):
+        # 1) Long stderr banner (~500 bytes) before actual failure reason must preserve the tail in receipt.error
+        banner = "OpenAI Codex CLI v0.99 header line\n" * 16  # >500 bytes
+        real_err = "FATAL_TAIL_REASON: model returned invalid schema"
+
+        def fail_with_banner(provider, account, prompt, **kw):
+            return 1, "", banner + "\n" + real_err
+
+        out1 = os.path.join(self.tmp.name, "banner_fail.txt")
+        rec1 = spawner.run_ephemeral_task(
+            self.hub, {"id": "t-banner", "prompt": "audit code", "out": out1, "providers": ["codex"]},
+            governor=self.gov, runner_fn=fail_with_banner,
+            usage_override=self.use, accounts_override=self.accts,
+        )
+        self.assertFalse(rec1["ok"])
+        self.assertIn("FATAL_TAIL_REASON", rec1["error"])
+        self.assertLessEqual(len(rec1["error"]), 400)
+
+        # 2) cyber_policy / flagged for possible cybersecurity risk spills cleanly to next eligible provider
+        seen = []
+        rw = iso_from_epoch(self.now_s + 86400)
+        codex_first_use = {
+            "oai": {"limits": [{"key": "weekly", "used": 5, "resets": rw}]},
+            "agy-best": {"limits": [{"key": "weekly", "used": 40, "resets": rw}]},
+        }
+
+        def refuse_codex_then_succeed(provider, account, prompt, **kw):
+            seen.append((provider, account))
+            if provider == "codex":
+                return 1, "", banner + "\nError: cyber_policy — flagged for possible cybersecurity risk"
+            return 0, "CLEAN_AUDIT_OUTPUT\n", ""
+
+        out2 = os.path.join(self.tmp.name, "spill_refusal.txt")
+        rec2 = spawner.run_ephemeral_task(
+            self.hub, {"id": "t-refusal", "prompt": "audit collar code", "out": out2,
+                       "providers": ["codex", "antigravity"]},
+            governor=self.gov, runner_fn=refuse_codex_then_succeed,
+            usage_override=codex_first_use, accounts_override=self.accts,
+        )
+        self.assertTrue(rec2["ok"])
+        self.assertEqual(rec2["provider"], "antigravity")
+        self.assertIn("codex", rec2["refused_providers"])
+        self.assertEqual([p for p, _ in seen], ["codex", "antigravity"])
+        with open(out2, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "CLEAN_AUDIT_OUTPUT\n")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -21,7 +21,7 @@ from collections import OrderedDict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-from . import phone
+from . import barrier, phone
 
 PORT = int(os.environ.get("SB_GATE_PORT", "8810"))
 UPSTREAM = os.environ.get("SB_GATE_UPSTREAM", f"127.0.0.1:{os.environ.get('SB_PORT', '8802')}")
@@ -36,6 +36,85 @@ READ_TIMEOUT_S = 30           # silence while reading, and the whole request lin
 AUTH_BODY_S, PROXY_BODY_S = 10, 300  # a whole body must arrive within this
 REVALIDATE_S = 2              # how often an open terminal stream re-checks its session
 PAGE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web", "gate.html")
+
+
+def _parse_upstream(upstream):
+    """Parse `host:port` (supporting bracketed IPv6 like `[::1]:8802`) into `(unbracketed_host, port)`."""
+    raw = str(upstream or "").strip()
+    if not raw:
+        raise ValueError("empty upstream")
+    parsed = urlparse(raw if "://" in raw else f"http://{raw}")
+    host = (parsed.hostname or "").strip()
+    port = parsed.port
+    if not host or port is None:
+        raise ValueError(f"invalid upstream {upstream!r}")
+    return host, int(port)
+
+
+def _is_loopback_upstream(upstream):
+    """True iff `host:port` targets strictly one of the three local loopback hosts (`127.0.0.1`, `localhost`, `::1`)."""
+    try:
+        host, _port = _parse_upstream(upstream)
+        return host.lower() in ("127.0.0.1", "localhost", "::1")
+    except ValueError:
+        return False
+
+
+def _is_owner_set_cookie(val):
+    """True iff a `Set-Cookie` header value sets the local hub owner session cookie."""
+    return bool(re.match(rf"^\s*{re.escape(barrier.OWNER_COOKIE)}\s*=", str(val or ""), re.I))
+
+
+MAX_WS_HEAD = 65536
+
+
+def _filter_ws_response_head(raw_head):
+    """Unfold HTTP/1.x continuation lines and strip any upstream `Set-Cookie: sb_owner=...` headers
+    from a WebSocket handshake response head before forwarding to a paired phone (OWNER-GATE-COOKIE-DISCLOSURE)."""
+    lines = raw_head.split(b"\r\n")
+    if not lines:
+        return raw_head
+    fields = []
+    for line in lines[1:]:
+        if line[:1] in (b" ", b"\t") and fields:
+            fields[-1].append(line)
+        else:
+            fields.append([line])
+    out = [lines[0]]
+    for group in fields:
+        unfolded = group[0] + b"".join(b" " + cont.lstrip(b" \t") for cont in group[1:])
+        colon = unfolded.find(b":")
+        if colon > 0:
+            name = unfolded[:colon].decode("latin-1").strip().lower()
+            if name == "set-cookie":
+                val = unfolded[colon + 1:].decode("latin-1")
+                if _is_owner_set_cookie(val):
+                    continue
+        out.extend(group)
+    return b"\r\n".join(out)
+
+
+def _ws_response_status(raw_head):
+    """Parse HTTP/1.x status code from the first line of a response head, or None."""
+    first = raw_head.split(b"\r\n", 1)[0]
+    parts = first.split(None, 2)
+    if len(parts) >= 2 and parts[0].upper().startswith(b"HTTP/"):
+        try:
+            return int(parts[1])
+        except ValueError:
+            return None
+    return None
+
+
+def _partial_delim_len(buf):
+    """Return length (0..3) of any trailing partial prefix of `\\r\\n\\r\\n` at the end of `buf`."""
+    if buf.endswith(b"\r\n\r"):
+        return 3
+    if buf.endswith(b"\r\n"):
+        return 2
+    if buf.endswith(b"\r"):
+        return 1
+    return 0
 
 
 class Limits:
@@ -186,6 +265,8 @@ class Gate(BaseHTTPRequestHandler):
             return self._gate_api(path)
         if path.startswith("/api/phone"):
             return self._json(403, {"error": "pairing is managed on the hub's machine only"})
+        if path == "/api/auth" or path.startswith("/api/auth/"):
+            return self._json(403, {"error": "owner authentication is managed on the hub's machine only"})
         sid = self._sid()
         if not phone.session_ok(sid):
             if self.command in ("GET", "HEAD") and not path.startswith(("/api/", "/ws/")):
@@ -242,9 +323,14 @@ class Gate(BaseHTTPRequestHandler):
         """The request's headers for the hub: no session cookie, and the gate's own origin in place of the phone's
         (already checked here), so the hub's same-origin check sees a local page."""
         drop = {"host", "cookie"} if keep_hop else HOP
-        h = {k: v for k, v in self.headers.items() if k.lower() not in drop and k.lower() != "origin"}
+        h = {k: v for k, v in self.headers.items()
+             if k.lower() not in drop and k.lower() not in ("origin", barrier.OWNER_TOKEN_HEADER.lower())}
         if self.headers.get("Origin"):
             h["Origin"] = f"http://{UPSTREAM}"
+        if _is_loopback_upstream(UPSTREAM):
+            tok = barrier.read_owner_token()
+            if tok:
+                h[barrier.OWNER_TOKEN_HEADER] = tok
         return h
 
     def _proxy(self):
@@ -256,8 +342,11 @@ class Gate(BaseHTTPRequestHandler):
             return self._json(408, {"error": str(e)})
         except ValueError as e:
             return self._json(400, {"error": str(e)})
-        host, port = UPSTREAM.rsplit(":", 1)
-        conn = http.client.HTTPConnection(host, int(port), timeout=120)
+        try:
+            host, port = _parse_upstream(UPSTREAM)
+        except ValueError:
+            return self._json(502, {"error": "invalid hub upstream"})
+        conn = http.client.HTTPConnection(host, port, timeout=120)
         try:
             conn.request(self.command, self.path, body=body or None, headers=self._upstream_headers())
             r = conn.getresponse()
@@ -268,8 +357,12 @@ class Gate(BaseHTTPRequestHandler):
             conn.close()
         self.send_response(r.status)
         for k, v in r.getheaders():
-            if k.lower() not in HOP:
-                self.send_header(k, v)
+            kl = k.lower()
+            if kl in HOP:
+                continue
+            if kl == "set-cookie" and _is_owner_set_cookie(v):
+                continue
+            self.send_header(k, v)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("X-Frame-Options", "DENY")
         self.end_headers()
@@ -279,18 +372,67 @@ class Gate(BaseHTTPRequestHandler):
     def _tunnel(self, sid):
         """A WebSocket: replay the handshake to the hub, then copy bytes both ways until either side closes, or until
         the session that opened it ends (unpaired, replaced by a new pairing, expired)."""
-        host, port = UPSTREAM.rsplit(":", 1)
         try:
-            up = socket.create_connection((host, int(port)), timeout=10)
-        except OSError:
+            host, port = _parse_upstream(UPSTREAM)
+            up = socket.create_connection((host, port), timeout=10)
+        except (OSError, ValueError):
             return self._json(502, {"error": "the hub is not answering (restarting?)"})
-        up.settimeout(None)
+        deadline = time.monotonic() + 10.0
+        up.settimeout(10.0)
         lines = [f"{self.command} {self.path} HTTP/1.1", f"Host: {UPSTREAM}"]
         lines += [f"{k}: {v}" for k, v in self._upstream_headers(keep_hop=True).items()]
-        up.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+        try:
+            up.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+            # OWNER-GATE-COOKIE-DISCLOSURE: read & filter EVERY upstream HTTP response head (including any
+            # 1xx informational heads prior to 101 / >=200) under one monotonic handshake deadline and a
+            # header-bytes-only 64 KiB cap so `Set-Cookie: sb_owner=...` can never leak over WS.
+            buf = bytearray()
+            filtered_heads = []
+            while True:
+                while b"\r\n\r\n" not in buf:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        up.close()
+                        return self._json(502, {"error": "upstream websocket handshake timed out"})
+                    # OWNER-GATE-COOKIE-DISCLOSURE: discount up to 3 trailing partial delimiter bytes so a
+                    # valid 65,535- or 65,536-byte head whose `\r\n\r\n` splits across TCP chunks passes,
+                    # while any head exceeding MAX_WS_HEAD (65,536) bytes fails closed with 502.
+                    if len(buf) - _partial_delim_len(buf) > MAX_WS_HEAD:
+                        up.close()
+                        return self._json(502, {"error": "upstream websocket response header too large"})
+                    up.settimeout(rem)
+                    chunk = up.recv(4096)
+                    if not chunk:
+                        up.close()
+                        return self._json(502, {"error": "the hub closed during websocket handshake"})
+                    buf.extend(chunk)
+                sep = buf.find(b"\r\n\r\n")
+                if sep > MAX_WS_HEAD:
+                    up.close()
+                    return self._json(502, {"error": "upstream websocket response header too large"})
+                raw_head = bytes(buf[:sep])
+                del buf[:sep + 4]
+                filtered_heads.append(_filter_ws_response_head(raw_head) + b"\r\n\r\n")
+                st_code = _ws_response_status(raw_head)
+                if st_code is not None and 100 <= st_code < 200 and st_code != 101:
+                    continue
+                break
+            rest = bytes(buf)
+        except OSError:
+            try:
+                up.close()
+            except OSError:
+                pass
+            return self._json(502, {"error": "the hub is not answering (restarting?)"})
+        up.settimeout(None)
         down = self.connection
         down.settimeout(None)
         self.close_connection = True
+        try:
+            down.sendall(b"".join(filtered_heads) + rest)
+        except OSError:
+            up.close()
+            return
         done = threading.Event()
 
         def cut():

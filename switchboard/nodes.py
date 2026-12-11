@@ -23,7 +23,7 @@ owner triggers.
 import json
 import time
 
-from . import accounts, discovery, fleet, handoff, helpers, memory
+from . import accounts, collar, discovery, fleet, handoff, helpers, memory
 from .store import epoch
 
 INHERIT_HOURS = 38
@@ -350,7 +350,7 @@ def set_seat(hub, pid, role, b):
     return seats(hub, pid)
 
 
-def wiki(hub, pid, viewer=None, talk=True):
+def wiki(hub, pid, viewer=None, talk=True, *, viewer_verified=False):
     """The project's live wiki as data. talk=False leaves out the last exchange of each session (no transcript read)."""
     pid = hub.context_scope(viewer, pid, read=True)
     p = hub.s.project(pid)
@@ -363,22 +363,46 @@ def wiki(hub, pid, viewer=None, talk=True):
         role_of.setdefault(st["illustrator"], "illustrator")
     done = s.one("SELECT id, title, agent, done_at FROM work WHERE project=? AND status='done' AND done_at IS NOT NULL "
                  "ORDER BY done_at DESC LIMIT 1", (pid,))
-    open_work = sorted(fleet.work_list(hub, project=pid)["items"], key=lambda w: (w["priority"], w["id"]))
-    mem = memory.view(hub, pid, viewer, n=5)
+    open_work = sorted(
+        fleet.work_list(hub, project=pid, viewer=viewer, viewer_verified=viewer_verified)["items"],
+        key=lambda w: (w["priority"], w["id"]),
+    )
+    mem = memory.view(hub, pid, viewer, n=5, viewer_verified=viewer_verified)
     sessions = []
     for a in hub.project_agents(pid):
         if a.get("gone"):
             continue
+        red = collar.is_redacted(hub, a["id"], viewer, verified=viewer_verified)
         row = {"agent": a["id"], "seat": role_of.get(a["id"]), "provider": a["provider"], "account": a["account"],
                "model": a["model"], "session_id": a["session_id"], "state": hub.t.status(a)["state"],
                "last_activity": a["last_activity"]}
+        if red:
+            row["redacted"] = True
         if talk:
-            from . import shared
-            asked, said = shared.last_exchange(hub.transcript_of(a), a["provider"])
-            row["asked"], row["said"] = (asked or "")[:400], (said or "")[:600]
+            if red:
+                row["asked"], row["said"] = collar.REDACTED_MARKER, collar.REDACTED_MARKER
+            else:
+                from . import shared
+                asked, said = shared.last_exchange(hub.transcript_of(a), a["provider"])
+                row["asked"], row["said"] = (asked or "")[:400], (said or "")[:600]
         sessions.append(row)
     sessions.sort(key=lambda r: r["last_activity"] or "", reverse=True)
     lead = next((r for r in sessions if r["seat"] == "lead"), None)
+    waiting_owner = []
+    for d in s.decisions(pid, open_only=True):
+        red_d = bool(d.get("agent")) and collar.is_redacted(hub, d.get("agent"), viewer, verified=viewer_verified)
+        waiting_owner.append({
+            "id": d["id"],
+            "question": collar.REDACTED_MARKER if red_d else d["question"],
+            "agent": d.get("agent"),
+        })
+    notes_out = []
+    for n in reversed(s.q("SELECT * FROM notes WHERE project=? ORDER BY id DESC LIMIT 6", (pid,))):
+        red_n = bool(n.get("agent")) and collar.is_redacted(hub, n.get("agent"), viewer, verified=viewer_verified)
+        item = {"agent": n["agent"], "at": n["created_at"], "text": collar.REDACTED_MARKER if red_n else n["text"]}
+        if red_n:
+            item["redacted"] = True
+        notes_out.append(item)
     return {
         "project": pid, "name": p["name"], "archived": bool(p.get("archived")), "paused": bool(p.get("paused")),
         "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -387,8 +411,7 @@ def wiki(hub, pid, viewer=None, talk=True):
                   "open_work": [{"id": w["id"], "title": w["title"], "priority": w["priority"], "status": w["status"],
                                  "agent": w["agent"], "updated_at": w["updated_at"]} for w in open_work[:20]],
                   "open_work_total": len(open_work),
-                  "waiting_on_owner": [{"id": d["id"], "question": d["question"], "agent": d.get("agent")}
-                                       for d in s.decisions(pid, open_only=True)]},
+                  "waiting_on_owner": waiting_owner},
         "last_deliverable": {"work": dict(done) if done else None,
                              "lead_said": {"agent": lead["agent"], "at": lead["last_activity"], "text": lead.get("said")}
                              if lead and lead.get("said") else None},
@@ -398,8 +421,7 @@ def wiki(hub, pid, viewer=None, talk=True):
                      "past": [{"n": e["id"], "agent": e["agent"], "model": e["model"], "done_at": e["done_at"],
                                "summary": e.get("summary") or e.get("last_ask")} for e in mem["sessions"]],
                      "past_total": mem["total"]},
-        "notes": [{"agent": n["agent"], "at": n["created_at"], "text": n["text"]}
-                  for n in reversed(s.q("SELECT * FROM notes WHERE project=? ORDER BY id DESC LIMIT 6", (pid,)))],
+        "notes": notes_out,
     }
 
 
@@ -446,7 +468,7 @@ def markdown(w):
     return "\n".join(L) + "\n"
 
 
-def brief(hub, pid, role, viewer=None, provider=None):
+def brief(hub, pid, role, viewer=None, provider=None, *, viewer_verified=False):
     """What a seat that starts clean is told: its role, then the project as the wiki has it. The same facts for
     every account type, shaped for the one that will read it: Claude gets the page whole inside tags, Codex gets
     headed sections with its rules as a list, and the smaller-context types (DeepSeek, Hermes) get the page cut to
@@ -454,7 +476,7 @@ def brief(hub, pid, role, viewer=None, provider=None):
     if role not in ROLES:
         raise ValueError(f"{role} is not a seat ({', '.join(SEATS)})")
     d = ROLES[role]
-    w = wiki(hub, pid, viewer)
+    w = wiki(hub, pid, viewer, viewer_verified=viewer_verified)
     provider = provider or next(n["provider"] for n in w["nodes"] if n["role"] == role)
     title = {n["role"]: n["title"] for n in w["nodes"]}
     others = "; ".join(f"{title.get(r, ROLES[r]['title'])} = "
@@ -477,6 +499,139 @@ def brief(hub, pid, role, viewer=None, provider=None):
     return text if len(text) <= cap else text[:cap] + "\n[cut here: `sb wiki` has the rest]\n"
 
 
+def _brief_contributors(hub, pid):
+    """Collect all agent IDs contributing to `pid`'s wiki/brief (live seats, sessions, notes, memory, decisions)."""
+    s = hub.s
+    ids = set()
+    for a in s.q("SELECT id FROM agents WHERE project=?", (pid,)):
+        if a.get("id"):
+            ids.add(a["id"])
+    for r in s.q("SELECT DISTINCT agent FROM memory_sessions WHERE project=? AND agent IS NOT NULL", (pid,)):
+        ids.add(r["agent"])
+    for r in s.q("SELECT DISTINCT agent FROM notes WHERE project=? AND agent IS NOT NULL", (pid,)):
+        ids.add(r["agent"])
+    for r in s.q("SELECT DISTINCT agent FROM decisions WHERE project=? AND agent IS NOT NULL", (pid,)):
+        ids.add(r["agent"])
+    for aid in ((s.setting("memory_sources", {}) or {}).get(pid) or ()):
+        if aid:
+            ids.add(aid)
+    return sorted(ids)
+
+
+def brief_with_provenance(hub, pid, role, *, viewer=None, provider=None, viewer_verified=False, prefix=""):
+    """Render a seat brief under `_COLLAR_LOCK` alongside its source generation and contributor IDs (F13b)."""
+    with collar._COLLAR_LOCK:
+        gen = collar.generation(hub)
+        body = (prefix or "") + brief(hub, pid, role, viewer=viewer, provider=provider, viewer_verified=viewer_verified)
+        meta = {
+            "project": pid,
+            "role": role,
+            "provider": provider,
+            "viewer": viewer,
+            "viewer_verified": bool(viewer_verified),
+            "prefix": prefix or "",
+            "source_gen": gen,
+            "contributors": _brief_contributors(hub, pid),
+        }
+        return body, meta
+
+
+def parse_brief_meta(m):
+    """Parse `messages.brief_meta` JSON, returning `(meta_dict, valid_bool)` or `(None, True)` if absent."""
+    raw = m.get("brief_meta") if isinstance(m, dict) else None
+    if not raw:
+        return None, True
+    if isinstance(raw, dict):
+        return raw, True
+    try:
+        doc = json.loads(raw)
+        return (doc, True) if isinstance(doc, dict) else (None, False)
+    except (TypeError, ValueError):
+        return None, False
+
+
+def looks_like_legacy_brief(m):
+    """True when message row `m` has NULL `brief_meta` but matches a generated seat brief (F13b)."""
+    if not isinstance(m, dict) or m.get("brief_meta"):
+        return False
+    for key in ("client_idem", "idem"):
+        val = str(m.get(key) or "")
+        if any(tok in val for tok in ("node-brief:", "node-start:", "node-first-brief:")):
+            return True
+    body = str(m.get("body") or "")
+    if "<project_wiki>" in body:
+        return True
+    if ("in the owner's Switchboard." in body
+            and ("`sb wiki` prints the project's live wiki again" in body
+                 or "Other seats:" in body
+                 or "The other seats:" in body)):
+        return True
+    return False
+
+
+def brief_is_stale(hub_or_store, m):
+    """True when `m` is a queued/delivering brief whose recorded `source_gen` no longer matches current collar generation,
+    or a legacy brief lacking `brief_meta` while any collar/generation change is active (F13b)."""
+    meta, ok = parse_brief_meta(m)
+    if not ok:
+        return True
+    if meta is None:
+        if looks_like_legacy_brief(m) and (collar.generation(hub_or_store) > 0 or collar.has_any_active(hub_or_store)):
+            return True
+        return False
+    return collar.generation(hub_or_store) != meta.get("source_gen")
+
+
+def refresh_queued_brief(hub_or_store, m):
+    """Revalidate or reproject a queued brief under `_COLLAR_LOCK` + active `tx()` before delivery (F13b).
+
+    Returns `(ok, updated_msg, err)`. If collar generation changed since enqueue:
+    - When a full `hub` is available, re-renders the brief under current redaction and updates `messages.body`
+      and `brief_meta.source_gen` atomically in SQLite.
+    - When no `hub` is available (or reprojection fails), or for a legacy brief lacking `brief_meta` when
+      collars/generations are active, fails closed (`ok=False`) so stale text is held.
+    """
+    meta, valid = parse_brief_meta(m)
+    if not valid:
+        return False, m, "queued brief has malformed source provenance"
+    if meta is None:
+        if looks_like_legacy_brief(m) and (collar.generation(hub_or_store) > 0 or collar.has_any_active(hub_or_store)):
+            return False, m, "legacy queued brief lacks source provenance after collar change"
+        return True, m, None
+    cur_gen = collar.generation(hub_or_store)
+    if cur_gen == meta.get("source_gen"):
+        return True, m, None
+    if not hasattr(hub_or_store, "project_agents"):
+        return False, m, "queued brief stale after collar change; reprojection required"
+    # V6-S2-02: bind project, viewer, viewer_verified, and provider strictly from destination agent's DB row
+    # (never trust caller-supplied values inside brief_meta).
+    dest = hub_or_store.s.agent(m.get("to_agent"))
+    if not dest or dest.get("gone") or not dest.get("project"):
+        return False, m, "queued brief stale after collar change; destination agent unavailable"
+    pid = dest["project"]
+    role = meta.get("role")
+    if role not in ROLES or not hub_or_store.s.project(pid):
+        return False, m, "queued brief stale after collar change; project or role unavailable"
+    dest_prov = "deepseek" if dest["provider"] == "hermes" and "deepseek" in (dest.get("model") or "") else dest["provider"]
+    try:
+        fresh_body, fresh_meta = brief_with_provenance(
+            hub_or_store, pid, role,
+            viewer=dest["id"],
+            provider=dest_prov,
+            viewer_verified=True,
+            prefix=meta.get("prefix") or "",
+        )
+    except Exception as e:
+        return False, m, f"queued brief reprojection failed: {e}"
+    fresh_json = json.dumps(fresh_meta, sort_keys=True)
+    hub_or_store.s.db.execute(
+        "UPDATE messages SET body=?, brief_meta=? WHERE id=? AND state='queued'",
+        (fresh_body, fresh_json, m["id"]),
+    )
+    updated = dict(m, body=fresh_body, brief_meta=fresh_json)
+    return True, updated, None
+
+
 def pickup(hub, pid, role, by="owner"):
     """The owner picks a seat back up. Used in the last INHERIT_HOURS: its agent and session as they are. Older:
     the same agent with its conversation cleared (Claude) and the brief. Empty: a new agent on the seat's account
@@ -495,19 +650,27 @@ def pickup(hub, pid, role, by="owner"):
         cleared = a["provider"] == "claude" and bool(a.get("last_activity"))  # a seat that never ran has nothing to clear
         if cleared:  # typed into its terminal; the hub follows the new session and outlines the old one
             hub.s.enqueue(a["id"], "/clear", frm=by, idem=f"node-clear:{a['id']}:{stamp}")
-        text = brief(hub, pid, role, provider=prov)
-        if not cleared:
-            text = ("Your earlier conversation on this project is more than "
-                    f"{INHERIT_HOURS} hours old: treat what follows as the current state.\n\n" + text)
-        hub.s.enqueue(a["id"], text, frm=by, idem=f"node-brief:{a['id']}:{stamp}")
+        prefix = "" if cleared else (
+            "Your earlier conversation on this project is more than "
+            f"{INHERIT_HOURS} hours old: treat what follows as the current state.\n\n"
+        )
+        with collar._COLLAR_LOCK:
+            text, bmeta = brief_with_provenance(
+                hub, pid, role, viewer=a["id"], provider=prov, viewer_verified=True, prefix=prefix,
+            )
+            hub.s.enqueue(a["id"], text, frm=by, idem=f"node-brief:{a['id']}:{stamp}", brief_meta=bmeta)
         return {"project": pid, "role": role, "agent": a["id"], "action": "cleared" if cleared else "rebriefed"}
     prov, model, acct = place(hub, role, seat["provider"], seat["model"])
     if not acct:
         raise ValueError(f"no account of any type has room for the {seat['title']} seat right now")
-    made = hub.create_agent({"provider": PROVIDERS[prov]["cli"], "project": pid, "title": seat_title(role, model),
-                             "id": f"{pid}-{role}", "model": model, "account": acct, "permission_mode": "auto",
-                             "prompt": brief(hub, pid, role, provider=prov), "from": by,
-                             "idem": f"node-start:{pid}:{role}:{stamp}"})
+    with collar._COLLAR_LOCK:
+        start_prompt, start_meta = brief_with_provenance(
+            hub, pid, role, viewer=None, provider=prov, viewer_verified=False,
+        )
+        made = hub.create_agent({"provider": PROVIDERS[prov]["cli"], "project": pid, "title": seat_title(role, model),
+                                 "id": f"{pid}-{role}", "model": model, "account": acct, "permission_mode": "auto",
+                                 "prompt": start_prompt, "brief_meta": start_meta, "from": by,
+                                 "idem": f"node-start:{pid}:{role}:{stamp}"})
     set_seat(hub, pid, role, {"agent": made["id"]})
     return {"project": pid, "role": role, "agent": made["id"], "action": "started", "provider": prov, "model": model,
             "account": acct, "moved": prov != seat["provider"]}
@@ -570,8 +733,16 @@ def brief_if_new(hub, agent, by="owner"):
     if not role:
         return False
     prov = "deepseek" if agent["provider"] == "hermes" and "deepseek" in (agent.get("model") or "") else agent["provider"]
-    _, dup = hub.s.enqueue(agent["id"], brief(hub, agent["project"], role, provider=prov), frm=by,
-                           idem=f"node-first-brief:{agent['id']}")
+    with collar._COLLAR_LOCK:
+        text, bmeta = brief_with_provenance(
+            hub, agent["project"], role, viewer=agent["id"], provider=prov, viewer_verified=True,
+        )
+        _, dup = hub.s.enqueue(
+            agent["id"],
+            text,
+            frm=by, idem=f"node-first-brief:{agent['id']}",
+            brief_meta=bmeta,
+        )
     return not dup
 
 

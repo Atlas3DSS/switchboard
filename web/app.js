@@ -3112,6 +3112,53 @@ const INBOX = makeInbox();
 const ASK_MODAL = makeAskModal();
 const HALT = haltBanner();
 $('#stale-banner').after(HALT.el);  // the HALT banner sits under the stale-code banner, above the page
+let ownerAuthBar = null;
+function showOwnerAuth(msg) {
+  if (!ownerAuthBar) {
+    const inp = h('input', { type: 'password', placeholder: 'Owner token (~/.local/state/switchboard/owner.token)', style: 'min-width:280px;padding:4px 8px;margin:0 8px' });
+    const btn = h('button', { type: 'submit', class: 'btn', text: 'Sign in' });
+    const err = h('span', { style: 'margin-left:8px;color:#f66' });
+    const form = h('form', {
+      style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap',
+      onsubmit: async (ev) => {
+        ev.preventDefault();
+        const tok = inp.value.trim();
+        if (!tok) return;
+        btn.disabled = true; setText(err, '');
+        try {
+          await api('POST', '/auth', { token: tok });
+          inp.value = '';
+          ownerAuthBar.hidden = true;
+          tick();
+        } catch (e) { setText(err, e.message || 'Sign-in failed'); }
+        finally { btn.disabled = false; }
+      },
+    }, h('span', { text: 'Owner authentication required:' }), inp, btn, err);
+    ownerAuthBar = h('div', { id: 'owner-auth-bar', style: 'padding:8px 12px;background:#221c14;border-bottom:1px solid #642;color:#f5e6c8' }, form);
+    ownerAuthBar._err = err;
+    HALT.el.after(ownerAuthBar);
+  }
+  if (msg) setText(ownerAuthBar._err, msg);
+  ownerAuthBar.hidden = false;
+}
+async function bootstrapOwnerToken() {
+  const sp = new URLSearchParams(location.search);
+  let tok = sp.get('token');
+  if (tok) {
+    sp.delete('token');
+    const qs = sp.toString();
+    history.replaceState(null, '', location.pathname + (qs ? '?' + qs : '') + location.hash);
+  } else {
+    const m = /^#token=([^&/]+)/.exec(location.hash || '');
+    if (m) {
+      tok = decodeURIComponent(m[1]);
+      history.replaceState(null, '', location.pathname + location.search + '#/');
+    }
+  }
+  if (tok) {
+    try { await api('POST', '/auth', { token: tok }); } catch (e) { showOwnerAuth(e.message || 'Invalid owner token'); }
+  }
+}
 async function tick() {
   clearTimeout(tickTimer);
   if (ticking) { tickTimer = setTimeout(tick, 300); return; }
@@ -3123,6 +3170,7 @@ async function tick() {
       location.href = '/gate/?next=' + encodeURIComponent(location.pathname + location.search + location.hash);
     }
     if (resp.status === 304 && S.ov) {
+      if (ownerAuthBar) ownerAuthBar.hidden = true;
       setOnline(true);
       ovSameTicks += 1;
       if (ovSameTicks >= 10) {  // refresh relative "X m ago" timestamps every ~30s while state is idle
@@ -3134,7 +3182,13 @@ async function tick() {
     const txt = await resp.text();
     let ov = null;
     try { ov = txt ? JSON.parse(txt) : null; } catch (e) { /* non-JSON */ }
+    if ((resp.status === 403 || resp.status === 409) && ov && /authenticate/i.test(ov.error || '')) {
+      showOwnerAuth(ov.error);
+      setOnline(true);
+      return;
+    }
     if (!resp.ok || !ov) throw new Error((ov && ov.error) || `HTTP ${resp.status}`);
+    if (ownerAuthBar) ownerAuthBar.hidden = true;
     ovEtag = resp.headers.get('ETag') || null;
     ovSameTicks = 0;
     S.ov = ov;
@@ -3215,5 +3269,5 @@ if (window.AtlasOmni) {
 }
 window.addEventListener('hashchange', route);
 route();
-tick();
+bootstrapOwnerToken().finally(() => tick());
 makeInbox();

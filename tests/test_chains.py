@@ -32,7 +32,7 @@ def _seed_gpu_node(hub, free_count=2, busy_count=1):
             "vram_used_mib": 18000 if busy else 300, "procs": [{"pid": 999, "vram_mib": 17700}] if busy else [],
         })
         cards.append({
-            "uuid": uuid, "label": f"v100-{i}", "host": "v100", "fresh": True,
+            "uuid": uuid, "label": f"v100-{i}", "host": "compute-host-1", "fresh": True,
             "total_mib": 32768, "used_mib": 18000 if busy else 300,
             "held_mib": 18000 if busy else 0, "free_mib": 14768 if busy else 32468,
         })
@@ -46,7 +46,7 @@ class ChainTests(unittest.TestCase):
         self.dir = tempfile.mkdtemp(dir=TMP)
         self.hosts_cfg = {
             "hosts": [
-                {"name": "gpu-node", "ssh": "v100", "desktop": False, "order": 1, "reserve": {"cores": 1, "ram_gib": 16}, "labels": []},
+                {"name": "gpu-node", "ssh": "compute-host-1", "desktop": False, "order": 1, "reserve": {"cores": 1, "ram_gib": 16}, "labels": []},
                 {"name": "local-box", "ssh": None, "desktop": True, "order": 2, "reserve": {"cores": 1, "ram_gib": 8}, "labels": []},
                 {"name": "win-node", "ssh": "win-node-wsl", "desktop": False, "order": 3, "reserve": {"cores": 1, "ram_gib": 16}, "labels": []},
             ],

@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 
-from . import discovery, nodes, quota, terminals
+from . import collar, discovery, nodes, quota, terminals
 from .store import STATE, now
 
 RATE_LIMIT_RX = re.compile(
@@ -33,6 +33,10 @@ AUTH_EXPIRED_RX = re.compile(
     r"failed to authenticate|this login reached its time limit|oauth[^\n]*expired|token[^\n]*expired|"
     r"authentication[_ ]error|invalid[_ ]grant|not logged in|please log in|re-?authenticate|"
     r"unauthorized|\bhttp 401\b",
+    re.I,
+)
+SPILLABLE_REFUSAL_RX = re.compile(
+    r"cyber_policy|flagged for possible cybersecurity risk",
     re.I,
 )
 AUTH_QUARANTINE_S = 1800  # 30m quarantine on expired OAuth/auth so spawns & sweeps spill cleanly to healthy accounts
@@ -290,6 +294,16 @@ def _exec_cli_task(provider, account, prompt, *, cwd=None, model=None, timeout_s
     return proc.returncode, out or "", err or ""
 
 
+def _clip_error(text, limit=400):
+    """Clip CLI error text while preserving the tail so long startup banners never hide the real failure reason."""
+    s = (text or "").strip()
+    if len(s) <= limit:
+        return s
+    head = max(40, limit // 4)
+    tail = max(40, limit - head - 5)
+    return s[:head].rstrip() + " ... " + s[-tail:].lstrip()
+
+
 def run_ephemeral_task(hub, task, *, governor=None, runner_fn=None, cancel_ev=None,
                        default_providers=("antigravity",), default_model=None, default_models=None,
                        default_cwd=None, default_timeout_s=600, max_per_account=quota.DEFAULT_MAX_PER_ACCOUNT,
@@ -318,6 +332,7 @@ def run_ephemeral_task(hub, task, *, governor=None, runner_fn=None, cancel_ev=No
     base_exclude = [str(x).strip() for x in (list(exclude or []) + list(task.get("exclude") or [])) if str(x).strip()]
     rate_limited = []
     auth_failed = []
+    refused_providers = []
     attempts = 0
     t0 = time.monotonic()
     last_err = ""
@@ -330,8 +345,11 @@ def run_ephemeral_task(hub, task, *, governor=None, runner_fn=None, cancel_ev=No
         if cancel_ev is not None and cancel_ev.is_set():
             last_err = "cancelled"
             break
+        eligible_provs = [p for p in provs if p not in refused_providers]
+        if not eligible_provs:
+            break
         lres = gov.lease(
-            hub, providers=provs, count=1, max_per_account=max_per_account,
+            hub, providers=eligible_provs, count=1, max_per_account=max_per_account,
             ttl_s=min(quota.MAX_LEASE_TTL_S, timeout_s + 120),
             exclude=base_exclude + rate_limited + auth_failed, holder=holder,
             usage_override=usage_override, accounts_override=accounts_override,
@@ -347,6 +365,7 @@ def run_ephemeral_task(hub, task, *, governor=None, runner_fn=None, cancel_ev=No
                 "exit_code": exit_code, "out_path": out_path, "out_sha256": None, "bytes": 0,
                 "duration_s": round(time.monotonic() - t0, 2), "attempts": attempts,
                 "rate_limited_accounts": rate_limited, "auth_failed_accounts": auth_failed,
+                "refused_providers": refused_providers,
                 "backoff_seconds": lres.get("backoff_seconds", 0),
                 "error": last_err, "ts": now(),
             }
@@ -368,23 +387,30 @@ def run_ephemeral_task(hub, task, *, governor=None, runner_fn=None, cancel_ev=No
                 quarantined = True
                 rate_limited.append(chosen_acct)
                 gov.report_429(
-                    hub, account=chosen_acct, lease_id=lid, providers=provs,
+                    hub, account=chosen_acct, lease_id=lid, providers=eligible_provs,
                     reason=f"task {tid}: HTTP 429 / rate limit",
                     usage_override=usage_override, accounts_override=accounts_override,
                 )
-                last_err = f"429 on {chosen_acct}: {combined_err.strip()[:240]}"
+                last_err = f"429 on {chosen_acct}: {_clip_error(combined_err, 240)}"
                 continue
             if exit_code != 0 and AUTH_EXPIRED_RX.search(combined_err):
                 quarantined = True
                 auth_failed.append(chosen_acct)
                 gov.report_429(
-                    hub, account=chosen_acct, lease_id=lid, providers=provs,
+                    hub, account=chosen_acct, lease_id=lid, providers=eligible_provs,
                     retry_after_s=AUTH_QUARANTINE_S,
                     reason=f"task {tid}: auth/OAuth expired — needs re-login",
                     usage_override=usage_override, accounts_override=accounts_override,
                 )
-                last_err = f"auth expired on {chosen_acct}: {combined_err.strip()[:240]}"
+                last_err = f"auth expired on {chosen_acct}: {_clip_error(combined_err, 240)}"
                 continue
+            if exit_code != 0 and SPILLABLE_REFUSAL_RX.search(combined_err):
+                if chosen_prov not in refused_providers:
+                    refused_providers.append(chosen_prov)
+                last_err = f"policy refusal on {chosen_prov} ({chosen_acct}): {_clip_error(combined_err, 240)}"
+                if any(p not in refused_providers for p in provs):
+                    continue
+                break
             if exit_code == 0 and stdout_txt is not None:
                 data = stdout_txt.encode("utf-8")
                 sha = hashlib.sha256(data).hexdigest()
@@ -397,12 +423,13 @@ def run_ephemeral_task(hub, task, *, governor=None, runner_fn=None, cancel_ev=No
                     "exit_code": 0, "out_path": written_path, "out_sha256": sha, "bytes": len(data),
                     "duration_s": round(time.monotonic() - t0, 2), "attempts": attempts,
                     "rate_limited_accounts": rate_limited, "auth_failed_accounts": auth_failed,
+                    "refused_providers": refused_providers,
                     "error": None, "ts": now(),
                 }
                 if written_path:
                     _atomic_write_bytes(receipt_path_for(written_path), json.dumps(rec, indent=2).encode("utf-8"))
                 return rec
-            last_err = (stderr_txt or stdout_txt or f"exit {exit_code}").strip()[:400]
+            last_err = _clip_error(stderr_txt or stdout_txt or f"exit {exit_code}", 400)
             break
         finally:
             if not quarantined:
@@ -414,6 +441,7 @@ def run_ephemeral_task(hub, task, *, governor=None, runner_fn=None, cancel_ev=No
         "exit_code": exit_code, "out_path": out_path, "out_sha256": None, "bytes": 0,
         "duration_s": round(time.monotonic() - t0, 2), "attempts": attempts,
         "rate_limited_accounts": rate_limited, "auth_failed_accounts": auth_failed,
+        "refused_providers": refused_providers,
         "error": last_err or "failed", "ts": now(),
     }
     if out_path:
@@ -430,6 +458,10 @@ def spawn_agent(hub, b, *, actor="owner", governor=None, runner_fn=None,
     - launches a real Switchboard-managed interactive agent pane (default), or
     - runs an ephemeral headless process writing atomic output + receipt (when `out` is specified)."""
     gov = governor or quota.GOVERNOR
+    collar.check_egress(
+        hub, actor, "spawn",
+        byte_len=len(str(b.get("task") or b.get("prompt") or b.get("title") or "").encode("utf-8")),
+    )
     pid = hub.context_scope(actor, b.get("project"))
     provs = quota.parse_providers(providers=b.get("providers"), provider=b.get("provider") or "antigravity")
     max_per = int(b.get("max_per_account") or quota.DEFAULT_MAX_PER_ACCOUNT)
@@ -559,6 +591,10 @@ class SweepManager:
         }
 
     def start(self, hub, b, *, actor="owner", runner_fn=None, usage_override=None, accounts_override=None):
+        collar.check_egress(
+            hub, actor, "sweep",
+            byte_len=len(json.dumps(b, default=str).encode("utf-8")),
+        )
         pid = hub.context_scope(actor, b.get("project"))
         raw_tasks = b.get("tasks")
         if not raw_tasks and b.get("manifest"):
@@ -716,28 +752,117 @@ class SweepManager:
         with self._lock:
             return self._public(sw)
 
+    def _reconcile_doc(self, doc, path=None, *, raise_on_write_error=False):
+        """Transition an orphaned on-disk `state='running'` sweep (not in live `_sweeps`) to terminal state."""
+        if not isinstance(doc, dict) or doc.get("state") != "running":
+            return doc
+        raw_tasks = doc.get("tasks") if isinstance(doc.get("tasks"), list) else []
+        tasks = [t for t in raw_tasks if isinstance(t, dict)]
+        for t in tasks:
+            if t.get("status") not in ("pending", "running"):
+                continue
+            prev = valid_checkpoint(t.get("out"))
+            if prev:
+                t.update(
+                    status="done",
+                    account=prev.get("account") or t.get("account"),
+                    provider=prev.get("provider") or t.get("provider"),
+                    exit_code=0,
+                    out_sha256=prev.get("out_sha256"),
+                    error=None,
+                )
+            else:
+                t["status"] = "interrupted"
+                if not t.get("error"):
+                    t["error"] = "interrupted by hub restart (sweep driver detached)"
+        counts = {"pending": 0, "running": 0, "done": 0, "skipped_checkpoint": 0, "failed": 0, "cancelled": 0}
+        by_acct = {}
+        for t in tasks:
+            st = t.get("status") or "pending"
+            counts[st] = counts.get(st, 0) + 1
+            acct = t.get("account")
+            if acct:
+                by_acct[acct] = by_acct.get(acct, 0) + 1
+        doc["counts"] = counts
+        doc["by_account"] = by_acct
+        doc["state"] = "done" if tasks and all(t.get("status") in ("done", "skipped_checkpoint") for t in tasks) else "interrupted"
+        doc["finished_at"] = doc.get("finished_at") or now()
+        if path:
+            try:
+                _atomic_write_bytes(path, json.dumps(doc, indent=2).encode("utf-8"), mode=0o600)
+            except OSError:
+                if raise_on_write_error:
+                    raise
+        return doc
+
+    def reconcile_orphaned(self):
+        """Reconcile any on-disk sweeps still marked `running` that have no live driver in `_sweeps`."""
+        fixed = []
+        sdir = sweeps_dir()
+        try:
+            names = sorted(os.listdir(sdir))
+        except OSError:
+            return fixed
+        for fn in names:
+            if not fn.endswith(".json"):
+                continue
+            p = os.path.join(sdir, fn)
+            with self._lock:
+                try:
+                    with open(p, "r", encoding="utf-8") as f:
+                        doc = json.load(f)
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(doc, dict):
+                    continue
+                sid = doc.get("id")
+                if doc.get("state") == "running" and sid and sid not in self._sweeps:
+                    try:
+                        self._reconcile_doc(doc, p, raise_on_write_error=True)
+                    except OSError:
+                        continue
+                    fixed.append(sid)
+        return fixed
+
     def get(self, sweep_id):
+        p = os.path.join(sweeps_dir(), f"{sweep_id}.json")
         with self._lock:
             sw = self._sweeps.get(sweep_id)
             if sw:
                 return self._public(sw)
-        p = os.path.join(sweeps_dir(), f"{sweep_id}.json")
-        if os.path.isfile(p):
-            try:
-                return json.loads(open(p, "r", encoding="utf-8").read())
-            except (OSError, ValueError):
-                pass
+            if os.path.isfile(p):
+                try:
+                    with open(p, "r", encoding="utf-8") as f:
+                        doc = json.load(f)
+                    if not isinstance(doc, dict):
+                        raise ValueError("sweep document is not a JSON object")
+                    if doc.get("state") == "running":
+                        doc = self._reconcile_doc(doc, p)
+                    return doc
+                except (OSError, ValueError):
+                    pass
         raise LookupError(f"sweep {sweep_id!r} not found")
 
     def list_sweeps(self, project=None, limit=30):
         out = {}
-        for fn in sorted(os.listdir(sweeps_dir()), reverse=True)[:limit * 2]:
+        sdir = sweeps_dir()
+        for fn in sorted(os.listdir(sdir), reverse=True)[:limit * 2]:
             if not fn.endswith(".json"):
                 continue
+            p = os.path.join(sdir, fn)
             try:
-                doc = json.loads(open(os.path.join(sweeps_dir(), fn), "r", encoding="utf-8").read())
+                with self._lock:
+                    with open(p, "r", encoding="utf-8") as f:
+                        doc = json.load(f)
+                    if not isinstance(doc, dict):
+                        continue
+                    sid = doc.get("id")
+                    if not sid:
+                        continue
+                    if doc.get("state") == "running" and sid not in self._sweeps:
+                        doc = self._reconcile_doc(doc, p)
                 if not project or doc.get("project") == project:
-                    out[doc["id"]] = {k: v for k, v in doc.items() if k != "tasks"}
+                    out[sid] = {k: v for k, v in doc.items() if k != "tasks"}
             except (OSError, ValueError):
                 continue
         with self._lock:
@@ -748,12 +873,24 @@ class SweepManager:
         return sorted(out.values(), key=lambda x: x.get("created_at") or "", reverse=True)[:limit]
 
     def cancel(self, sweep_id):
+        p = os.path.join(sweeps_dir(), f"{sweep_id}.json")
         with self._lock:
             sw = self._sweeps.get(sweep_id)
-            if not sw:
-                raise LookupError(f"active sweep {sweep_id!r} not found")
-            sw["_cancel"].set()
-            return self._public(sw)
+            if sw:
+                sw["_cancel"].set()
+                return self._public(sw)
+            if os.path.isfile(p):
+                try:
+                    with open(p, "r", encoding="utf-8") as f:
+                        doc = json.load(f)
+                    if not isinstance(doc, dict):
+                        raise ValueError("sweep document is not a JSON object")
+                    if doc.get("state") == "running":
+                        return self._reconcile_doc(doc, p)
+                    return doc
+                except (OSError, ValueError):
+                    pass
+        raise LookupError(f"active sweep {sweep_id!r} not found")
 
     def has_running(self, project=None):
         with self._lock:

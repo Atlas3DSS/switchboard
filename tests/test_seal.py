@@ -1,9 +1,12 @@
 """Unit tests for switchboard/seal.py (Break-Glass Browser / Egress Seal + SHA-256 hash-chained audit log)."""
+import hashlib
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 from switchboard import barrier, seal
@@ -108,6 +111,30 @@ class SealTests(unittest.TestCase):
         for ep in ("/api/seal/arm", "/api/seal/break", "/api/seal/disarm", "/api/seal/witness"):
             self.assertFalse(barrier.agent_may("POST", ep, project="alpha"), ep)
             self.assertTrue(barrier.agent_may("POST", ep, project="switchboard"), ep)
+
+    def test_default_allowlist_digest_matches_status_and_concurrent_witness_keeps_exact_count(self):
+        armed = seal.arm(self.store, run_probe=False)
+        ev = armed["event"]
+        st = seal.status(self.store)
+        canon_ev = hashlib.sha256(json.dumps(ev["allowlist"], sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+        canon_st = hashlib.sha256(json.dumps(st["allowlist"], sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+        self.assertEqual(canon_ev, ev["allowlist_sha256"])
+        self.assertEqual(canon_st, st["allowlist_sha256"])
+
+        sid = ev["seal_id"]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for batch in range(6):
+                gate = threading.Barrier(4)
+
+                def obs(src):
+                    gate.wait(timeout=5)
+                    return seal.witness(self.store, source=src)
+
+                res = [f.result(timeout=10) for f in [pool.submit(obs, f"src-{i}") for i in range(4)]]
+                self.assertTrue(all(r["ok"] for r in res))
+                expected = 4 * (batch + 1)
+                self.assertEqual(seal.status(self.store)["witness_count"], expected)
+                self.assertEqual(seal.receipt(self.store, sid)["witness_samples"], expected)
 
 
 if __name__ == "__main__":

@@ -11,10 +11,13 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 
 from .store import STATE, epoch, iso_from_epoch, now
+
+_SEAL_LOCK = threading.RLock()
 
 SETTING_KEY = "blind_seal"
 GENESIS_HASH = "0" * 64
@@ -36,8 +39,10 @@ OUT_OF_SCOPE_VECTORS = [
 
 
 def default_allowlist():
-    origins = [f"http://{h}:{p}" for p in DEFAULT_PORTS for h in ("127.0.0.1", "localhost")]
-    return {"origins": origins, "ports": list(DEFAULT_PORTS), "hosts": list(DEFAULT_HOSTS)}
+    ports = sorted(set(DEFAULT_PORTS) | {8802})
+    hosts = sorted({str(h).strip().lower() for h in DEFAULT_HOSTS if str(h).strip()} | {"127.0.0.1", "localhost"})
+    origins = sorted({f"http://{h}:{p}" for p in ports for h in ("127.0.0.1", "localhost")})
+    return {"origins": origins, "ports": ports, "hosts": hosts}
 
 
 def _normalize_allowlist(raw):
@@ -240,42 +245,43 @@ def arm(store, *, ttl_s=None, ttl_minutes=None, allowlist=None, note="", reason=
     t0 = time.time()
     t1 = t0 + ttl
     note_txt = (note or reason or "").strip()[:300]
-    st = {
-        "state": "armed",
-        "active": True,
-        "seal_id": sid,
-        "armed_at": iso_from_epoch(t0),
-        "expires_at": iso_from_epoch(t1),
-        "armed_by": actor or "owner",
-        "note": note_txt,
-        "allowlist": al,
-        "allowlist_sha256": ahash,
-        "enforcement_tier": "browser_policy_plus_os_witness",
-        "expected_policy_sha256": policy_sha256 or None,
-        "expected_ruleset_sha256": ruleset_sha256 or None,
-        "expected_main_pid": None,
-        "witness_count": 0,
-        "mismatch_count": 0,
-        "last_witness": None,
-        "last_witness_at": None,
-        "tamper_detected": False,
-        "broken_at": None,
-        "broken_reason": None,
-        "certifies_zero_unknowns": False,
-    }
-    store.set_setting(SETTING_KEY, st)
-    ent = _append(store, "SEAL_ARMED", {
-        "seal_id": sid,
-        "actor": st["armed_by"],
-        "t0": st["armed_at"],
-        "t1": st["expires_at"],
-        "note": note_txt,
-        "allowlist": al,
-        "allowlist_sha256": ahash,
-        "enforcement_tier": st["enforcement_tier"],
-        "expected_policy_sha256": st["expected_policy_sha256"],
-        "expected_ruleset_sha256": st["expected_ruleset_sha256"],
-    })
+    with _SEAL_LOCK:
+        st = {
+            "state": "armed",
+            "active": True,
+            "seal_id": sid,
+            "armed_at": iso_from_epoch(t0),
+            "expires_at": iso_from_epoch(t1),
+            "armed_by": actor or "owner",
+            "note": note_txt,
+            "allowlist": al,
+            "allowlist_sha256": ahash,
+            "enforcement_tier": "browser_policy_plus_os_witness",
+            "expected_policy_sha256": policy_sha256 or None,
+            "expected_ruleset_sha256": ruleset_sha256 or None,
+            "expected_main_pid": None,
+            "witness_count": 0,
+            "mismatch_count": 0,
+            "last_witness": None,
+            "last_witness_at": None,
+            "tamper_detected": False,
+            "broken_at": None,
+            "broken_reason": None,
+            "certifies_zero_unknowns": False,
+        }
+        store.set_setting(SETTING_KEY, st)
+        ent = _append(store, "SEAL_ARMED", {
+            "seal_id": sid,
+            "actor": st["armed_by"],
+            "t0": st["armed_at"],
+            "t1": st["expires_at"],
+            "note": note_txt,
+            "allowlist": al,
+            "allowlist_sha256": ahash,
+            "enforcement_tier": st["enforcement_tier"],
+            "expected_policy_sha256": st["expected_policy_sha256"],
+            "expected_ruleset_sha256": st["expected_ruleset_sha256"],
+        })
     if run_probe:
         run_witness_probe(store, source="arm-baseline")
     return {"ok": True, "event": ent, "status": status(store)}
@@ -283,50 +289,52 @@ def arm(store, *, ttl_s=None, ttl_minutes=None, allowlist=None, note="", reason=
 
 def break_glass(store, *, reason="owner clicked break-glass button", actor="owner",
                 source="interstitial", blocked_url=""):
-    st = _state(store)
-    sid = st.get("seal_id") or "none"
-    was_active = st.get("state") == "armed" or bool(st.get("active"))
-    ts = now()
-    st["state"] = "broken"
-    st["active"] = False
-    st["broken_at"] = ts
-    st["broken_reason"] = (reason or "break-glass")[:300]
-    store.set_setting(SETTING_KEY, st)
-    ent = _append(store, "SEAL_BROKEN", {
-        "seal_id": sid,
-        "was_active": was_active,
-        "actor": actor or "owner",
-        "source": (source or "interstitial")[:80],
-        "reason": st["broken_reason"],
-        "blocked_url": (blocked_url or "")[:300],
-        "witness_count": int(st.get("witness_count") or 0),
-        "mismatch_count": int(st.get("mismatch_count") or 0),
-    })
+    with _SEAL_LOCK:
+        st = _state(store)
+        sid = st.get("seal_id") or "none"
+        was_active = st.get("state") == "armed" or bool(st.get("active"))
+        ts = now()
+        st["state"] = "broken"
+        st["active"] = False
+        st["broken_at"] = ts
+        st["broken_reason"] = (reason or "break-glass")[:300]
+        store.set_setting(SETTING_KEY, st)
+        ent = _append(store, "SEAL_BROKEN", {
+            "seal_id": sid,
+            "was_active": was_active,
+            "actor": actor or "owner",
+            "source": (source or "interstitial")[:80],
+            "reason": st["broken_reason"],
+            "blocked_url": (blocked_url or "")[:300],
+            "witness_count": int(st.get("witness_count") or 0),
+            "mismatch_count": int(st.get("mismatch_count") or 0),
+        })
     return {"ok": True, "event": ent, "status": status(store)}
 
 
 def disarm(store, *, reason="blind window completed", actor="owner", run_probe=True):
-    st = _state(store)
-    if run_probe and (st.get("state") == "armed" or st.get("active")):
+    st_pre = _state(store)
+    if run_probe and (st_pre.get("state") == "armed" or st_pre.get("active")):
         run_witness_probe(store, source="disarm-final")
+    with _SEAL_LOCK:
         st = _state(store)
-    sid = st.get("seal_id") or "none"
-    was_active = st.get("state") == "armed" or bool(st.get("active"))
-    mismatches = int(st.get("mismatch_count") or 0)
-    intact = was_active and not st.get("tamper_detected") and mismatches == 0 and not st.get("broken_at")
-    st["state"] = "idle"
-    st["active"] = False
-    store.set_setting(SETTING_KEY, st)
-    ent = _append(store, "SEAL_RELEASED", {
-        "seal_id": sid,
-        "was_active": was_active,
-        "actor": actor or "owner",
-        "reason": (reason or "blind window completed")[:300],
-        "intact": intact,
-        "witness_count": int(st.get("witness_count") or 0),
-        "mismatch_count": mismatches,
-        "tamper_detected": bool(st.get("tamper_detected")),
-    })
+        sid = st.get("seal_id") or "none"
+        was_active = st.get("state") == "armed" or bool(st.get("active"))
+        mismatches = int(st.get("mismatch_count") or 0)
+        intact = was_active and not st.get("tamper_detected") and mismatches == 0 and not st.get("broken_at")
+        st["state"] = "idle"
+        st["active"] = False
+        store.set_setting(SETTING_KEY, st)
+        ent = _append(store, "SEAL_RELEASED", {
+            "seal_id": sid,
+            "was_active": was_active,
+            "actor": actor or "owner",
+            "reason": (reason or "blind window completed")[:300],
+            "intact": intact,
+            "witness_count": int(st.get("witness_count") or 0),
+            "mismatch_count": mismatches,
+            "tamper_detected": bool(st.get("tamper_detected")),
+        })
     return {"ok": True, "intact": intact, "event": ent, "status": status(store)}
 
 
@@ -337,82 +345,84 @@ release = disarm
 def witness(store, *, policy_sha256=None, ruleset_sha256=None, unsealed_browsers=None,
             non_allowlisted_sockets=None, main_pid=None, mismatches_extra=None, source="witness"):
     """Record a periodic witness check; mismatches against expected hashes or rogue processes append SEAL_TAMPER_DETECTED."""
-    st = _state(store)
-    if not (st.get("state") == "armed" or st.get("active")):
-        return {"ok": True, "active": False, "tamper": False, "event": None}
-    mismatches = [str(m) for m in (mismatches_extra or []) if str(m).strip()]
-    if policy_sha256:
-        if not st.get("expected_policy_sha256"):
-            st["expected_policy_sha256"] = policy_sha256
-        elif st["expected_policy_sha256"] != policy_sha256:
-            mismatches.append(f"policy_sha256 changed ({st['expected_policy_sha256'][:12]} -> {policy_sha256[:12]})")
-    if ruleset_sha256:
-        if not st.get("expected_ruleset_sha256"):
-            st["expected_ruleset_sha256"] = ruleset_sha256
-        elif st["expected_ruleset_sha256"] != ruleset_sha256:
-            mismatches.append(f"ruleset_sha256 changed ({st['expected_ruleset_sha256'][:12]} -> {ruleset_sha256[:12]})")
-    if main_pid is not None:
-        if st.get("expected_main_pid") is None:
-            st["expected_main_pid"] = int(main_pid)
-        elif int(st["expected_main_pid"]) != int(main_pid):
-            mismatches.append(f"browser main_pid changed ({st['expected_main_pid']} -> {int(main_pid)})")
-    rogue = [str(x) for x in (unsealed_browsers or []) if str(x).strip()]
-    if rogue:
-        mismatches.append("unsealed browsers: " + ", ".join(rogue[:8]))
-    bad_socks = [str(x) for x in (non_allowlisted_sockets or []) if str(x).strip()]
-    if bad_socks:
-        mismatches.append("non-allowlisted sockets: " + ", ".join(bad_socks[:8]))
-    st["witness_count"] = int(st.get("witness_count") or 0) + 1
-    st["last_witness_at"] = now()
-    if mismatches:
-        st["tamper_detected"] = True
-        st["mismatch_count"] = int(st.get("mismatch_count") or 0) + 1
-    obs = {
-        "ts": st["last_witness_at"],
-        "source": (source or "witness")[:80],
-        "policy_sha256": policy_sha256,
-        "ruleset_sha256": ruleset_sha256,
-        "main_pid": main_pid,
-        "unsealed_browsers": rogue[:8],
-        "non_allowlisted_sockets": bad_socks[:8],
-        "mismatches": mismatches,
-        "ok": not mismatches,
-    }
-    st["last_witness"] = obs
-    store.set_setting(SETTING_KEY, st)
-    ev_kind = "SEAL_TAMPER_DETECTED" if mismatches else "SEAL_WITNESS"
-    ent = _append(store, ev_kind, {
-        "seal_id": st.get("seal_id"),
-        "source": obs["source"],
-        "policy_sha256": policy_sha256,
-        "ruleset_sha256": ruleset_sha256,
-        "main_pid": main_pid,
-        "unsealed_browsers": rogue[:8],
-        "non_allowlisted_sockets": bad_socks[:8],
-        "mismatches": mismatches,
-        "witness_count": st["witness_count"],
-    })
+    with _SEAL_LOCK:
+        st = _state(store)
+        if not (st.get("state") == "armed" or st.get("active")):
+            return {"ok": True, "active": False, "tamper": False, "event": None}
+        mismatches = [str(m) for m in (mismatches_extra or []) if str(m).strip()]
+        if policy_sha256:
+            if not st.get("expected_policy_sha256"):
+                st["expected_policy_sha256"] = policy_sha256
+            elif st["expected_policy_sha256"] != policy_sha256:
+                mismatches.append(f"policy_sha256 changed ({st['expected_policy_sha256'][:12]} -> {policy_sha256[:12]})")
+        if ruleset_sha256:
+            if not st.get("expected_ruleset_sha256"):
+                st["expected_ruleset_sha256"] = ruleset_sha256
+            elif st["expected_ruleset_sha256"] != ruleset_sha256:
+                mismatches.append(f"ruleset_sha256 changed ({st['expected_ruleset_sha256'][:12]} -> {ruleset_sha256[:12]})")
+        if main_pid is not None:
+            if st.get("expected_main_pid") is None:
+                st["expected_main_pid"] = int(main_pid)
+            elif int(st["expected_main_pid"]) != int(main_pid):
+                mismatches.append(f"browser main_pid changed ({st['expected_main_pid']} -> {int(main_pid)})")
+        rogue = [str(x) for x in (unsealed_browsers or []) if str(x).strip()]
+        if rogue:
+            mismatches.append("unsealed browsers: " + ", ".join(rogue[:8]))
+        bad_socks = [str(x) for x in (non_allowlisted_sockets or []) if str(x).strip()]
+        if bad_socks:
+            mismatches.append("non-allowlisted sockets: " + ", ".join(bad_socks[:8]))
+        st["witness_count"] = int(st.get("witness_count") or 0) + 1
+        st["last_witness_at"] = now()
+        if mismatches:
+            st["tamper_detected"] = True
+            st["mismatch_count"] = int(st.get("mismatch_count") or 0) + 1
+        obs = {
+            "ts": st["last_witness_at"],
+            "source": (source or "witness")[:80],
+            "policy_sha256": policy_sha256,
+            "ruleset_sha256": ruleset_sha256,
+            "main_pid": main_pid,
+            "unsealed_browsers": rogue[:8],
+            "non_allowlisted_sockets": bad_socks[:8],
+            "mismatches": mismatches,
+            "ok": not mismatches,
+        }
+        st["last_witness"] = obs
+        store.set_setting(SETTING_KEY, st)
+        ev_kind = "SEAL_TAMPER_DETECTED" if mismatches else "SEAL_WITNESS"
+        ent = _append(store, ev_kind, {
+            "seal_id": st.get("seal_id"),
+            "source": obs["source"],
+            "policy_sha256": policy_sha256,
+            "ruleset_sha256": ruleset_sha256,
+            "main_pid": main_pid,
+            "unsealed_browsers": rogue[:8],
+            "non_allowlisted_sockets": bad_socks[:8],
+            "mismatches": mismatches,
+            "witness_count": st["witness_count"],
+        })
     return {"ok": True, "active": True, "tamper": bool(mismatches), "mismatches": mismatches, "event": ent}
 
 
 def tick(hub, now_s=None):
     """Auto-expire armed seals past expires_at and run periodic OS witness checks while armed."""
-    st = _state(hub.s)
-    if not (st.get("state") == "armed" or st.get("active")):
-        return False
     now_s = time.time() if now_s is None else now_s
-    if st.get("expires_at") and epoch(st["expires_at"]) <= now_s:
-        st["state"] = "idle"
-        st["active"] = False
-        hub.s.set_setting(SETTING_KEY, st)
-        _append(hub.s, "SEAL_AUTO_EXPIRED", {
-            "seal_id": st.get("seal_id"),
-            "expires_at": st.get("expires_at"),
-            "witness_count": int(st.get("witness_count") or 0),
-            "mismatch_count": int(st.get("mismatch_count") or 0),
-            "tamper_detected": bool(st.get("tamper_detected")),
-        })
-        return True
+    with _SEAL_LOCK:
+        st = _state(hub.s)
+        if not (st.get("state") == "armed" or st.get("active")):
+            return False
+        if st.get("expires_at") and epoch(st["expires_at"]) <= now_s:
+            st["state"] = "idle"
+            st["active"] = False
+            hub.s.set_setting(SETTING_KEY, st)
+            _append(hub.s, "SEAL_AUTO_EXPIRED", {
+                "seal_id": st.get("seal_id"),
+                "expires_at": st.get("expires_at"),
+                "witness_count": int(st.get("witness_count") or 0),
+                "mismatch_count": int(st.get("mismatch_count") or 0),
+                "tamper_detected": bool(st.get("tamper_detected")),
+            })
+            return True
     last_ts = getattr(hub, "_seal_witness_ts", 0.0)
     if now_s - last_ts >= WITNESS_INTERVAL_S and witness_bin():
         hub._seal_witness_ts = now_s

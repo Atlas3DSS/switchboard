@@ -17,6 +17,7 @@ import re
 import sqlite3
 import time
 
+from . import collar
 from .store import STATE, epoch, iso_from_epoch, now, private_dir
 
 G4_QUEUE_DB = os.environ.get("SB_EXTERNAL_QUEUE_DB") or None
@@ -395,6 +396,7 @@ def show(store, project, item_id):
 
 def enqueue(store, project, b, actor="owner"):
     """Deterministically add an item to project's canonical queue. Idempotent on `key` for active items."""
+    collar.check_egress(store, actor, "queue", byte_len=len(json.dumps(b or {}, default=str).encode("utf-8")))
     init(store)
     title = (b.get("title") or "").strip()
     if not title:
@@ -426,45 +428,47 @@ def enqueue(store, project, b, actor="owner"):
     initial_state = "paused" if b.get("paused") else "queued"
     ts = now()
 
-    with store.lock:
-        if key:
-            existing = store.one("SELECT * FROM project_queue WHERE project=? AND key=?", (project, key))
-            if existing:
-                if existing["state"] in ACTIVE_STATES:
-                    v = _item_view(store, existing)
-                    v["deduped"] = True
-                    return v
-                # Re-enqueueing a previously terminal key resets it deterministically in place so key uniqueness holds
-                store.db.execute(
-                    """UPDATE project_queue SET title=?, pool=?, kind=?, priority=?, state=?, work_item=?,
-                       depends_on=?, command=?, cwd=?, payload_json=?, resources_json=?, soak=?, max_runs=?,
-                       requested_by=?, claimed_by=NULL, claimed_at=NULL, lease_until=NULL, job_id=NULL,
-                       attempts=0, max_attempts=?, result_path='', result_summary='', last_error='',
-                       notes=?, review_after=?, updated_at=?, started_at=NULL, finished_at=NULL
-                       WHERE id=?""",
-                    (title, pool, kind, priority, initial_state, work_item, depends_on, command, cwd,
-                     json.dumps(payload, ensure_ascii=False), json.dumps(resources, ensure_ascii=False),
-                     soak, max_runs, requested_by, max_attempts, notes, review_after, ts, existing["id"]),
+    with collar._COLLAR_LOCK:
+        collar.check_egress(store, actor, "queue", byte_len=len(json.dumps(b or {}, default=str).encode("utf-8")))
+        with store.tx():
+            if key:
+                existing = store.one("SELECT * FROM project_queue WHERE project=? AND key=?", (project, key))
+                if existing:
+                    if existing["state"] in ACTIVE_STATES:
+                        v = _item_view(store, existing)
+                        v["deduped"] = True
+                        return v
+                    # Re-enqueueing a previously terminal key resets it deterministically in place so key uniqueness holds
+                    store.db.execute(
+                        """UPDATE project_queue SET title=?, pool=?, kind=?, priority=?, state=?, work_item=?,
+                           depends_on=?, command=?, cwd=?, payload_json=?, resources_json=?, soak=?, max_runs=?,
+                           requested_by=?, claimed_by=NULL, claimed_at=NULL, lease_until=NULL, job_id=NULL,
+                           attempts=0, max_attempts=?, result_path='', result_summary='', last_error='',
+                           notes=?, review_after=?, updated_at=?, started_at=NULL, finished_at=NULL
+                           WHERE id=?""",
+                        (title, pool, kind, priority, initial_state, work_item, depends_on, command, cwd,
+                         json.dumps(payload, ensure_ascii=False), json.dumps(resources, ensure_ascii=False),
+                         soak, max_runs, requested_by, max_attempts, notes, review_after, ts, existing["id"]),
+                    )
+                    _log_event(store, project, existing["id"], actor, "re_enqueued", f"key={key} pool={pool} p{priority}")
+                    iid = existing["id"]
+                    re_enq = True
+                else:
+                    re_enq = False
+            else:
+                re_enq = False
+            if not re_enq:
+                cur = store.db.execute(
+                    """INSERT INTO project_queue(project,key,title,pool,kind,priority,state,work_item,depends_on,
+                       command,cwd,payload_json,resources_json,soak,max_runs,runs_done,requested_by,attempts,
+                       max_attempts,notes,review_after,created_at,updated_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,0,?,?,?,?,?)""",
+                    (project, key, title, pool, kind, priority, initial_state, work_item, depends_on,
+                     command, cwd, json.dumps(payload, ensure_ascii=False), json.dumps(resources, ensure_ascii=False),
+                     soak, max_runs, requested_by, max_attempts, notes, review_after, ts, ts),
                 )
-                store.db.commit()
-                _log_event(store, project, existing["id"], actor, "re_enqueued", f"key={key} pool={pool} p{priority}")
-                _write_snapshot(store, project)
-                v = _item_view(store, store.one("SELECT * FROM project_queue WHERE id=?", (existing["id"],)))
-                v["deduped"] = False
-                return v
-
-        cur = store.db.execute(
-            """INSERT INTO project_queue(project,key,title,pool,kind,priority,state,work_item,depends_on,
-               command,cwd,payload_json,resources_json,soak,max_runs,runs_done,requested_by,attempts,
-               max_attempts,notes,review_after,created_at,updated_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,0,?,?,?,?,?)""",
-            (project, key, title, pool, kind, priority, initial_state, work_item, depends_on,
-             command, cwd, json.dumps(payload, ensure_ascii=False), json.dumps(resources, ensure_ascii=False),
-             soak, max_runs, requested_by, max_attempts, notes, review_after, ts, ts),
-        )
-        iid = cur.lastrowid
-        store.db.commit()
-    _log_event(store, project, iid, actor, "enqueued", f"pool={pool} p{priority} kind={kind}" + (f" key={key}" if key else ""))
+                iid = cur.lastrowid
+                _log_event(store, project, iid, actor, "enqueued", f"pool={pool} p{priority} kind={kind}" + (f" key={key}" if key else ""))
     _write_snapshot(store, project)
     v = _item_view(store, store.one("SELECT * FROM project_queue WHERE id=?", (iid,)))
     v["deduped"] = False
@@ -505,6 +509,7 @@ def peek_next(store, project, pool=None, kind=None, max_priority=None):
 
 def claim(store, project, actor, pool=None, kind=None, max_priority=None, item_id=None, lease_s=DEFAULT_LEASE_S):
     """Atomically claim the next runnable queued item for a fleet manager/keeper; returns item or None."""
+    collar.check_egress(store, actor, "queue", byte_len=0)
     init(store)
     claimer = (actor or "").strip()
     if not claimer:
@@ -513,30 +518,32 @@ def claim(store, project, actor, pool=None, kind=None, max_priority=None, item_i
     from . import inbox
     if inbox.dispatch_paused(store, project=project, agent=claimer):
         return None
-    with store.lock:
-        cands = _runnable_candidates(store, project, pool=pool, kind=kind, max_priority=max_priority, item_id=item_id)
-        if not cands:
-            return None
-        row = cands[0]
-        ts = now()
-        until = iso_from_epoch(time.time() + lease_s)
-        cur = store.db.execute(
-            """UPDATE project_queue
-               SET state='claimed', claimed_by=?, claimed_at=?, lease_until=?, attempts=attempts+1, updated_at=?
-               WHERE id=? AND state='queued'""",
-            (claimer[:80], ts, until, ts, row["id"]),
-        )
-        store.db.commit()
-        if cur.rowcount != 1:
-            return None
-        iid = row["id"]
-    _log_event(store, project, iid, claimer, "claimed", f"pool={pool or row['pool']} lease_s={lease_s}")
+    with collar._COLLAR_LOCK:
+        collar.check_egress(store, actor, "queue", byte_len=0)
+        with store.tx():
+            cands = _runnable_candidates(store, project, pool=pool, kind=kind, max_priority=max_priority, item_id=item_id)
+            if not cands:
+                return None
+            row = cands[0]
+            ts = now()
+            until = iso_from_epoch(time.time() + lease_s)
+            cur = store.db.execute(
+                """UPDATE project_queue
+                   SET state='claimed', claimed_by=?, claimed_at=?, lease_until=?, attempts=attempts+1, updated_at=?
+                   WHERE id=? AND state='queued'""",
+                (claimer[:80], ts, until, ts, row["id"]),
+            )
+            if cur.rowcount != 1:
+                return None
+            iid = row["id"]
+            _log_event(store, project, iid, claimer, "claimed", f"pool={pool or row['pool']} lease_s={lease_s}")
     _write_snapshot(store, project)
     return _item_view(store, store.one("SELECT * FROM project_queue WHERE id=?", (iid,)))
 
 
 def update_item(store, project, item_id, b, actor="owner"):
     """Update editable fields on a queue item (priority, pool, title, command, work_item, job_id, notes, etc.)."""
+    collar.check_egress(store, actor, "queue", byte_len=len(json.dumps(b or {}, default=str).encode("utf-8")))
     init(store)
     cur = _require_item(store, project, item_id)
     cols, args, changes = [], [], []
@@ -599,158 +606,168 @@ def update_item(store, project, item_id, b, actor="owner"):
         cols.append("review_after=?"); args.append(rev); changes.append(f"review_after={rev or 'clear'}")
     if not cols:
         return _item_view(store, cur)
-    cols.append("updated_at=?"); args.append(now())
-    args.append(int(item_id))
-    store.x(f"UPDATE project_queue SET {', '.join(cols)} WHERE id=?", tuple(args))
-    _log_event(store, project, item_id, actor, "updated", ", ".join(changes))
+    with collar._COLLAR_LOCK:
+        collar.check_egress(store, actor, "queue", byte_len=len(json.dumps(b or {}, default=str).encode("utf-8")))
+        cols.append("updated_at=?"); args.append(now())
+        args.append(int(item_id))
+        with store.tx():
+            store.x(f"UPDATE project_queue SET {', '.join(cols)} WHERE id=?", tuple(args))
+            _log_event(store, project, item_id, actor, "updated", ", ".join(changes))
     _write_snapshot(store, project)
     return _item_view(store, store.one("SELECT * FROM project_queue WHERE id=?", (int(item_id),)))
 
 
 def transition(store, project, item_id, action, b=None, actor="owner"):
     """Deterministic state transitions: start | heartbeat | done | fail | cancel | pause | resume | release | retry."""
+    blen = len(json.dumps(b or {}, default=str).encode("utf-8"))
     init(store)
     b = b or {}
-    cur = _require_item(store, project, item_id)
-    st = cur["state"]
-    ts = now()
-    note = (b.get("note") or b.get("reason") or "").strip()[:500]
+    with collar._COLLAR_LOCK:
+        collar.check_egress(store, actor, "queue", byte_len=blen)
+        with store.tx():
+            cur = _require_item(store, project, item_id)
+            st = cur["state"]
+            ts = now()
+            note = (b.get("note") or b.get("reason") or "").strip()[:500]
 
-    if action == "start":
-        if st not in ("queued", "claimed", "running"):
-            raise ValueError(f"cannot start item #{item_id} from state {st!r}")
-        by = (b.get("claimed_by") or cur["claimed_by"] or actor or "system").strip()[:80]
-        jid = (str(b["job_id"]).strip() or None) if b.get("job_id") is not None else cur["job_id"]
-        lease_s = max(60, min(int(b.get("lease_s") or DEFAULT_LEASE_S), MAX_LEASE_S))
-        until = iso_from_epoch(time.time() + lease_s)
-        inc = 1 if st == "queued" else 0
-        store.x(
-            """UPDATE project_queue SET state='running', claimed_by=?, claimed_at=COALESCE(claimed_at,?),
-               lease_until=?, job_id=?, attempts=attempts+?, started_at=COALESCE(started_at,?),
-               finished_at=NULL, last_error='', updated_at=? WHERE id=?""",
-            (by, ts, until, jid, inc, ts, ts, int(item_id)),
-        )
-        _log_event(store, project, item_id, actor, "started", (f"job={jid} " if jid else "") + note)
+            if action == "start":
+                if st not in ("queued", "claimed", "running"):
+                    raise ValueError(f"cannot start item #{item_id} from state {st!r}")
+                by = (b.get("claimed_by") or cur["claimed_by"] or actor or "system").strip()[:80]
+                jid = (str(b["job_id"]).strip() or None) if b.get("job_id") is not None else cur["job_id"]
+                lease_s = max(60, min(int(b.get("lease_s") or DEFAULT_LEASE_S), MAX_LEASE_S))
+                until = iso_from_epoch(time.time() + lease_s)
+                inc = 1 if st == "queued" else 0
+                store.x(
+                    """UPDATE project_queue SET state='running', claimed_by=?, claimed_at=COALESCE(claimed_at,?),
+                       lease_until=?, job_id=?, attempts=attempts+?, started_at=COALESCE(started_at,?),
+                       finished_at=NULL, last_error='', updated_at=? WHERE id=?""",
+                    (by, ts, until, jid, inc, ts, ts, int(item_id)),
+                )
+                _log_event(store, project, item_id, actor, "started", (f"job={jid} " if jid else "") + note)
 
-    elif action == "heartbeat":
-        if st not in ("claimed", "running"):
-            raise ValueError(f"cannot heartbeat item #{item_id} in state {st!r}")
-        lease_s = max(60, min(int(b.get("lease_s") or DEFAULT_LEASE_S), MAX_LEASE_S))
-        until = iso_from_epoch(time.time() + lease_s)
-        jid = (str(b["job_id"]).strip() or None) if b.get("job_id") is not None else cur["job_id"]
-        summary = (b.get("summary") or "").strip()[:1000]
-        if summary:
-            store.x("UPDATE project_queue SET lease_until=?, job_id=?, result_summary=?, updated_at=? WHERE id=?",
-                    (until, jid, summary, ts, int(item_id)))
-        else:
-            store.x("UPDATE project_queue SET lease_until=?, job_id=?, updated_at=? WHERE id=?",
-                    (until, jid, ts, int(item_id)))
-        if note or summary:
-            _log_event(store, project, item_id, actor, "heartbeat", note or summary)
+            elif action == "heartbeat":
+                if st not in ("claimed", "running"):
+                    raise ValueError(f"cannot heartbeat item #{item_id} in state {st!r}")
+                lease_s = max(60, min(int(b.get("lease_s") or DEFAULT_LEASE_S), MAX_LEASE_S))
+                until = iso_from_epoch(time.time() + lease_s)
+                jid = (str(b["job_id"]).strip() or None) if b.get("job_id") is not None else cur["job_id"]
+                summary = (b.get("summary") or "").strip()[:1000]
+                if summary:
+                    store.x("UPDATE project_queue SET lease_until=?, job_id=?, result_summary=?, updated_at=? WHERE id=?",
+                            (until, jid, summary, ts, int(item_id)))
+                else:
+                    store.x("UPDATE project_queue SET lease_until=?, job_id=?, updated_at=? WHERE id=?",
+                            (until, jid, ts, int(item_id)))
+                if note or summary:
+                    _log_event(store, project, item_id, actor, "heartbeat", note or summary)
 
-    elif action == "done":
-        if st not in ("claimed", "running", "queued"):
-            raise ValueError(f"cannot mark item #{item_id} done from state {st!r}")
-        runs = int(cur["runs_done"] or 0) + 1
-        rpath = (b.get("result_path") or cur["result_path"] or "").strip()[:500]
-        rsumm = (b.get("summary") or b.get("result_summary") or note or cur["result_summary"] or "").strip()[:1000]
-        if cur["soak"] and (cur["max_runs"] is None or runs < int(cur["max_runs"])):
-            store.x(
-                """UPDATE project_queue SET state='queued', runs_done=?, claimed_by=NULL, claimed_at=NULL,
-                   lease_until=NULL, job_id=NULL, attempts=0, result_path=?, result_summary=?, last_error='',
-                   started_at=NULL, finished_at=?, updated_at=? WHERE id=?""",
-                (runs, rpath, rsumm, ts, ts, int(item_id)),
-            )
-            _log_event(store, project, item_id, actor, "soak_requeued", f"run {runs} done; {rsumm}"[:400])
-        else:
-            store.x(
-                """UPDATE project_queue SET state='done', runs_done=?, lease_until=NULL, result_path=?,
-                   result_summary=?, last_error='', finished_at=?, updated_at=? WHERE id=?""",
-                (runs, rpath, rsumm, ts, ts, int(item_id)),
-            )
-            _log_event(store, project, item_id, actor, "done", rsumm or rpath)
+            elif action == "done":
+                if st not in ("claimed", "running", "queued"):
+                    raise ValueError(f"cannot mark item #{item_id} done from state {st!r}")
+                runs = int(cur["runs_done"] or 0) + 1
+                rpath = (b.get("result_path") or cur["result_path"] or "").strip()[:500]
+                rsumm = (b.get("summary") or b.get("result_summary") or note or cur["result_summary"] or "").strip()[:1000]
+                if cur["soak"] and (cur["max_runs"] is None or runs < int(cur["max_runs"])):
+                    store.x(
+                        """UPDATE project_queue SET state='queued', runs_done=?, claimed_by=NULL, claimed_at=NULL,
+                           lease_until=NULL, job_id=NULL, attempts=0, result_path=?, result_summary=?, last_error='',
+                           started_at=NULL, finished_at=?, updated_at=? WHERE id=?""",
+                        (runs, rpath, rsumm, ts, ts, int(item_id)),
+                    )
+                    _log_event(store, project, item_id, actor, "soak_requeued", f"run {runs} done; {rsumm}"[:400])
+                else:
+                    store.x(
+                        """UPDATE project_queue SET state='done', runs_done=?, lease_until=NULL, result_path=?,
+                           result_summary=?, last_error='', finished_at=?, updated_at=? WHERE id=?""",
+                        (runs, rpath, rsumm, ts, ts, int(item_id)),
+                    )
+                    _log_event(store, project, item_id, actor, "done", rsumm or rpath)
 
-    elif action == "fail":
-        if st not in ("claimed", "running", "queued"):
-            raise ValueError(f"cannot fail item #{item_id} from state {st!r}")
-        err = (b.get("error") or note or "failed").strip()[:1000]
-        requeue = bool(b.get("requeue")) and int(cur["attempts"] or 0) < int(cur["max_attempts"] or 3)
-        if requeue:
-            store.x(
-                """UPDATE project_queue SET state='queued', claimed_by=NULL, claimed_at=NULL, lease_until=NULL,
-                   job_id=NULL, last_error=?, updated_at=? WHERE id=?""",
-                (err, ts, int(item_id)),
-            )
-            _log_event(store, project, item_id, actor, "requeued_after_fail", err)
-        else:
-            store.x(
-                """UPDATE project_queue SET state='failed', lease_until=NULL, last_error=?, finished_at=?,
-                   updated_at=? WHERE id=?""",
-                (err, ts, ts, int(item_id)),
-            )
-            _log_event(store, project, item_id, actor, "failed", err)
+            elif action == "fail":
+                if st not in ("claimed", "running", "queued"):
+                    raise ValueError(f"cannot fail item #{item_id} from state {st!r}")
+                err = (b.get("error") or note or "failed").strip()[:1000]
+                requeue = bool(b.get("requeue")) and int(cur["attempts"] or 0) < int(cur["max_attempts"] or 3)
+                if requeue:
+                    store.x(
+                        """UPDATE project_queue SET state='queued', claimed_by=NULL, claimed_at=NULL, lease_until=NULL,
+                           job_id=NULL, last_error=?, updated_at=? WHERE id=?""",
+                        (err, ts, int(item_id)),
+                    )
+                    _log_event(store, project, item_id, actor, "requeued_after_fail", err)
+                else:
+                    store.x(
+                        """UPDATE project_queue SET state='failed', lease_until=NULL, last_error=?, finished_at=?,
+                           updated_at=? WHERE id=?""",
+                        (err, ts, ts, int(item_id)),
+                    )
+                    _log_event(store, project, item_id, actor, "failed", err)
 
-    elif action == "release":
-        if st not in ("claimed", "running"):
-            raise ValueError(f"cannot release item #{item_id} from state {st!r}")
-        store.x(
-            """UPDATE project_queue SET state='queued', claimed_by=NULL, claimed_at=NULL, lease_until=NULL,
-               job_id=NULL, updated_at=? WHERE id=?""",
-            (ts, int(item_id)),
-        )
-        _log_event(store, project, item_id, actor, "released", note or "returned to queued")
+            elif action == "release":
+                if st not in ("claimed", "running"):
+                    raise ValueError(f"cannot release item #{item_id} from state {st!r}")
+                store.x(
+                    """UPDATE project_queue SET state='queued', claimed_by=NULL, claimed_at=NULL, lease_until=NULL,
+                       job_id=NULL, updated_at=? WHERE id=?""",
+                    (ts, int(item_id)),
+                )
+                _log_event(store, project, item_id, actor, "released", note or "returned to queued")
 
-    elif action == "pause":
-        if st in TERMINAL_STATES:
-            raise ValueError(f"cannot pause terminal item #{item_id} ({st})")
-        if "review_after" in b:
-            from . import orphans
-            rev = orphans.parse_review_after(b["review_after"])
-            store.x("UPDATE project_queue SET state='paused', review_after=?, updated_at=? WHERE id=?", (rev, ts, int(item_id)))
-            _log_event(store, project, item_id, actor, "paused", (note + (f" [review {rev[:10]}]" if rev else "")).strip())
-        else:
-            store.x("UPDATE project_queue SET state='paused', updated_at=? WHERE id=?", (ts, int(item_id)))
-            _log_event(store, project, item_id, actor, "paused", note)
+            elif action == "pause":
+                if st in TERMINAL_STATES:
+                    raise ValueError(f"cannot pause terminal item #{item_id} ({st})")
+                if "review_after" in b:
+                    from . import orphans
+                    rev = orphans.parse_review_after(b["review_after"])
+                    store.x("UPDATE project_queue SET state='paused', review_after=?, updated_at=? WHERE id=?", (rev, ts, int(item_id)))
+                    _log_event(store, project, item_id, actor, "paused", (note + (f" [review {rev[:10]}]" if rev else "")).strip())
+                else:
+                    store.x("UPDATE project_queue SET state='paused', updated_at=? WHERE id=?", (ts, int(item_id)))
+                    _log_event(store, project, item_id, actor, "paused", note)
 
-    elif action == "resume":
-        if st != "paused":
-            raise ValueError(f"item #{item_id} is not paused ({st})")
-        next_st = "running" if cur["job_id"] else "queued"
-        store.x("UPDATE project_queue SET state=?, review_after=NULL, updated_at=? WHERE id=?", (next_st, ts, int(item_id)))
-        _log_event(store, project, item_id, actor, "resumed", f"-> {next_st}" + (f" ({note})" if note else ""))
+            elif action == "resume":
+                if st != "paused":
+                    raise ValueError(f"item #{item_id} is not paused ({st})")
+                next_st = "running" if cur["job_id"] else "queued"
+                store.x("UPDATE project_queue SET state=?, review_after=NULL, updated_at=? WHERE id=?", (next_st, ts, int(item_id)))
+                _log_event(store, project, item_id, actor, "resumed", f"-> {next_st}" + (f" ({note})" if note else ""))
 
-    elif action == "cancel":
-        if st == "cancelled":
-            return _item_view(store, cur)
-        store.x(
-            "UPDATE project_queue SET state='cancelled', review_after=NULL, lease_until=NULL, finished_at=?, last_error=?, updated_at=? WHERE id=?",
-            (ts, note or cur["last_error"] or "", ts, int(item_id)),
-        )
-        _log_event(store, project, item_id, actor, "cancelled", note)
+            elif action == "cancel":
+                if st == "cancelled":
+                    return _item_view(store, cur)
+                store.x(
+                    "UPDATE project_queue SET state='cancelled', review_after=NULL, lease_until=NULL, finished_at=?, last_error=?, updated_at=? WHERE id=?",
+                    (ts, note or cur["last_error"] or "", ts, int(item_id)),
+                )
+                _log_event(store, project, item_id, actor, "cancelled", note)
 
-    elif action == "retry":
-        if st not in ("failed", "cancelled", "done", "paused"):
-            raise ValueError(f"cannot retry item #{item_id} in state {st!r}")
-        store.x(
-            """UPDATE project_queue SET state='queued', claimed_by=NULL, claimed_at=NULL, lease_until=NULL,
-               job_id=NULL, attempts=0, last_error='', started_at=NULL, finished_at=NULL, updated_at=? WHERE id=?""",
-            (ts, int(item_id)),
-        )
-        _log_event(store, project, item_id, actor, "retried", note or f"from {st}")
+            elif action == "retry":
+                if st not in ("failed", "cancelled", "done", "paused"):
+                    raise ValueError(f"cannot retry item #{item_id} in state {st!r}")
+                store.x(
+                    """UPDATE project_queue SET state='queued', claimed_by=NULL, claimed_at=NULL, lease_until=NULL,
+                       job_id=NULL, attempts=0, last_error='', started_at=NULL, finished_at=NULL, updated_at=? WHERE id=?""",
+                    (ts, int(item_id)),
+                )
+                _log_event(store, project, item_id, actor, "retried", note or f"from {st}")
 
-    else:
-        raise ValueError(f"unknown queue action {action!r}")
+            else:
+                raise ValueError(f"unknown queue action {action!r}")
 
     _write_snapshot(store, project)
     return _item_view(store, store.one("SELECT * FROM project_queue WHERE id=?", (int(item_id),)))
 
 
-def delete_item(store, project, item_id):
+def delete_item(store, project, item_id, *, actor="owner"):
     """Owner/maintainer hard-delete of a queue item and its events."""
     init(store)
-    _require_item(store, project, item_id)
-    store.x("DELETE FROM project_queue_events WHERE item_id=?", (int(item_id),))
-    store.x("DELETE FROM project_queue WHERE id=? AND project=?", (int(item_id), project))
+    with collar._COLLAR_LOCK:
+        collar.check_egress(store, actor, "queue", byte_len=0)
+        with store.tx():
+            _require_item(store, project, item_id)
+            store.x("DELETE FROM project_queue_events WHERE item_id=?", (int(item_id),))
+            store.x("DELETE FROM project_queue WHERE id=? AND project=?", (int(item_id), project))
     _write_snapshot(store, project)
     return {"deleted": int(item_id), "project": project}
 

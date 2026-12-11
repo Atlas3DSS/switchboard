@@ -143,6 +143,25 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual([(x["account"], x["provider"]) for x in lres["leases"]],
                          [("agy-a", "antigravity"), ("oai", "codex")])
 
+    def test_report_429_without_retry_after_does_not_shorten_existing_longer_cooldown(self):
+        use = self._usage(a_5h=20, a_wk=15)
+        accts = [{"name": "oai", "kind": "codex", "config_dir": "/tmp/oai"}]
+        batch = self.gov.lease(self.hub, provider="codex", count=2, now_s=self.now_s,
+                               usage_override=use, accounts_override=accts)
+        self.assertEqual(batch["granted_count"], 2)
+        l1, l2 = batch["leases"]
+        r1 = self.gov.report_429(self.hub, account="oai", lease_id=l1["lease_id"],
+                                 retry_after_s=3600, now_s=self.now_s + 1,
+                                 usage_override=use, accounts_override=accts)
+        self.assertEqual(r1["backoff_seconds"], 3600)
+        r2 = self.gov.report_429(self.hub, account="oai", lease_id=l2["lease_id"],
+                                 now_s=self.now_s + 2,
+                                 usage_override=use, accounts_override=accts)
+        self.assertGreaterEqual(r2["backoff_seconds"], 3599)
+        still_blocked = self.gov.lease(self.hub, provider="codex", count=1, now_s=self.now_s + 600,
+                                       usage_override=use, accounts_override=accts)
+        self.assertFalse(still_blocked["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

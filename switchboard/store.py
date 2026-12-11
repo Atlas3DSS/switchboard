@@ -27,10 +27,10 @@ CREATE TABLE IF NOT EXISTS agents (
   paused INTEGER DEFAULT 0, project_pinned INTEGER DEFAULT 0, state TEXT DEFAULT 'idle',
   last_activity TEXT, last_text TEXT, attached INTEGER DEFAULT 0, gone INTEGER DEFAULT 0, created_at TEXT);
 CREATE TABLE IF NOT EXISTS messages (
-  id TEXT PRIMARY KEY, idem TEXT UNIQUE, to_agent TEXT, from_agent TEXT, body TEXT, state TEXT,
+  id TEXT PRIMARY KEY, idem TEXT UNIQUE, client_idem TEXT, to_agent TEXT, from_agent TEXT, body TEXT, state TEXT,
   attempts INTEGER DEFAULT 0, hop INTEGER DEFAULT 0, is_reply INTEGER DEFAULT 0, wait_reply INTEGER DEFAULT 0,
-  turn_id TEXT,
-  pid INTEGER, created_at TEXT, delivered_at TEXT, finished_at TEXT, reply TEXT, error TEXT);
+  turn_id TEXT, sterile INTEGER DEFAULT 0,
+  pid INTEGER, pid_start INTEGER, created_at TEXT, delivered_at TEXT, finished_at TEXT, reply TEXT, error TEXT);
 CREATE INDEX IF NOT EXISTS messages_to_state ON messages(to_agent, state);
 CREATE INDEX IF NOT EXISTS messages_state ON messages(state, to_agent);
 CREATE INDEX IF NOT EXISTS agents_gone ON agents(gone, project);
@@ -127,7 +127,8 @@ def private_db(path):
 class Store:
     def __init__(self, path=DB_PATH):
         private_dir(STATE)
-        private_dir(os.path.dirname(path))
+        self.state_dir = os.path.dirname(os.path.abspath(path))
+        private_dir(self.state_dir)
         private_db(path)
         os.makedirs(TURNS, exist_ok=True)
         os.makedirs(INBOX, exist_ok=True)
@@ -143,9 +144,12 @@ class Store:
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(messages)")}
         if "wait_reply" not in cols:
             self.db.execute("ALTER TABLE messages ADD COLUMN wait_reply INTEGER DEFAULT 0")
-        for col, decl in (("attachments", "TEXT DEFAULT '[]'"), ("mode", "TEXT DEFAULT 'queue'"), ("read_at", "TEXT")):
+        for col, decl in (("attachments", "TEXT DEFAULT '[]'"), ("mode", "TEXT DEFAULT 'queue'"),
+                          ("read_at", "TEXT"), ("sterile", "INTEGER DEFAULT 0"), ("client_idem", "TEXT"),
+                          ("pid_start", "INTEGER"), ("brief_meta", "TEXT")):
             if col not in cols:
                 self.db.execute(f"ALTER TABLE messages ADD COLUMN {col} {decl}")
+        self.db.execute("CREATE INDEX IF NOT EXISTS messages_idem_scope ON messages(from_agent, to_agent, client_idem)")
         pcols = {r[1] for r in self.db.execute("PRAGMA table_info(projects)")}
         if "paused" not in pcols:
             self.db.execute("ALTER TABLE projects ADD COLUMN paused INTEGER DEFAULT 0")
@@ -169,7 +173,8 @@ class Store:
         for table, adds in (("memory_sessions", (("outline", "TEXT"), ("messages", "INTEGER"), ("last_tail", "TEXT"))),
                             ("memory", (("notes_through", "INTEGER DEFAULT 0"),)),
                             ("notes", (("kind", "TEXT DEFAULT 'note'"),)),
-                            ("work", (("check_cmd", "TEXT"), ("check_by", "TEXT"), ("review_after", "TEXT"))),
+                            ("work", (("check_cmd", "TEXT"), ("check_by", "TEXT"), ("review_after", "TEXT"),
+                                      ("source_agents", "TEXT DEFAULT '[]'"))),
                             ("decisions", (("blocking", "INTEGER DEFAULT 0"), ("pause_dispatch", "INTEGER DEFAULT 0"),
                                            ("expires_at", "TEXT"), ("answered_by", "TEXT"))),):
             have = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
@@ -198,28 +203,39 @@ class Store:
             return self.db.execute(sql, args)
 
     def tx(self):
-        """Context manager for an IMMEDIATE transaction under the hub lock. Inside another tx() on the same thread it
-        joins that one, and the outer block commits or rolls back everything."""
+        """Context manager for an IMMEDIATE transaction under the global lock hierarchy (`collar._COLLAR_LOCK -> store.lock`).
+        Inside another tx() on the same thread it joins that one, and the outer block commits or rolls back everything."""
         store = self
 
         class _Tx:
             def __enter__(self_):
-                store.lock.acquire()
+                from . import collar
+                # F11: always acquire collar._COLLAR_LOCK before store.lock so outer tx() + Store.enqueue()
+                # never reverses the global lock hierarchy.
+                collar._COLLAR_LOCK.acquire()
+                try:
+                    store.lock.acquire()
+                except BaseException:
+                    collar._COLLAR_LOCK.release()
+                    raise
                 self_.outer = not store.db.in_transaction
                 if self_.outer:
                     try:
                         store.db.execute("BEGIN IMMEDIATE")
                     except BaseException:
                         store.lock.release()
+                        collar._COLLAR_LOCK.release()
                         raise
                 return store
 
             def __exit__(self_, exc_type, *_):
+                from . import collar
                 try:
                     if self_.outer:
                         store.db.execute("ROLLBACK" if exc_type else "COMMIT")
                 finally:
                     store.lock.release()
+                    collar._COLLAR_LOCK.release()
                 return False
 
         return _Tx()
@@ -387,27 +403,52 @@ class Store:
                     AND r.to_agent=messages.from_agent AND r.created_at<=messages.created_at AND r.id!=messages.id)))""", (barrier.MAINTAINERS,))
 
     def enqueue(self, to, body, frm="owner", idem=None, hop=0, is_reply=False, wait_reply=False, attachments=None,
-                mode="queue"):
-        """Insert a message exactly once. Returns (message, duplicate)."""
-        self.check_message_scope(frm, self.agent(to) or {"id": to, "project": None})
+                mode="queue", sterile=False, brief_meta=None):
+        """Insert a message exactly once (idempotency scoped per conversation). Returns (message, duplicate)."""
+        frm = frm or "owner"
+        from . import collar
+        is_owner = frm == "owner"
+        sender_id = None if frm in ("owner", "system") else frm
+        att_list = list(attachments or [])
         body = (body or "").strip()
-        att = json.dumps(list(attachments or []))
-        with self.tx():
-            if idem:
-                dup = self.one("SELECT * FROM messages WHERE idem=?", (idem,))
-                if dup:
-                    return dup, True
-            cutoff = time.time() - 600
-            for r in self.q("SELECT * FROM messages WHERE to_agent=? AND from_agent=? AND body=? AND "
-                            "COALESCE(attachments,'[]')=? AND state NOT IN ('failed','interrupted') "
-                            "ORDER BY created_at DESC LIMIT 1", (to, frm, body, att)):
-                if epoch(r["created_at"]) >= cutoff:
-                    return r, True
-            mid = new_id("m")
-            self.db.execute("""INSERT INTO messages(id,idem,to_agent,from_agent,body,state,hop,is_reply,wait_reply,
-                               created_at,attachments,mode) VALUES(?,?,?,?,?,'queued',?,?,?,?,?,?)""",
-                            (mid, idem or mid, to, frm, body, hop, int(is_reply), int(wait_reply), now(), att, mode))
-        return self.message(mid), False
+        att = json.dumps(att_list)
+        brief_json = json.dumps(brief_meta, sort_keys=True) if isinstance(brief_meta, dict) else brief_meta
+        scoped_idem = f"{frm}\x00{to}\x00{idem}" if idem else None
+        # F11: global lock order is ALWAYS collar._COLLAR_LOCK -> store.lock (never reverse).
+        with collar._COLLAR_LOCK:
+            target_ag = self.agent(to)
+            self.check_message_scope(frm, target_ag or {"id": to, "project": None})
+            inbound_sterile = bool(
+                collar.check_inbound(self, sender_id, to, is_owner=is_owner, text=body or "", attachments=att_list)
+            )
+            is_sterile = bool(sterile or inbound_sterile)
+            with self.tx():
+                if idem:
+                    dup = self.one(
+                        "SELECT * FROM messages WHERE from_agent=? AND to_agent=? AND (client_idem=? OR idem=? OR idem=?)",
+                        (frm, to, idem, scoped_idem, idem),
+                    )
+                    if dup:
+                        return dup, True
+                cutoff = time.time() - 600
+                for r in self.q("SELECT * FROM messages WHERE to_agent=? AND from_agent=? AND body=? AND "
+                                "COALESCE(attachments,'[]')=? AND state NOT IN ('failed','interrupted') "
+                                "ORDER BY created_at DESC LIMIT 1", (to, frm, body, att)):
+                    if epoch(r["created_at"]) >= cutoff:
+                        return r, True
+                mid = new_id("m")
+                self.db.execute("""INSERT INTO messages(id,idem,client_idem,to_agent,from_agent,body,state,hop,is_reply,
+                                   wait_reply,created_at,attachments,mode,sterile,brief_meta)
+                                   VALUES(?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?)""",
+                                (mid, scoped_idem or mid, idem, to, frm, body, hop, int(is_reply), int(wait_reply), now(),
+                                 att, mode, int(is_sterile), brief_json))
+            msg = self.message(mid)
+        if att_list:
+            proj_id = (target_ag or {}).get("project")
+            for uid in att_list:
+                if isinstance(uid, str):
+                    link_upload_message(uid, mid, from_agent=frm, to_agent=to, project_id=proj_id)
+        return msg, False
 
     # ---------- decisions ----------
     def decision(self, did):
@@ -430,15 +471,150 @@ class Store:
 
 
 # ---------- uploads ----------
-def save_upload(data, media_type):
+def _upload_meta_path(uid):
+    if not uid or "/" in uid or ".." in uid or "\\" in uid:
+        return None
+    return os.path.join(UPLOADS, uid + ".meta.json")
+
+
+def _write_upload_meta(uid, meta):
+    mp = _upload_meta_path(uid)
+    if not mp:
+        return
+    os.makedirs(UPLOADS, exist_ok=True)
+    tmp = f"{mp}.tmp-{os.getpid()}-{threading.get_ident()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(meta, f, sort_keys=True)
+            f.flush()
+        os.replace(tmp, mp)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def upload_meta_checked(uid):
+    """Return `(meta_dict, status)` where status is `'ok'`, `'missing'`, or `'corrupt'` (F15a fail-closed).
+
+    Requires a regular non-symlink mode-0600 sidecar containing matching `id == uid` and non-empty `agent_id`.
+    """
+    import stat as _stat
+    mp = _upload_meta_path(uid)
+    if not mp:
+        return None, "corrupt"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(mp, flags)
+        try:
+            st = os.fstat(fd)
+            # F15a: verify regular file AND exact 0600 permissions on the opened descriptor (zero pathname TOCTOU).
+            if not _stat.S_ISREG(st.st_mode) or _stat.S_IMODE(st.st_mode) != 0o600:
+                os.close(fd)
+                return None, "corrupt"
+            f = os.fdopen(fd, "r", encoding="utf-8")
+        except Exception:
+            os.close(fd)
+            raise
+        with f:
+            doc = json.load(f)
+    except FileNotFoundError:
+        return None, "missing"
+    except (OSError, ValueError):
+        return None, "corrupt"
+    if not isinstance(doc, dict):
+        return None, "corrupt"
+    if doc.get("id") != uid:
+        return None, "corrupt"
+    ag = doc.get("agent_id")
+    if not isinstance(ag, str) or not ag.strip():
+        return None, "corrupt"
+    return doc, "ok"
+
+
+def upload_meta(uid):
+    """Return recorded provenance metadata `{agent_id, project_id, msg_ids, ...}` for `uid`, or `{}`."""
+    doc, status = upload_meta_checked(uid)
+    return doc if status == "ok" else {}
+
+
+def adopt_legacy_upload(uid, *, agent_id="owner", project_id=None):
+    """Explicit owner-only migration helper creating a mode-0600 sidecar for a legacy unattributed upload (F15a)."""
+    p, media_type = upload_path(uid)
+    if not p:
+        raise LookupError(uid)
+    doc, status = upload_meta_checked(uid)
+    if status == "ok":
+        return doc
+    if status == "corrupt":
+        raise ValueError(f"upload {uid} has unreadable or corrupt metadata sidecar")
+    meta = {
+        "id": uid,
+        "media_type": media_type,
+        "agent_id": agent_id or "owner",
+        "project_id": project_id,
+        "msg_ids": [],
+        "links": [],
+        "migrated_legacy": True,
+        "created_at": now(),
+    }
+    _write_upload_meta(uid, meta)
+    return meta
+
+
+def link_upload_message(uid, msg_id, *, from_agent=None, to_agent=None, project_id=None):
+    """Associate an upload ID with a message context so download authorization checks current panel collars.
+
+    F15a: NEVER creates or fabricates missing/corrupt sidecar provenance from the linking sender.
+    """
+    from . import collar
+    p, _media_type = upload_path(uid)
+    if not p:
+        return
+    with collar._COLLAR_LOCK:
+        doc, status = upload_meta_checked(uid)
+        if status != "ok":
+            return  # never recreate missing provenance or overwrite corrupt sidecars
+        meta = dict(doc)
+        mids = list(meta.get("msg_ids") or [])
+        if msg_id and msg_id not in mids:
+            mids.append(msg_id)
+        meta["msg_ids"] = mids
+        pairs = list(meta.get("links") or [])
+        link = {"msg_id": msg_id, "from": from_agent, "to": to_agent, "project_id": project_id}
+        if link not in pairs:
+            pairs.append(link)
+        meta["links"] = pairs
+        try:
+            _write_upload_meta(uid, meta)
+        except OSError:
+            pass
+
+
+def save_upload(data, media_type, *, agent_id=None, project_id=None, msg_id=None):
     if media_type not in IMAGE_TYPES:
         raise ValueError(f"unsupported image type {media_type!r}")
     if not data or len(data) > 15 * 1024 * 1024:
         raise ValueError("image must be between 1 byte and 15 MB")
+    os.makedirs(UPLOADS, exist_ok=True)
     uid = new_id("u")
     path = os.path.join(UPLOADS, uid + IMAGE_TYPES[media_type])
-    with open(path, "wb") as f:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
         f.write(data)
+    meta = {
+        "id": uid,
+        "media_type": media_type,
+        "agent_id": agent_id,
+        "project_id": project_id,
+        "msg_ids": [msg_id] if msg_id else [],
+        "links": [],
+        "created_at": now(),
+    }
+    _write_upload_meta(uid, meta)
     return {"id": uid, "url": f"/api/uploads/{uid}", "path": path, "media_type": media_type, "bytes": len(data)}
 
 

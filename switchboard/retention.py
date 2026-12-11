@@ -104,10 +104,45 @@ def sweep_rows(store, cfg):
         out["broadcasts"] = _rows(s, "DELETE FROM broadcasts WHERE finished_at IS NOT NULL AND finished_at<?",
                                   (_before(cfg["broadcasts_days"]),))
     if cfg["notes_days"]:
-        out["notes"] = _rows(s, """DELETE FROM notes WHERE created_at<? AND id NOT IN (
-                                   SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY project ORDER BY id DESC) k
-                                                   FROM notes) WHERE k<=?)""",
-                             (_before(cfg["notes_days"]), cfg["notes_keep"]))
+        cutoff = _before(cfg["notes_days"])
+        # F14b: preserve authors of pruned notes onto any referencing work item's source_agents BEFORE deleting notes.
+        with s.tx():
+            dying = s.q(
+                """SELECT id, agent FROM notes WHERE created_at<? AND id NOT IN (
+                   SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY project ORDER BY id DESC) k
+                                   FROM notes) WHERE k<=?)""",
+                (cutoff, cfg["notes_keep"]),
+            )
+            dying_authors = {
+                int(r["id"]): r["agent"]
+                for r in dying
+                if r.get("agent") and r["agent"] not in ("owner", "system", "hub")
+            }
+            if dying_authors:
+                import re as _re
+                tag_rx = _re.compile(r"\[((?:\s*(?:#|n)\d+\s*,?)+)\]")
+                for w in s.q("SELECT id, detail, source_agents FROM work WHERE detail LIKE '%n%'"):
+                    det = w.get("detail") or ""
+                    nids = set()
+                    for grp in tag_rx.findall(det):
+                        for tok in _re.findall(r"n(\d+)", grp):
+                            nids.add(int(tok))
+                    add_agents = {dying_authors[nid] for nid in nids if nid in dying_authors}
+                    if add_agents:
+                        try:
+                            cur_srcs = set(json.loads(w.get("source_agents") or "[]"))
+                        except (TypeError, ValueError):
+                            cur_srcs = set()
+                        merged = sorted(cur_srcs | add_agents)
+                        if merged != sorted(cur_srcs):
+                            s.db.execute(
+                                "UPDATE work SET source_agents=? WHERE id=?",
+                                (json.dumps(merged), w["id"]),
+                            )
+            out["notes"] = _rows(s, """DELETE FROM notes WHERE created_at<? AND id NOT IN (
+                                       SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY project ORDER BY id DESC) k
+                                                       FROM notes) WHERE k<=?)""",
+                                 (cutoff, cfg["notes_keep"]))
     if cfg["memory_sessions"]:
         cited = sorted(memory.cited(s))  # an outline a project's memory still points at is kept whatever its age
         out["memory_sessions"] = _rows(s, f"""DELETE FROM memory_sessions WHERE state NOT IN ('pending','working') AND

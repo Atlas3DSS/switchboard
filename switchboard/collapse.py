@@ -129,6 +129,19 @@ def _project_has_active_work(hub, pid, live_agents):
     return False, None
 
 
+def _project_lead_id(hub, pid):
+    """Authoritative lead agent id for `pid` across collapse/wake (never promotes a worker because the lead collapsed)."""
+    if not pid:
+        return None
+    proj = hub.s.project(pid) if hasattr(hub.s, "project") else None
+    if proj and proj.get("lead"):
+        return proj["lead"]
+    for v in archived(hub.s).values():
+        if v.get("project") == pid and v.get("is_lead"):
+            return v.get("id")
+    return hub.lead_of(pid) if hasattr(hub, "lead_of") else None
+
+
 def candidates(hub, *, project=None, now_s=None):
     """Identify live agents eligible to collapse cleanly (non-leads after idle_minutes; leads too when project idle)."""
     now_s = time.time() if now_s is None else float(now_s)
@@ -141,7 +154,7 @@ def candidates(hub, *, project=None, now_s=None):
     for a in live:
         p = a.get("project")
         if p and p not in leads:
-            leads[p] = hub.lead_of(p) if hasattr(hub, "lead_of") else (hub.s.project(p) or {}).get("lead")
+            leads[p] = _project_lead_id(hub, p)
 
     out = []
     for a in live:
@@ -188,7 +201,7 @@ def collapse_agent(hub, aid, reason="idle auto-collapse"):
         memory.queue(hub.s, a, "idle-collapse")
     except Exception:
         pass
-    is_lead = (hub.lead_of(a["project"]) == aid) if (a.get("project") and hasattr(hub, "lead_of")) else False
+    is_lead = (_project_lead_id(hub, a["project"]) == aid) if a.get("project") else False
     snap = {
         "id": aid, "project": a.get("project"), "title": a.get("title") or aid,
         "provider": a.get("provider"), "account": a.get("account"), "model": a.get("model"),
@@ -384,15 +397,20 @@ def wake_project_lead(hub, pid, *, agent_id=None, providers=None, governor=None,
     if agent_id and agent_id in arc:
         snap = arc[agent_id]
     elif pid:
-        # Prefer the most recently collapsed lead for `pid`, else any collapsed agent for `pid`
-        mine = [v for v in arc.values() if v.get("project") == pid]
-        mine.sort(key=lambda v: (0 if v.get("is_lead") else 1, v.get("collapsed_at") or ""), reverse=False)
-        if mine:
-            # Among leads (or non-leads), newest collapsed_at wins
-            leads_only = [v for v in mine if v.get("is_lead")]
-            pool = leads_only or mine
-            pool.sort(key=lambda v: v.get("collapsed_at") or "", reverse=True)
-            snap = pool[0]
+        # Prefer configured project lead if archived, else most recently collapsed lead, else any collapsed agent
+        proj = hub.s.project(pid) if hasattr(hub.s, "project") else None
+        cfg_lead = proj.get("lead") if proj else None
+        if cfg_lead and cfg_lead in arc and arc[cfg_lead].get("project") == pid:
+            snap = arc[cfg_lead]
+        else:
+            mine = [v for v in arc.values() if v.get("project") == pid]
+            mine.sort(key=lambda v: (0 if v.get("is_lead") else 1, v.get("collapsed_at") or ""), reverse=False)
+            if mine:
+                # Among leads (or non-leads), newest collapsed_at wins
+                leads_only = [v for v in mine if v.get("is_lead")]
+                pool = leads_only or mine
+                pool.sort(key=lambda v: v.get("collapsed_at") or "", reverse=True)
+                snap = pool[0]
 
     provs = quota.parse_providers(providers=providers) or (
         (snap["provider"],) if snap and snap.get("provider") in quota.POOL_PROVIDERS else quota.POOL_PROVIDERS
@@ -413,6 +431,8 @@ def wake_project_lead(hub, pid, *, agent_id=None, providers=None, governor=None,
             fresh_sid = (chosen_prov != snap.get("provider") or
                          (chosen_prov == "antigravity" and chosen_acct != snap.get("account")))
             upd = {"gone": 0, "state": "idle", "provider": chosen_prov, "account": chosen_acct, "paused": 0}
+            if chosen_prov != snap.get("provider"):
+                upd["model"] = spawner._pick_model(chosen_prov, snap.get("model"))
             if fresh_sid:
                 upd["session_id"] = None
             hub.s.set_agent(aid, **upd)

@@ -81,7 +81,7 @@ class AutopilotTests(unittest.TestCase):
         })
         self.hosts_cfg = {
             "hosts": [
-                {"name": "gpu-node", "ssh": "v100", "desktop": False, "order": 1, "reserve": {"cores": 1, "ram_gib": 16}, "labels": []},
+                {"name": "gpu-node", "ssh": "compute-host-1", "desktop": False, "order": 1, "reserve": {"cores": 1, "ram_gib": 16}, "labels": []},
                 {"name": "local-box", "ssh": None, "desktop": True, "order": 2, "reserve": {"cores": 1, "ram_gib": 8}, "labels": []},
             ],
             "jobs": {"display_gpu": "avoid"},

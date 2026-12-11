@@ -36,7 +36,7 @@ import re
 import subprocess
 import time
 
-from . import discovery, ledger, shared, transcript
+from . import collar, discovery, ledger, shared, transcript
 from .store import STATE, iso_from_epoch, now, private_dir
 
 # `writers`: which subscriptions may write the memory, in order. The next one is used only when the one before it
@@ -203,26 +203,34 @@ def _autoclear_tail_key(aid):
 def mark_autoclear(store, agent, session_id, row_id=None):
     """Ensure the cleared conversation's full last reply is stored and un-dismissed for the owner's pane."""
     aid = agent["id"]
+    with collar._COLLAR_LOCK:
+        start_gen = collar.generation(store)
+        if collar.is_redacted(store, aid, None, verified=False):
+            return None
     path = discovery.transcript_path(agent["provider"], session_id, agent.get("account")) if session_id else None
     tail = last_tail_from(path, agent["provider"]) if path else ""
-    if row_id:
-        r = store.one("SELECT id, agent, path, provider, last_tail FROM memory_sessions WHERE id=?", (row_id,))
-        if r and r["agent"] == aid:
-            if not tail and not (r.get("last_tail") or "") and r.get("path"):
-                tail = last_tail_from(r["path"], r["provider"])
-            store.x("UPDATE memory_sessions SET why=?, last_tail=COALESCE(NULLIF(last_tail,''), ?) WHERE id=?",
-                    ("auto-cleared at its context limit", tail or None, row_id))
-            seen = store.setting("recap_seen", {}) or {}
-            if (seen.get(aid) or 0) >= row_id:
-                seen[aid] = row_id - 1
-                store.set_setting("recap_seen", seen)
-            store.set_setting(_autoclear_tail_key(aid), None)
-            return row_id
-    if tail:
-        store.set_setting(_autoclear_tail_key(aid), {
-            "n": -int(time.time()), "why": "auto-cleared at its context limit", "at": now(),
-            "from_session": session_id, "last_tail": tail,
-        })
+    with collar._COLLAR_LOCK:
+        with store.tx():
+            if collar.is_redacted(store, aid, None, verified=False) or collar.generation(store) != start_gen:
+                return None
+            if row_id:
+                r = store.one("SELECT id, agent, path, provider, last_tail FROM memory_sessions WHERE id=?", (row_id,))
+                if r and r["agent"] == aid:
+                    if not tail and not (r.get("last_tail") or "") and r.get("path"):
+                        tail = last_tail_from(r["path"], r["provider"])
+                    store.x("UPDATE memory_sessions SET why=?, last_tail=COALESCE(NULLIF(last_tail,''), ?) WHERE id=?",
+                            ("auto-cleared at its context limit", tail or None, row_id))
+                    seen = store.setting("recap_seen", {}) or {}
+                    if (seen.get(aid) or 0) >= row_id:
+                        seen[aid] = row_id - 1
+                        store.set_setting("recap_seen", seen)
+                    store.set_setting(_autoclear_tail_key(aid), None)
+                    return row_id
+            if tail:
+                store.set_setting(_autoclear_tail_key(aid), {
+                    "n": -int(time.time()), "why": "auto-cleared at its context limit", "at": now(),
+                    "from_session": session_id, "last_tail": tail,
+                })
     return None
 
 
@@ -235,6 +243,10 @@ def session_ended(hub, agent, session_id, why):
     if agent.get("provider") not in ("claude", "codex", "antigravity") or agent.get("role") in ("helper", "desk") \
             or agent.get("ghost"):
         return None  # a helper's result already went to its parent; a ghost leaves nothing in the project's memory
+    with collar._COLLAR_LOCK:
+        start_gen = collar.generation(hub)
+        if collar.is_redacted(hub, agent.get("id"), None, verified=False):
+            return None
     pid = agent.get("project")
     if not pid or pid == "unsorted" or not s.project(pid):
         return None
@@ -242,19 +254,29 @@ def session_ended(hub, agent, session_id, why):
     if not path or not os.path.exists(path):
         return None
     size = os.path.getsize(path)
-    prev = s.one("SELECT start, size, state FROM memory_sessions WHERE session_id=? ORDER BY id DESC LIMIT 1",
-                 (session_id,))
-    if prev and (prev["state"] in ("pending", "working") or size <= (prev["size"] or 0)):
+    # Fast-path precheck outside tx so we avoid reading transcript tails when already pending/unchanged
+    prev0 = s.one("SELECT start, size, state FROM memory_sessions WHERE session_id=? ORDER BY id DESC LIMIT 1",
+                  (session_id,))
+    if prev0 and (prev0["state"] in ("pending", "working") or size <= (prev0["size"] or 0)):
         return None
-    # Only what was added since the last outline. A part that was too short, over the cap or failed is read again
-    # with it: a failure is never retried by itself, but it does not lose that part of the conversation for good.
-    start = ((prev["start"] if prev["state"] in ("skipped", "capped", "failed") else prev["size"]) or 0) if prev else 0
     tail = last_tail_from(path, agent["provider"])
-    cur = s.x("""INSERT INTO memory_sessions(project,agent,provider,account,model,session_id,path,why,state,start,size,
-                 last_tail,created_at) VALUES(?,?,?,?,?,?,?,?,'pending',?,?,?,?)""",
-              (pid, agent["id"], agent["provider"], agent.get("account"), agent.get("model"), session_id, path, why,
-               start, size, tail or None, now()))
-    return cur.lastrowid
+    # V5-S2-10: re-check existing pending/working/size row AND insert atomically in one store.tx().
+    with collar._COLLAR_LOCK:
+        with s.tx():
+            if collar.is_redacted(hub, agent.get("id"), None, verified=False) or collar.generation(hub) != start_gen:
+                return None
+            prev = s.one("SELECT start, size, state FROM memory_sessions WHERE session_id=? ORDER BY id DESC LIMIT 1",
+                         (session_id,))
+            if prev and (prev["state"] in ("pending", "working") or size <= (prev["size"] or 0)):
+                return None
+            # Only what was added since the last outline. A part that was too short, over the cap or failed is read again
+            # with it: a failure is never retried by itself, but it does not lose that part of the conversation for good.
+            start = ((prev["start"] if prev["state"] in ("skipped", "capped", "failed") else prev["size"]) or 0) if prev else 0
+            cur = s.x("""INSERT INTO memory_sessions(project,agent,provider,account,model,session_id,path,why,state,start,size,
+                         last_tail,created_at) VALUES(?,?,?,?,?,?,?,?,'pending',?,?,?,?)""",
+                      (pid, agent["id"], agent["provider"], agent.get("account"), agent.get("model"), session_id, path, why,
+                       start, size, tail or None, now()))
+            return cur.lastrowid
 
 
 def idle_sweep(hub):
@@ -462,14 +484,69 @@ def check_memory(reply, current, allowed):
 
 
 # ---------- the model calls ----------
-def _call(hub, row, system, prompt, cfg, spent):
+def _check_submit(hub, row, expected_gen=None, pre_submit=None):
+    """Revalidate source collar and generation immediately before every writer dispatch or retry (F12a)."""
+    with collar._COLLAR_LOCK:
+        if pre_submit is not None:
+            pre_submit()
+        aid = row.get("agent") if isinstance(row, dict) else None
+        if aid and collar.is_redacted(hub, aid, None, verified=False):
+            raise _CollarRedactedAbort()
+        gen = expected_gen if expected_gen is not None else (row.get("_expected_gen") if isinstance(row, dict) else None)
+        if gen is not None and collar.generation(hub) != gen:
+            raise _CollarRedactedAbort()
+
+
+def _run_subprocess_checked(argv, input_text, *, cwd, env, timeout, check_fn=None):
+    """Stage input bytes outside `_COLLAR_LOCK`, then verify collar/generation AND spawn `Popen` atomically
+    under `_COLLAR_LOCK`, releasing the lock before blocking on `proc.communicate()` (F12a + V5-S2-06)."""
+    import tempfile as _tempfile
+    with _tempfile.TemporaryFile(mode="w+b") as pf:
+        pf.write(str(input_text).encode("utf-8"))
+        pf.flush()
+        pf.seek(0)
+        if check_fn is not None:
+            with collar._COLLAR_LOCK:
+                check_fn()
+                proc = subprocess.Popen(argv, stdin=pf, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        text=True, cwd=cwd, env=env)
+        else:
+            proc = subprocess.Popen(argv, stdin=pf, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, cwd=cwd, env=env)
+    try:
+        out_s, err_s = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise
+    return subprocess.CompletedProcess(argv, proc.returncode, out_s, err_s)
+
+
+def _dispatch_call(hub, row, system, prompt, cfg, spent, *, expected_gen=None, pre_submit=None):
+    """Invoke `_call` while preserving compatibility with 6-argument test monkeypatches."""
+    _check_submit(hub, row, expected_gen=expected_gen, pre_submit=pre_submit)
+    call_row = {**row, "_expected_gen": expected_gen} if isinstance(row, dict) and expected_gen is not None else row
+    if _call is _REAL_CALL:
+        return _call(hub, call_row, system, prompt, cfg, spent, expected_gen=expected_gen, pre_submit=pre_submit)
+    return _call(hub, call_row, system, prompt, cfg, spent)
+
+
+def _call(hub, row, system, prompt, cfg, spent, *, expected_gen=None, pre_submit=None):
     """One call to the small model. Returns its text; adds what it cost to `spent`.
-    The writers are tried in order; the next is used only when the one before cannot be reached at all."""
+    The writers are tried in order; the next is used only when the one before cannot be reached at all.
+    Revalidates collar/generation immediately before EVERY writer attempt and retry (F12a)."""
     first = None
     for w in cfg.get("writers") or ["claude"]:
+        _check_submit(hub, row, expected_gen=expected_gen, pre_submit=pre_submit)
+        fn = {"claude": _call_claude, "antigravity": _call_antigravity, "codex": _call_codex}[w]
         try:
-            return {"claude": _call_claude, "antigravity": _call_antigravity, "codex": _call_codex}[w](
-                hub, row, system, prompt, cfg, spent)
+            if fn is _REAL_CALL_CLAUDE:
+                return fn(hub, row, system, prompt, cfg, spent, expected_gen=expected_gen, pre_submit=pre_submit)
+            if fn is _REAL_CALL_ANTIGRAVITY:
+                return fn(hub, row, system, prompt, cfg, spent, expected_gen=expected_gen, pre_submit=pre_submit)
+            if fn is _REAL_CALL_CODEX:
+                return fn(hub, row, system, prompt, cfg, spent, expected_gen=expected_gen, pre_submit=pre_submit)
+            return fn(hub, row, system, prompt, cfg, spent)
         except (RuntimeError, OSError, subprocess.SubprocessError) as e:
             gone = isinstance(e, (OSError, ConnectionError)) or (w == "claude" and NO_ACCESS.search(str(e)))
             if w == "claude" and not gone:
@@ -478,7 +555,7 @@ def _call(hub, row, system, prompt, cfg, spent):
     raise first or RuntimeError("no memory writer is set")
 
 
-def _call_claude(hub, row, system, prompt, cfg, spent):
+def _call_claude(hub, row, system, prompt, cfg, spent, *, expected_gen=None, pre_submit=None):
     account = row["account"] if row["provider"] == "claude" else hub.default_accounts().get("claude")
     # An account whose login has expired answers in a tenth of a second and costs nothing: the next Claude account is
     # tried, the handoff reserve last.
@@ -491,7 +568,13 @@ def _call_claude(hub, row, system, prompt, cfg, spent):
         raise ConnectionError("no Claude account")
     err = None
     for acct in ([account] if account else []) + others:
+        _check_submit(hub, row, expected_gen=expected_gen, pre_submit=pre_submit)
         try:
+            if _call_on is _REAL_CALL_ON:
+                return _call_on(
+                    acct, system, prompt, cfg, spent,
+                    check_fn=lambda: _check_submit(hub, row, expected_gen=expected_gen, pre_submit=pre_submit),
+                )
             return _call_on(acct, system, prompt, cfg, spent)
         except RuntimeError as e:
             if not NO_ACCESS.search(str(e)):
@@ -500,29 +583,48 @@ def _call_claude(hub, row, system, prompt, cfg, spent):
     raise err
 
 
-def _call_antigravity(hub, row, system, prompt, cfg, spent):
+def _call_antigravity(hub, row, system, prompt, cfg, spent, *, expected_gen=None, pre_submit=None):
     """The same call on the Google AI subscription: agy in print mode, sandboxed, text only (antigravity.consult). agy has
     no system-prompt flag, so the instructions lead the one message."""
+    import inspect as _inspect
     from . import antigravity
     model = cfg["writer_models"]["antigravity"]
-    text, u = antigravity.consult(model, [antigravity.TEXT_ONLY + "\n\n" + system + "\n\n" + prompt], TIMEOUT_S)
+    payload = [antigravity.TEXT_ONLY + "\n\n" + system + "\n\n" + prompt]
+    check_fn = lambda: _check_submit(hub, row, expected_gen=expected_gen, pre_submit=pre_submit)
+    check_fn()
+    # F12a: NEVER catch TypeError to retry without pre_spawn; inspect signature so real antigravity.consult always
+    # receives pre_spawn and only legacy 3-arg test stubs take the 3-arg call.
+    try:
+        params = _inspect.signature(antigravity.consult).parameters
+        supports_pre_spawn = (
+            "pre_spawn" in params
+            or any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in params.values())
+        )
+    except (TypeError, ValueError):
+        supports_pre_spawn = True
+    if supports_pre_spawn:
+        text, u = antigravity.consult(model, payload, TIMEOUT_S, pre_spawn=check_fn)
+    else:
+        check_fn()
+        text, u = antigravity.consult(model, payload, TIMEOUT_S)
     for k in ("in_tokens", "out_tokens"):
         spent[k] = (spent.get(k) or 0) + (int(u[k]) if str(u.get(k)).isdigit() else 0)
     return text
 
 
-def _call_codex(hub, row, system, prompt, cfg, spent):
+def _call_codex(hub, row, system, prompt, cfg, spent, *, expected_gen=None, pre_submit=None):
     """The same call on the OpenAI subscription: `codex exec`, read-only sandbox, nothing kept, the last message read
     from a file."""
     from .terminals import cli_bin
     private_dir(WORKDIR)
     env = {k: v for k, v in os.environ.items() if k not in ("SB_AGENT", "SB_TURN", "SB_HOP")}
     out = os.path.join(WORKDIR, f"codex-{os.getpid()}-{time.time_ns()}.txt")
+    argv = [cli_bin("codex"), "exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only",
+            "-m", cfg["writer_models"]["codex"], "-o", out, "-"]
+    full_input = "Answer with text only; use no tool.\n\n" + system + "\n\n" + prompt
+    check_fn = lambda: _check_submit(hub, row, expected_gen=expected_gen, pre_submit=pre_submit)
     try:
-        r = subprocess.run([cli_bin("codex"), "exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only",
-                            "-m", cfg["writer_models"]["codex"], "-o", out, "-"],
-                           input="Answer with text only; use no tool.\n\n" + system + "\n\n" + prompt,
-                           capture_output=True, text=True, timeout=TIMEOUT_S, cwd=WORKDIR, env=env)
+        r = _run_subprocess_checked(argv, full_input, cwd=WORKDIR, env=env, timeout=TIMEOUT_S, check_fn=check_fn)
         if r.returncode:
             raise ConnectionError(f"exit {r.returncode}: {(r.stderr or r.stdout).strip()[-600:]}")
         with open(out) as f:
@@ -537,7 +639,13 @@ def _call_codex(hub, row, system, prompt, cfg, spent):
     return text
 
 
-def _call_on(account, system, prompt, cfg, spent):
+_REAL_CALL = _call
+_REAL_CALL_CLAUDE = _call_claude
+_REAL_CALL_ANTIGRAVITY = _call_antigravity
+_REAL_CALL_CODEX = _call_codex
+
+
+def _call_on(account, system, prompt, cfg, spent, *, check_fn=None):
     from .terminals import cli_bin
     env = discovery.account_env(account, "claude")
     for k in ("SB_AGENT", "SB_TURN", "SB_HOP"):
@@ -547,7 +655,7 @@ def _call_on(account, system, prompt, cfg, spent):
     argv = [cli_bin("claude"), "-p", "--model", cfg["model"], "--tools", "", "--strict-mcp-config", "--mcp-config",
             '{"mcpServers":{}}', "--setting-sources", "", "--system-prompt", system, "--no-session-persistence",
             "--disable-slash-commands", "--output-format", "json"]
-    r = subprocess.run(argv, input=prompt, capture_output=True, text=True, timeout=TIMEOUT_S, cwd=WORKDIR, env=env)
+    r = _run_subprocess_checked(argv, prompt, cwd=WORKDIR, env=env, timeout=TIMEOUT_S, check_fn=check_fn)
     if r.returncode:
         raise RuntimeError(f"exit {r.returncode}: {(r.stderr or r.stdout).strip()[-600:]}")
     d = json.loads(r.stdout)
@@ -561,14 +669,51 @@ def _call_on(account, system, prompt, cfg, spent):
     return d.get("result") or ""
 
 
-def outline_conversation(hub, row, entries, cfg, spent):
+_REAL_CALL_ON = _call_on
+
+
+class _CollarRedactedAbort(Exception):
+    """Raised when a panel becomes redacted or collar generation advances mid-memory run."""
+
+
+SAFE_HEADINGS = frozenset(MEMORY_HEADS) | frozenset(OUTLINE_HEADS)
+
+
+def _strip_redacted_lines(text):
+    """Drop [BLINDED] lines before feeding prior project memory into an external writer prompt."""
+    out = []
+    for ln in (text or "").splitlines():
+        if collar.REDACTED_MARKER in ln:
+            continue
+        out.append(ln)
+    return "\n".join(out).strip()
+
+
+def _is_safe_heading(raw):
+    """True iff `raw` is a fixed structural heading with no embedded citations/custom prose."""
+    s_line = (raw or "").strip()
+    if not s_line or s_line.startswith(("- ", "* ")) or tags_of(s_line):
+        return False
+    bare = s_line.strip("#* :").upper()
+    return bare in SAFE_HEADINGS
+
+
+def outline_conversation(hub, row, entries, cfg, spent, *, expected_gen=None):
     """(gist, outline dict) for one part of a conversation: one call per piece, every point checked."""
+    def _guard():
+        if collar.is_redacted(hub, row.get("agent"), None, verified=False):
+            raise _CollarRedactedAbort()
+        if expected_gen is not None and collar.generation(hub) != expected_gen:
+            raise _CollarRedactedAbort()
+
+    _guard()
     p = hub.s.project(row["project"]) or {}
     earlier = hub.s.one("SELECT id, summary FROM memory_sessions WHERE session_id=? AND id<? AND summary IS NOT NULL "
                         "ORDER BY id DESC LIMIT 1", (row["session_id"], row["id"]))
     pieces, unread = pack(entries)
     sections, gists, dropped = {}, [], 0
     for k, lines in enumerate(pieces):
+        _guard()  # F12: recheck collar/generation before EVERY chunk submitted to the writer
         first = int(lines[0][1:lines[0].index("]")])
         last = int(lines[-1][1:lines[-1].index("]")])
         prompt = (f"PROJECT: {row['project']} - {p.get('name') or ''}\nAGENT: {row['agent']} ({row['provider']} "
@@ -577,7 +722,12 @@ def outline_conversation(hub, row, entries, cfg, spent):
                   + (f"THIS IS PIECE {k + 1} OF {len(pieces)} OF A LONG CONVERSATION.\n" if len(pieces) > 1 else "")
                   + (f"SO FAR: {' '.join(gists)}\n" if gists else "")
                   + f"\nMESSAGES {first} TO {last}:\n" + "\n".join(lines) + "\n")
-        gist, kept, bad = check_outline(_call(hub, row, SYSTEM_OUTLINE, prompt, cfg, spent), entries, first, last)
+        raw_reply = _dispatch_call(
+            hub, row, SYSTEM_OUTLINE, prompt, cfg, spent,
+            expected_gen=expected_gen, pre_submit=_guard,
+        )
+        _guard()
+        gist, kept, bad = check_outline(raw_reply, entries, first, last)
         dropped += bad
         if gist:
             gists.append(gist)
@@ -588,14 +738,21 @@ def outline_conversation(hub, row, entries, cfg, spent):
     return _one_line(" Then: ".join(gists), GIST_CAP), outline
 
 
-def rewrite_memory(hub, row, outline, cfg, spent):
+def rewrite_memory(hub, row, outline, cfg, spent, *, expected_gen=None):
     """Rewrite the project's memory from one checked outline and the notes left since the last rewrite."""
+    if collar.is_redacted(hub, row.get("agent"), None, verified=False):
+        return {"redacted": True, "kept": True}
+    if expected_gen is not None and collar.generation(hub) != expected_gen:
+        return {"redacted": True, "kept": True}
     s, pid = hub.s, row["project"]
     cur = s.one("SELECT * FROM memory WHERE project=?", (pid,)) or {}
-    current = cur.get("text") or ""
+    raw_current = cur.get("text") or ""
+    # F12: filter prior project memory contributions from redacted agents BEFORE sending to external writer.
+    current = _strip_redacted_lines(_redact_memory_text(hub, pid, raw_current, None, viewer_verified=False))
     notes = s.q("SELECT id, agent, COALESCE(kind, 'note') AS kind, text, created_at FROM notes "
                 "WHERE project=? AND id>? ORDER BY id DESC LIMIT ?",
                 (pid, cur.get("notes_through") or 0, NOTES_GIVEN))[::-1]
+    notes = [n for n in notes if not collar.is_redacted(hub, n.get("agent"), None, verified=False)]
     if not outline["sections"] and not notes:
         return None
     p = s.project(pid) or {}
@@ -607,11 +764,29 @@ def rewrite_memory(hub, row, outline, cfg, spent):
               f"OUTLINE #{row['id']} (agent {row['agent']}, {row['created_at'][:10]}; cite it as [#{row['id']}]):\n"
               f"{render_outline(outline) or '(no points)'}\n\nNEW NOTES:\n"
               + ("\n".join(_fmt_note(n) for n in notes) or "(none)") + "\n")
+    if collar.is_redacted(hub, row.get("agent"), None, verified=False):
+        return {"redacted": True, "kept": True}
+    if expected_gen is not None and collar.generation(hub) != expected_gen:
+        return {"redacted": True, "kept": True}
     allowed = tags_of(current) | {f"#{row['id']}"} | {f"n{n['id']}" for n in notes}
-    text, dropped = check_memory(_call(hub, row, SYSTEM_MEMORY, prompt, cfg, spent), current, allowed)
+    try:
+        raw_mem_reply = _dispatch_call(
+            hub, row, SYSTEM_MEMORY, prompt, cfg, spent, expected_gen=expected_gen,
+        )
+    except _CollarRedactedAbort:
+        return {"redacted": True, "kept": True}
+    text, dropped = check_memory(raw_mem_reply, current, allowed)
     if not text:  # an empty or wholly unsupported rewrite never wipes what was there
         return {"lines_dropped": dropped, "kept": True}
-    store_memory(s, pid, text, f"outline #{row['id']}", cfg, notes_through=notes[-1]["id"] if notes else None, count=1)
+    if collar.is_redacted(hub, row.get("agent"), None, verified=False):
+        return {"redacted": True, "kept": True}
+    committed = store_memory(
+        s, pid, text, f"outline #{row['id']}", cfg,
+        notes_through=notes[-1]["id"] if notes else None,
+        count=1, source_agent=row.get("agent"), expected_gen=expected_gen,
+    )
+    if not committed:
+        return {"redacted": True, "kept": True}
     return {"lines_dropped": dropped}
 
 
@@ -622,23 +797,39 @@ def _open_work(s, project, agent=None):
                "ORDER BY id", (*WORK_OPEN, project, agent))
 
 
-def _work_lines(items):
-    return "\n".join(f"#{w['id']} [{w['status']}] {w['title']}" + (f" - {_one_line(redact(w['detail']), 200)}"
-                                                                   if w["detail"] else "") for w in items)
-
-
-def _close(hub, w, verb, note, agent=None):
+def _work_lines(items, hub=None):
+    """Format open work items for provider prompts, masking any redacted contributor detail (V5-S2-02)."""
     from . import fleet
-    fleet.work_update(hub, w["id"], {"status": verb, "note": note, "from": "hub"})
+    out = []
+    for raw_w in items:
+        w = fleet._project_work_row(hub, raw_w, viewer=None, viewer_verified=False) if hub is not None else raw_w
+        detail = "" if (w.get("redacted") or not w.get("detail") or collar.REDACTED_MARKER in str(w.get("detail"))) else w["detail"]
+        out.append(f"#{w['id']} [{w['status']}] {w['title']}" + (f" - {_one_line(redact(detail), 200)}" if detail else ""))
+    return "\n".join(out)
+
+
+def _close(hub, w, verb, note, agent=None, *, source_agents=None):
+    from . import fleet
+    srcs = [a for a in (source_agents or ()) if a and a not in ("owner", "system", "hub")]
+    if agent and agent not in ("owner", "system", "hub") and agent not in srcs:
+        srcs.append(agent)
+    upd = {"status": verb, "note": note, "from": "hub"}
+    if srcs:
+        upd["source_agents"] = srcs
+    fleet.work_update(hub, w["id"], upd)
     if agent and hub.s.agent(agent):
         hub.s.event(agent, "system", f"work #{w['id']} marked {verb} by the hub: {note[:160]}")
 
 
-def close_work(hub, row, outline, cfg, spent):
+def close_work(hub, row, outline, cfg, spent, *, expected_gen=None):
     """Items on the queue that this conversation's outline shows finished are closed, each with the point that shows
     it. The owner should not have to click Done for work an agent already reported: the small model matches items to
     DONE (and DECIDED, for a cancellation) points, and the hub keeps only claims that cite such a point. Returns the
     ids it closed."""
+    if collar.is_redacted(hub, row.get("agent"), None, verified=False):
+        return []
+    if expected_gen is not None and collar.generation(hub) != expected_gen:
+        return []
     items = _open_work(hub.s, row["project"], row["agent"])
     points, k = {}, 0
     for sec in outline.get("sections") or []:
@@ -648,11 +839,18 @@ def close_work(hub, row, outline, cfg, spent):
     if not items or not any(h in ("DONE", "DECIDED") for h, _ in points.values()):
         return []
     p = hub.s.project(row["project"]) or {}
-    prompt = (f"PROJECT: {row['project']} - {p.get('name') or ''}\n\nOPEN ITEMS:\n{_work_lines(items)}\n\n"
+    prompt = (f"PROJECT: {row['project']} - {p.get('name') or ''}\n\nOPEN ITEMS:\n{_work_lines(items, hub=hub)}\n\n"
               f"OUTLINE #{row['id']} (agent {row['agent']}, {row['created_at'][:10]}):\n"
               + "\n".join(f"P{n} ({h}) {q['t']} [{', '.join(str(m) for m in q['m'])}]" for n, (h, q) in points.items())
               + "\n")
-    reply = _call(hub, row, SYSTEM_WORK, prompt, cfg, spent)
+    try:
+        reply = _dispatch_call(hub, row, SYSTEM_WORK, prompt, cfg, spent, expected_gen=expected_gen)
+    except _CollarRedactedAbort:
+        return []
+    if collar.is_redacted(hub, row.get("agent"), None, verified=False):
+        return []
+    if expected_gen is not None and collar.generation(hub) != expected_gen:
+        return []
     by_id, closed = {w["id"]: w for w in items}, []
     for m in re.finditer(r"#(\d+)\s+(done|dropped)\s+P(\d+)", reply or "", re.I):
         wid, verb, n = int(m.group(1)), m.group(2).lower(), int(m.group(3))
@@ -663,7 +861,12 @@ def close_work(hub, row, outline, cfg, spent):
             continue
         note = (f"closed by the hub from conversation #{row['id']} ({row['agent']}, {row['created_at'][:10]}): "
                 f"{q['t']} [#{row['id']} m{','.join(str(x) for x in q['m'])}]")
-        _close(hub, by_id[wid], verb, note, row["agent"])
+        with collar._COLLAR_LOCK:
+            if collar.is_redacted(hub, row.get("agent"), None, verified=False):
+                break
+            if expected_gen is not None and collar.generation(hub) != expected_gen:
+                break
+            _close(hub, by_id[wid], verb, note, row["agent"], source_agents=[row.get("agent")])
         closed.append(wid)
     return closed
 
@@ -672,12 +875,16 @@ def sweep_work(hub, pid, account, cfg=None, spent=None):
     """Catch-up for a backlog: items the project's running memory already shows finished are closed, each citing the
     memory line. Returns the ids it closed."""
     s = hub.s
+    start_gen = collar.generation(hub)
     cur = s.one("SELECT text FROM memory WHERE project=?", (pid,))
     items = _open_work(s, pid)
     if not cur or not (cur["text"] or "").strip() or not items:
         return []
+    safe_mem = _strip_redacted_lines(_redact_memory_text(hub, pid, cur["text"], None, viewer_verified=False))
+    if not safe_mem:
+        return []
     lines, head, k = {}, None, 0
-    for raw in cur["text"].splitlines():
+    for raw in safe_mem.splitlines():
         if not raw.strip():
             continue
         h = _heading(raw)
@@ -689,38 +896,72 @@ def sweep_work(hub, pid, account, cfg=None, spent=None):
     if not lines:
         return []
     p = s.project(pid) or {}
-    prompt = (f"PROJECT: {pid} - {p.get('name') or ''}\n\nOPEN ITEMS:\n{_work_lines(items)}\n\nMEMORY:\n"
+    prompt = (f"PROJECT: {pid} - {p.get('name') or ''}\n\nOPEN ITEMS:\n{_work_lines(items, hub=hub)}\n\nMEMORY:\n"
               + "\n".join(f"{'[' + h + '] ' if h else ''}L{n} {t}" for n, (h, t) in lines.items()) + "\n")
     row = {"project": pid, "agent": None, "provider": "claude", "account": account, "id": 0}
-    reply = _call(hub, row, SYSTEM_MEMORY_SWEEP, prompt, cfg or settings(s), spent if spent is not None else {})
+    try:
+        reply = _dispatch_call(
+            hub, row, SYSTEM_MEMORY_SWEEP, prompt,
+            cfg or settings(s), spent if spent is not None else {},
+            expected_gen=start_gen,
+        )
+    except _CollarRedactedAbort:
+        return []
+    sess_agents = {r["id"]: r["agent"] for r in s.q("SELECT id, agent FROM memory_sessions WHERE project=?", (pid,))}
+    note_agents = {r["id"]: r["agent"] for r in s.q("SELECT id, agent FROM notes WHERE project=?", (pid,))}
     by_id, closed = {w["id"]: w for w in items}, []
     for m in re.finditer(r"#(\d+)\s+done\s+L(\d+)", reply or "", re.I):
         wid, n = int(m.group(1)), int(m.group(2))
         if wid not in by_id or n not in lines or wid in closed or (lines[n][0] or "").startswith("OPEN"):
             continue
-        _close(hub, by_id[wid], "done", f"closed by the hub from the project memory: {lines[n][1][:300]}",
-               by_id[wid]["agent"])
+        line_txt = lines[n][1]
+        srcs = set()
+        for t in tags_of(line_txt):
+            if t.startswith("#") and sess_agents.get(int(t[1:])):
+                srcs.add(sess_agents[int(t[1:])])
+            elif t.startswith("n") and note_agents.get(int(t[1:])):
+                srcs.add(note_agents[int(t[1:])])
+        with collar._COLLAR_LOCK:
+            if collar.generation(hub) != start_gen:
+                break
+            if any(collar.is_redacted(hub, a, None, verified=False) for a in srcs):
+                continue
+            _close(hub, by_id[wid], "done", f"closed by the hub from the project memory: {line_txt[:300]}",
+                   by_id[wid]["agent"], source_agents=sorted(srcs))
         closed.append(wid)
     return closed
 
 
-def store_memory(s, pid, text, why, cfg=None, notes_through=None, count=0):
+def store_memory(s, pid, text, why, cfg=None, notes_through=None, count=0, source_agent=None, *, expected_gen=None):
     """Replace a project's memory, keeping the text it replaces (the last `versions` of them)."""
     keep = (cfg or settings(s))["versions"]
-    with s.tx():
-        cur = s.one("SELECT * FROM memory WHERE project=?", (pid,)) or {}
-        if (cur.get("text") or "") == text and notes_through is None and not count:
-            return
-        if cur.get("text") and cur["text"] != text:
-            s.x("INSERT INTO memory_versions(project,text,written_at,replaced_at,replaced_by) VALUES(?,?,?,?,?)",
-                (pid, cur["text"], cur.get("updated_at"), now(), why))
-            s.x("DELETE FROM memory_versions WHERE project=? AND id NOT IN (SELECT id FROM memory_versions WHERE "
-                "project=? ORDER BY id DESC LIMIT ?)", (pid, pid, keep))
-        s.x("""INSERT INTO memory(project,text,updated_at,sessions,notes_through) VALUES(?,?,?,?,?)
-               ON CONFLICT(project) DO UPDATE SET text=excluded.text, updated_at=excluded.updated_at,
-               sessions=memory.sessions+excluded.sessions,
-               notes_through=COALESCE(excluded.notes_through, memory.notes_through)""",
-            (pid, text, now(), count, notes_through))
+    # F12b: verify source authorization and expected_gen INSIDE the active SQLite transaction.
+    with collar._COLLAR_LOCK:
+        with s.tx():
+            if source_agent and collar.is_redacted(s, source_agent, None, verified=False):
+                return False
+            if expected_gen is not None and collar.generation(s) != expected_gen:
+                return False
+            cur = s.one("SELECT * FROM memory WHERE project=?", (pid,)) or {}
+            if (cur.get("text") or "") == text and notes_through is None and not count:
+                return True
+            if cur.get("text") and cur["text"] != text:
+                s.x("INSERT INTO memory_versions(project,text,written_at,replaced_at,replaced_by) VALUES(?,?,?,?,?)",
+                    (pid, cur["text"], cur.get("updated_at"), now(), why))
+                s.x("DELETE FROM memory_versions WHERE project=? AND id NOT IN (SELECT id FROM memory_versions WHERE "
+                    "project=? ORDER BY id DESC LIMIT ?)", (pid, pid, keep))
+            s.x("""INSERT INTO memory(project,text,updated_at,sessions,notes_through) VALUES(?,?,?,?,?)
+                   ON CONFLICT(project) DO UPDATE SET text=excluded.text, updated_at=excluded.updated_at,
+                   sessions=memory.sessions+excluded.sessions,
+                   notes_through=COALESCE(excluded.notes_through, memory.notes_through)""",
+                (pid, text, now(), count, notes_through))
+            if source_agent:
+                srcs = dict(s.setting("memory_sources", {}) or {})
+                cur_list = set(srcs.get(pid) or [])
+                cur_list.add(source_agent)
+                srcs[pid] = sorted(cur_list)
+                s.set_setting("memory_sources", srcs)
+            return True
 
 
 def calls_today(store):
@@ -736,10 +977,19 @@ def recover(store):
 def tick(hub):
     """One queued conversation per call, oldest first, so a project's memory is rewritten in order."""
     s = hub.s
-    row = s.one("SELECT * FROM memory_sessions WHERE state='pending' ORDER BY id LIMIT 1")
-    if not row:
-        return None
-    s.x("UPDATE memory_sessions SET state='working' WHERE id=?", (row["id"],))
+    with collar._COLLAR_LOCK:
+        with s.tx():
+            row = s.one("SELECT * FROM memory_sessions WHERE state='pending' ORDER BY id LIMIT 1")
+            if not row:
+                return None
+            start_gen = collar.generation(hub)
+            # D13/F12: recheck collar authorization when claiming pending work.
+            if collar.is_redacted(hub, row.get("agent"), None, verified=False):
+                upd = {"state": "skipped", "note": "redacted: panel collared/blinded", "summary": None, "outline": None,
+                       "first_ask": None, "last_ask": None, "last_said": None, "last_tail": None, "done_at": now()}
+                s.x(f"UPDATE memory_sessions SET {', '.join(k + '=?' for k in upd)} WHERE id=?", (*upd.values(), row["id"]))
+                return {**row, **upd}
+            s.x("UPDATE memory_sessions SET state='working' WHERE id=?", (row["id"],))
     cfg = settings(s)
     upd, spent = {"state": "done", "note": None}, {}
     try:
@@ -749,14 +999,19 @@ def tick(hub):
             said = [t for r, t, _ in entries if r == "assistant"]
             if said:
                 upd["last_tail"] = said[-1][:transcript.TEXT_CAP]
-        if sum(len(_shown(t)) for _, t, _ in entries) < MIN_CHARS or not upd["first_ask"]:
+        if collar.is_redacted(hub, row.get("agent"), None, verified=False) or collar.generation(hub) != start_gen:
+            raise _CollarRedactedAbort()
+        elif sum(len(_shown(t)) for _, t, _ in entries) < MIN_CHARS or not upd["first_ask"]:
             upd.update(state="skipped", note="too short to outline")
         elif not cfg["enabled"]:
             upd.update(state="capped", note="project memory is switched off")
         elif calls_today(s) >= cfg["daily_cap"]:
             upd.update(state="capped", note=f"daily cap of {cfg['daily_cap']} conversations reached")
         else:
-            gist, outline = outline_conversation(hub, row, entries, cfg, spent)
+            gist, outline = outline_conversation(hub, row, entries, cfg, spent, expected_gen=start_gen)
+            # D13/F12: recheck collar authorization & generation right before publishing derived summary/outline/memory!
+            if collar.is_redacted(hub, row.get("agent"), None, verified=False) or collar.generation(hub) != start_gen:
+                raise _CollarRedactedAbort()
             upd.update(summary=gist, outline=json.dumps(outline))
             notes = []
             if outline["dropped"]:
@@ -764,24 +1019,38 @@ def tick(hub):
             if outline["unread"]:
                 notes.append(f"messages {outline['unread'][0]}-{outline['unread'][1]} were not read (too long)")
             try:
-                res = rewrite_memory(hub, row, outline, cfg, spent)
+                res = rewrite_memory(hub, row, outline, cfg, spent, expected_gen=start_gen)
+                if res and res.get("redacted"):
+                    raise _CollarRedactedAbort()
                 if res and res.get("lines_dropped"):
                     notes.append(f"{res['lines_dropped']} memory lines left out: they cited no source")
                 if res and res.get("kept"):
                     notes.append("memory left as it was: the rewrite had nothing supported in it")
+            except _CollarRedactedAbort:
+                raise
             except Exception as e:  # the outline stands on its own
                 notes.append(f"memory not rewritten ({type(e).__name__}: {e})"[:300])
             try:
-                closed = close_work(hub, row, outline, cfg, spent)
+                closed = close_work(hub, row, outline, cfg, spent, expected_gen=start_gen)
                 if closed:
                     notes.append("closed work " + ", ".join(f"#{w}" for w in closed))
             except Exception as e:
                 notes.append(f"work queue not checked ({type(e).__name__}: {e})"[:300])
             upd["note"] = "; ".join(notes) or None
+    except _CollarRedactedAbort:
+        upd = {"state": "skipped", "note": "redacted: panel collared/blinded", "summary": None, "outline": None,
+               "first_ask": None, "last_ask": None, "last_said": None, "last_tail": None}
     except Exception as e:  # not retried: a call that fails twice costs twice
         upd.update(state="failed", note=f"{type(e).__name__}: {e}"[:300])
-    upd.update(spent, done_at=now())
-    s.x(f"UPDATE memory_sessions SET {', '.join(k + '=?' for k in upd)} WHERE id=?", (*upd.values(), row["id"]))
+    # F12b: serialize final session commit under _COLLAR_LOCK -> store.tx() with generation verification
+    # for ALL outcomes (done, failed, capped, skipped) so transcript-derived fields are never persisted stale.
+    with collar._COLLAR_LOCK:
+        with s.tx():
+            if collar.is_redacted(hub, row.get("agent"), None, verified=False) or collar.generation(hub) != start_gen:
+                upd = {"state": "skipped", "note": "redacted: panel collared/blinded", "summary": None, "outline": None,
+                       "first_ask": None, "last_ask": None, "last_said": None, "last_tail": None}
+            upd.update(spent, done_at=now())
+            s.x(f"UPDATE memory_sessions SET {', '.join(k + '=?' for k in upd)} WHERE id=?", (*upd.values(), row["id"]))
     return {**row, **upd}
 
 
@@ -863,7 +1132,85 @@ def verified_lessons(scope, query="", top_k=5, max_chars=2400):
     return ledger.retrieve_verified_lessons(scope, query=query, top_k=top_k, max_chars=max_chars)
 
 
-def view(hub, pid=None, viewer=None, n=8):
+def _redacted_entry(r, full=False):
+    """Return a memory_sessions row with transcript-derived text replaced by `[BLINDED]`."""
+    out = _entry(r, full=False)
+    for k in ("summary", "note", "first_ask", "last_ask", "last_said"):
+        if out.get(k) is not None or k == "summary":
+            out[k] = collar.REDACTED_MARKER
+    out["path"] = None
+    out["transcript_on_disk"] = False
+    out["redacted"] = True
+    if full:
+        out["outline"] = collar.REDACTED_MARKER
+    return out
+
+
+def _redact_memory_text(hub, pid, text, viewer, *, viewer_verified=False):
+    """Redact lines (and unrecognized headings) in project-wide memory derived from collared/blinded agents.
+
+    When any project evidence or contributor is redacted for `(viewer, viewer_verified)`, every non-empty line
+    must either be a fixed structural heading (`_is_safe_heading`) or carry ONLY positively resolved readable
+    provenance tags (`#sid` or `n<id>` belonging to a non-redacted source in `pid`); custom/unrecognized
+    headings, unresolved numeric citations, and uncited lines are redacted to `[BLINDED]` (F13a).
+    """
+    if not text:
+        return ""
+    s = hub.s
+    sess_rows = s.q("SELECT id, agent, state FROM memory_sessions WHERE project=?", (pid,))
+    redacted_sids = set()
+    readable_sids = set()
+    for r in sess_rows:
+        if collar.is_redacted(hub, r.get("agent"), viewer, verified=viewer_verified):
+            redacted_sids.add(r["id"])
+        else:
+            readable_sids.add(r["id"])
+    note_rows = s.q("SELECT id, agent FROM notes WHERE project=?", (pid,))
+    redacted_nids = set()
+    readable_nids = set()
+    for r in note_rows:
+        if r.get("agent") and collar.is_redacted(hub, r.get("agent"), viewer, verified=viewer_verified):
+            redacted_nids.add(r["id"])
+        else:
+            readable_nids.add(r["id"])
+    recorded_sources = (s.setting("memory_sources", {}) or {}).get(pid) or []
+    has_redacted_source = any(
+        collar.is_redacted(hub, aid, viewer, verified=viewer_verified) for aid in recorded_sources
+    )
+    has_redacted_agent = any(
+        collar.is_redacted(hub, a["id"], viewer, verified=viewer_verified)
+        for a in s.q("SELECT id FROM agents WHERE project=?", (pid,))
+    )
+    if not redacted_sids and not redacted_nids and not has_redacted_source and not has_redacted_agent:
+        return text
+
+    def _tag_readable(t):
+        if t.startswith("#"):
+            return int(t[1:]) in readable_sids
+        if t.startswith("n"):
+            return int(t[1:]) in readable_nids
+        return False
+
+    out = []
+    for raw in text.splitlines():
+        s_line = raw.strip()
+        if not s_line or _is_safe_heading(raw):
+            out.append(raw)
+            continue
+        tags = tags_of(raw)
+        if tags and all(_tag_readable(t) for t in tags):
+            out.append(raw)
+        else:
+            if s_line.startswith("#"):
+                hashes = len(s_line) - len(s_line.lstrip("#"))
+                out.append("#" * hashes + " " + collar.REDACTED_MARKER)
+            else:
+                prefix = "- " if raw.lstrip().startswith(("- ", "* ")) else ""
+                out.append(f"{prefix}{collar.REDACTED_MARKER}")
+    return "\n".join(out)
+
+
+def view(hub, pid=None, viewer=None, n=8, *, viewer_verified=False):
     pid = hub.context_scope(viewer, pid, read=True)
     s = hub.s
     m = s.one("SELECT * FROM memory WHERE project=?", (pid,)) or {}
@@ -874,9 +1221,20 @@ def view(hub, pid=None, viewer=None, n=8):
                   (pid, *STATES_SHOWN))["n"]
     lst = ledger.materialized_state(pid)
     from . import shared
-    return {"project": pid, "memory": m.get("text") or "", "updated_at": m.get("updated_at"),
-            "ethnographic_notes": shared.ethnographic_notes(s, pid, limit=20),
-            "sessions": [_entry(r) for r in rows], "total": total,
+    sessions_out = [
+        _redacted_entry(r) if collar.is_redacted(hub, r.get("agent"), viewer, verified=viewer_verified) else _entry(r)
+        for r in rows
+    ]
+    mem_text = _redact_memory_text(hub, pid, m.get("text") or "", viewer, viewer_verified=viewer_verified)
+    eth_notes = []
+    for en in shared.ethnographic_notes(s, pid, limit=20):
+        if en.get("agent") and collar.is_redacted(hub, en.get("agent"), viewer, verified=viewer_verified):
+            eth_notes.append({**en, "text": collar.REDACTED_MARKER, "redacted": True})
+        else:
+            eth_notes.append(en)
+    return {"project": pid, "memory": mem_text, "updated_at": m.get("updated_at"),
+            "ethnographic_notes": eth_notes,
+            "sessions": sessions_out, "total": total,
             "ledger": {
                 "chain_ok": lst["chain_ok"],
                 "head_seq": lst["head_seq"],
@@ -887,12 +1245,19 @@ def view(hub, pid=None, viewer=None, n=8):
             }}
 
 
-def entry(hub, eid, viewer=None, tail=0, at=0, around=2):
+def entry(hub, eid, viewer=None, tail=0, at=0, around=2, *, viewer_verified=False):
     """One outline. `at`: also the messages around message number `at`, in full, straight from the transcript."""
     r = hub.s.one("SELECT * FROM memory_sessions WHERE id=?", (int(eid),))
     if not r:
         raise LookupError(f"no conversation {eid} on record")
     hub.context_scope(viewer, r["project"], read=True)
+    if collar.is_redacted(hub, r.get("agent"), viewer, verified=viewer_verified):
+        out = _redacted_entry(r, full=True)
+        if int(at or 0) > 0:
+            out["source"] = collar.REDACTED_MARKER
+        if int(tail or 0) > 0:
+            out["tail"] = collar.REDACTED_MARKER
+        return out
     out = _entry(r, full=True)
     gone = "(the transcript is no longer on disk)"
     if int(at or 0) > 0:
@@ -923,11 +1288,14 @@ def past_sources(store, pid, current_paths=(), limit=20):
     return out
 
 
-def versions(hub, pid):
+def versions(hub, pid, viewer=None, *, viewer_verified=False):
     """Owner only: the texts a project's memory has replaced, newest first."""
     if not hub.s.project(pid):
         raise LookupError(pid)
-    return {"project": pid, "versions": hub.s.q("SELECT * FROM memory_versions WHERE project=? ORDER BY id DESC", (pid,))}
+    rows = hub.s.q("SELECT * FROM memory_versions WHERE project=? ORDER BY id DESC", (pid,))
+    out = [{**r, "text": _redact_memory_text(hub, pid, r.get("text") or "", viewer, viewer_verified=viewer_verified)}
+           for r in rows]
+    return {"project": pid, "versions": out}
 
 
 def set_text(hub, pid, text=None, restore=None):
@@ -947,7 +1315,7 @@ def set_text(hub, pid, text=None, restore=None):
     if len(text) > MEMORY_CAP:
         raise ValueError(f"a project's memory is at most {MEMORY_CAP} characters")
     store_memory(s, pid, text, why)
-    return view(hub, pid, "owner")
+    return view(hub, pid, None, viewer_verified=False)
 
 
 def cited(store):

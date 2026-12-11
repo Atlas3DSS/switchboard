@@ -3,6 +3,7 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import datetime
 from types import SimpleNamespace
 
 from switchboard import barrier, claims, queues, tokenrate
@@ -165,6 +166,77 @@ class TokenRateTests(unittest.TestCase):
         self.assertEqual(res["provider_coverage"]["claude"]["status"], "PARTIAL")
         self.assertTrue(any("broken-claude" in r for r in res["partial_reasons"]))
         self.assertTrue(barrier.agent_may("GET", "/api/tokenrate", project="alpha"))
+
+    def test_subsecond_timestamp_inside_window_is_not_dropped(self):
+        cl_dir = os.path.join(self.tmp.name, "claude-subsec")
+        t_cl = os.path.join(cl_dir, "projects", "example", "session.jsonl")
+        os.makedirs(os.path.dirname(t_cl), exist_ok=True)
+        rows = [
+            {"type": "assistant", "timestamp": "2025-06-01T11:00:00.250Z",
+             "message": {"id": "msg_out", "usage": {"input_tokens": 2, "output_tokens": 5}}},
+            {"type": "assistant", "timestamp": "2025-06-01T11:00:00.750Z",
+             "message": {"id": "msg_in_1", "usage": {"input_tokens": 3, "output_tokens": 13}}},
+            {"type": "assistant", "timestamp": "2025-06-01T11:30:00.000Z",
+             "message": {"id": "msg_in_2", "usage": {"input_tokens": 3, "output_tokens": 7}}},
+        ]
+        with open(t_cl, "w", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(r) + "\n")
+        now_s = datetime.fromisoformat("2025-06-01T12:00:00.500+00:00").timestamp()
+        os.utime(t_cl, (now_s, now_s))
+        res = tokenrate.aggregate(
+            self.hub, hours=1, bucket_hours=1, now_s=now_s,
+            accounts_override=[{"kind": "claude", "name": "local", "config_dir": cl_dir}],
+        )
+        self.assertEqual(res["provider_coverage"]["claude"]["files_scanned"], 1)
+        self.assertEqual(res["totals"]["steps"], 2)
+        self.assertEqual(res["totals"]["output_tokens"], 20)
+
+    def test_bracketed_account_dir_is_discovered_without_glob_misfire(self):
+        cl_dir = os.path.join(self.tmp.name, "config[work]")
+        t_cl = os.path.join(cl_dir, "projects", "example", "session.jsonl")
+        os.makedirs(os.path.dirname(t_cl), exist_ok=True)
+        now_s = datetime.fromisoformat("2025-06-01T12:00:00+00:00").timestamp()
+        with open(t_cl, "w", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "type": "assistant", "timestamp": "2025-06-01T11:30:00Z",
+                "message": {"id": "m1", "usage": {"input_tokens": 4, "output_tokens": 19}},
+            }) + "\n")
+        os.utime(t_cl, (now_s, now_s))
+        res = tokenrate.aggregate(
+            self.hub, hours=1, bucket_hours=1, now_s=now_s,
+            accounts_override=[{"kind": "claude", "name": "local", "config_dir": cl_dir}],
+        )
+        self.assertEqual(res["coverage_status"], "COMPLETE")
+        self.assertEqual(res["provider_coverage"]["claude"]["files_scanned"], 1)
+        self.assertEqual(res["totals"]["output_tokens"], 19)
+
+    def test_codex_out_of_window_token_usage_record_does_not_suppress_in_window_token_count(self):
+        codex_dir = os.path.join(self.tmp.name, "codex-mixed")
+        sid = "00000000-0000-4000-8000-000000000001"
+        t_cx = os.path.join(codex_dir, "sessions", "2025", "06", "01", f"rollout-2025-06-01T09-00-00-{sid}.jsonl")
+        os.makedirs(os.path.dirname(t_cx), exist_ok=True)
+        now_s = datetime.fromisoformat("2025-06-01T12:00:00+00:00").timestamp()
+        rows = [
+            {"timestamp": "2025-06-01T09:30:00Z", "type": "token_usage_record",
+             "payload": {"response_id": "resp_prior", "usage": {"input_tokens": 15, "cached_input_tokens": 0, "output_tokens": 7}}},
+            {"timestamp": "2025-06-01T11:30:00Z", "type": "event_msg",
+             "payload": {"type": "token_count", "info": {
+                 "last_token_usage": {"input_tokens": 40, "cached_input_tokens": 5, "output_tokens": 11},
+                 "total_token_usage": {"input_tokens": 55, "cached_input_tokens": 5, "output_tokens": 18},
+             }}},
+        ]
+        with open(t_cx, "w", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(r) + "\n")
+        os.utime(t_cx, (now_s, now_s))
+        res = tokenrate.aggregate(
+            self.hub, hours=1, bucket_hours=1, now_s=now_s,
+            accounts_override=[{"kind": "codex", "name": "local", "config_dir": codex_dir}],
+        )
+        self.assertEqual(res["provider_coverage"]["codex"]["files_scanned"], 1)
+        self.assertEqual(res["totals"]["steps"], 1)
+        self.assertEqual(res["totals"]["output_tokens"], 11)
 
 
 if __name__ == "__main__":

@@ -245,6 +245,37 @@ class AttestTests(Base):
         claims.check_reply(terms, self.gem, t, hub=self.h, reply="I have fixed the card and verified it.").join(5)
         self.assertIn("carries no attest receipt", self.queued("gem")[0])
 
+    def test_attest_rejects_explicit_nonexistent_job_segment_path(self):
+        """Explicit --file paths containing '/job-' must still be checked and fail when missing."""
+        missing = os.path.join(os.path.dirname(self.real), "job-run1", "nonexistent_report.json")
+        res = claims.attest(self.h, self.gem, {"claim": "wrote report", "files": [missing]})
+        self.assertFalse(res["ok"])
+        self.assertIsNone(res["receipt"])
+        self.assertTrue(any(c["what"] == missing and not c["ok"] for c in res["checks"]))
+
+    def test_verify_proposal_rejects_unknown_supersede_target_atomically(self):
+        """verify_proposal must reject unknown supersedes target_id before writing any verified ledger entries."""
+        from switchboard import ledger as vledger
+        scope = "test_atomic_supersede"
+        self.assertEqual(vledger.read_entries(scope), [])
+        res = claims.verify_proposal(
+            self.h,
+            scope,
+            {
+                "claim": "verified result with bad supersede target",
+                "files": [self.real],
+                "mutations": {
+                    "facts": [{"key": "build_status", "value": "green"}],
+                    "supersedes": [{"target_id": "le-nonexistent-000000", "data": {"value": "v2"}}],
+                },
+            },
+            actor=self.gem,
+        )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["committed"], [])
+        self.assertEqual(vledger.read_entries(scope), [])
+        self.assertTrue(os.path.isfile(vledger.proposals_path(scope)))
+
 
 if __name__ == "__main__":
     unittest.main()

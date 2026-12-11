@@ -21,7 +21,7 @@ import shlex
 import subprocess
 import tempfile
 
-from . import claims, ingine, ledger
+from . import claims, collar, ingine, ledger
 from .store import new_id, now
 
 DEFAULT_STAGES = (5, 3, 2, 1)
@@ -169,6 +169,8 @@ def run_branch_search(
     on_stage=None,
 ):
     """Execute a multi-stage counterfactual branch search (default 5->3->2->1) with host verification."""
+    if hub is not None and actor not in (None, "owner", "system", "host"):
+        collar.check_egress(hub, actor, "branch", byte_len=len(str(task or "").encode("utf-8")))
     task = (task or "").strip()
     if not task:
         raise ValueError("task is required for branch search")

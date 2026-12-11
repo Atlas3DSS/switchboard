@@ -17,7 +17,7 @@ import threading
 import time
 import uuid
 
-from . import autoclear, claims, discovery, shared, stuck
+from . import autoclear, claims, collar, discovery, shared, stuck
 from .ptyholder import KEEP, FrameReader, frame
 from .store import INBOX, STATE, epoch, iso_from_epoch, new_id, now
 from .vtscreen import Screen
@@ -1439,8 +1439,12 @@ class Terminals:
                 if first_q and not exhausted.is_recovery_slash(first_q["body"]):
                     ex = self.hub.agent_exhausted(agent)
                     if ex:
-                        label = "out of context" if ex["kind"] == "out_of_context" else "out of tokens"
-                        self._waiting_on(agent["id"], f"{label}: {ex['reason']}")
+                        # F07-EXHAUSTION-WRITE-RACE: serialize redaction decision and DB write under _COLLAR_LOCK.
+                        with collar._COLLAR_LOCK:
+                            if collar.is_redacted(self.hub, agent["id"], None, verified=False):
+                                ex = exhausted.redact(ex)
+                            label = "out of context" if ex["kind"] == "out_of_context" else "out of tokens"
+                            self._waiting_on(agent["id"], f"{label}: {ex['reason']}")
                         continue
             try:
                 self._deliver_one(agent)
@@ -1532,29 +1536,172 @@ class Terminals:
             return False
         tried[aid] = (comp, time.time())
         draft = comp
-        try:
-            drafts_path = os.path.join(os.path.expanduser(os.environ.get("SB_STATE", STATE)), "saved_drafts.jsonl")
-            os.makedirs(os.path.dirname(drafts_path), mode=0o700, exist_ok=True)
-            with open(drafts_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps({
-                    "ts": now(), "agent": aid, "project": agent.get("project"),
-                    "waited_s": int(oldest_age), "draft": draft,
-                }, ensure_ascii=False) + "\n")
-            os.chmod(drafts_path, 0o600)
-        except OSError:
-            pass
-        self.s.event(aid, "system",
-                     f"cleared idle composer text ({draft[:120]!r}) after {int(oldest_age)}s to enforce 2-min delivery ceiling")
+        if collar.is_redacted(self.s, aid, None, verified=False):
+            self.s.event(aid, "system",
+                         f"cleared idle composer text (redacted) after {int(oldest_age)}s to enforce 2-min delivery ceiling")
+        else:
+            try:
+                drafts_path = os.path.join(os.path.expanduser(os.environ.get("SB_STATE", STATE)), "saved_drafts.jsonl")
+                os.makedirs(os.path.dirname(drafts_path), mode=0o700, exist_ok=True)
+                with open(drafts_path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({
+                        "ts": now(), "agent": aid, "project": agent.get("project"),
+                        "waited_s": int(oldest_age), "draft": draft,
+                    }, ensure_ascii=False) + "\n")
+                os.chmod(drafts_path, 0o600)
+            except OSError:
+                pass
+            self.s.event(aid, "system",
+                         f"cleared idle composer text ({draft[:120]!r}) after {int(oldest_age)}s to enforce 2-min delivery ceiling")
         for seq in ("\x05\x15", "\x01\x0b", None):
-            cur = t.view()[2]
-            if not cur:
-                return True
-            t.write(seq if seq is not None else ("\x05" + "\x7f" * min(len(cur) + 4, 120)))
+            with collar._COLLAR_LOCK:
+                if collar.is_locked(self.s, aid):
+                    return False
+                cur = t.view()[2]
+                if not cur:
+                    return True
+                t.write(seq if seq is not None else ("\x05" + "\x7f" * min(len(cur) + 4, 120)))
             time.sleep(0.25)
         return not t.view()[2]
 
+    def _row_inbound_detail(self, aid, m):
+        """Return `(ok, inbound_sterile)` checking current inbound collar/lock and brief rules (F08-F09a, F10b)."""
+        from . import nodes
+        if nodes.brief_is_stale(self.s, m):
+            return False, False
+        frm = m.get("from_agent")
+        is_owner = frm in (None, "owner")
+        sender_id = None if frm in (None, "owner", "system") else frm
+        try:
+            atts = json.loads(m.get("attachments") or "[]")
+        except (TypeError, ValueError):
+            atts = []
+        try:
+            inbound_sterile = bool(collar.check_inbound(
+                self.s, sender_id, aid, is_owner=is_owner,
+                text=m.get("body") or "", attachments=atts,
+            ))
+            return True, inbound_sterile
+        except PermissionError:
+            return False, False
+
+    def _row_inbound_ok(self, aid, m):
+        """Return True iff queued/delivering message row `m` still satisfies current inbound collar/lock and brief rules."""
+        ok, _ = self._row_inbound_detail(aid, m)
+        return ok
+
+    def _save_turn_batch(self, turn_id, ids, sterile_solo):
+        """Persist exact originally-typed batch membership + sterile mode durably in SQLite (F10b)."""
+        entry = {"ids": list(ids), "sterile_solo": bool(sterile_solo)}
+        self.__dict__.setdefault("_turn_batches", {})[turn_id] = entry
+        stored = dict(self.s.setting("pty_turn_batches", {}) or {})
+        stored[turn_id] = entry
+        self.s.set_setting("pty_turn_batches", stored)
+
+    def _get_turn_batch(self, turn_id):
+        """Read durable batch snapshot directly from SQLite `settings["pty_turn_batches"]` (F10b).
+        Never falls back to a warm in-memory cache if the durable SQLite snapshot was removed."""
+        stored = self.s.setting("pty_turn_batches", {}) or {}
+        if isinstance(stored, dict) and turn_id in stored:
+            snap = stored[turn_id]
+            self.__dict__.setdefault("_turn_batches", {})[turn_id] = snap
+            return snap
+        getattr(self, "_turn_batches", {}).pop(turn_id, None)
+        return None
+
+    def _prune_turn_batch_if_finished(self, turn_id):
+        """Remove a durable turn batch snapshot ONLY after every row of that turn has left 'delivering' (F10b)."""
+        if not turn_id:
+            return
+        if self.s.one("SELECT 1 n FROM messages WHERE turn_id=? AND state='delivering' LIMIT 1", (turn_id,)):
+            return
+        getattr(self, "_turn_batches", {}).pop(turn_id, None)
+        stored = dict(self.s.setting("pty_turn_batches", {}) or {})
+        if turn_id in stored:
+            stored.pop(turn_id, None)
+            self.s.set_setting("pty_turn_batches", stored)
+
+    def _batch_retry_allowed(self, aid, turn_id, anchor_mid, *, fallback_sterile=False):
+        """Verify ALL originally typed batch rows remain 'delivering' on `turn_id` and pass live admission (F10b).
+        Fails CLOSED if no durable batch snapshot exists for a batch turn or any collared/locked panel."""
+        snap = self._get_turn_batch(turn_id)
+        if not snap or not snap.get("ids"):
+            if str(turn_id or "").startswith("pty-batch-") or turn_id != f"pty-{anchor_mid}":
+                return False
+            col = collar.get_collar(self.s, aid)
+            if col["mode"] != "OPEN" or col["logic_only_lock"]:
+                return False
+            orig_ids = [anchor_mid]
+            was_sterile = False
+        else:
+            orig_ids = list(snap["ids"])
+            if anchor_mid not in orig_ids:
+                return False
+            was_sterile = bool(snap.get("sterile_solo"))
+        ph = ",".join("?" * len(orig_ids))
+        rows = self.s.q(f"SELECT * FROM messages WHERE id IN ({ph})", orig_ids)
+        if len(rows) != len(orig_ids):
+            return False
+        if any(r["state"] != "delivering" or r.get("turn_id") != turn_id or r.get("to_agent") != aid for r in rows):
+            return False
+        for cm in rows:
+            ok, now_sterile = self._row_inbound_detail(aid, cm)
+            if not ok:
+                return False
+            if now_sterile and (not was_sterile or len(rows) > 1):
+                return False
+        return True
+
+    def _filter_inbound_queued(self, aid, rows):
+        """Revalidate queued rows against current inbound collar/lock rules and brief provenance (inside _COLLAR_LOCK + tx).
+        Holds disallowed rows, reprojects stale briefs, upgrades inbound-only triggers to sterile, and returns admissible rows."""
+        from . import nodes
+        ok = []
+        for m in rows:
+            ok_b, m, err_b = nodes.refresh_queued_brief(self.hub or self.s, m)
+            if not ok_b:
+                self.s.db.execute(
+                    "UPDATE messages SET state='held', error=? WHERE id=? AND state='queued'",
+                    (err_b, m["id"]),
+                )
+                continue
+            frm = m.get("from_agent")
+            is_owner = frm in (None, "owner")
+            sender_id = None if frm in (None, "owner", "system") else frm
+            try:
+                atts = json.loads(m.get("attachments") or "[]")
+            except (TypeError, ValueError):
+                atts = []
+            try:
+                inbound_sterile = bool(collar.check_inbound(
+                    self.s, sender_id, aid, is_owner=is_owner,
+                    text=m.get("body") or "", attachments=atts,
+                ))
+            except PermissionError as e:
+                self.s.db.execute(
+                    "UPDATE messages SET state='held', error=? WHERE id=? AND state='queued'",
+                    (str(e), m["id"]),
+                )
+                continue
+            if inbound_sterile and not m.get("sterile"):
+                m = dict(m, sterile=1)
+                self.s.db.execute(
+                    "UPDATE messages SET sterile=1 WHERE id=? AND state='queued'",
+                    (m["id"],),
+                )
+            ok.append(m)
+        return ok
+
     def _deliver_one(self, agent):
         aid = agent["id"]
+        # D14: revalidate pre-lock queued backlog BEFORE launching, interrupting, or clearing the composer.
+        with collar._COLLAR_LOCK:
+            with self.s.tx():
+                pre_rows = self.s.q("SELECT * FROM messages WHERE to_agent=? AND state='queued' ORDER BY created_at LIMIT ?",
+                                    (aid, BATCH_MAX))
+                if not pre_rows or not self._filter_inbound_queued(aid, pre_rows):
+                    return
+        redacted_panel = collar.is_redacted(self.s, aid, None, verified=False)
         t = self.term(aid)
         if not t:
             if aid in self.switching:
@@ -1569,8 +1716,9 @@ class Terminals:
         ready, busy, comp = t.view()
         asking = t.dialog()
         if asking:  # never answered for the owner: a choice stays the owner's
-            self._waiting_on(aid, f"the CLI {asking}; answer it in the terminal")
-            self._maybe_page_held(agent, f"its open question ({asking})")
+            self._waiting_on(aid, "waiting for input" if redacted_panel else f"the CLI {asking}; answer it in the terminal")
+            if not redacted_panel:
+                self._maybe_page_held(agent, f"its open question ({asking})")
             return
         steady = t.steady_for()
         settled = steady > 1.5 and time.time() - self.launched_at.get(aid, 0) > 1.5
@@ -1597,60 +1745,110 @@ class Terminals:
                                 and bool(cfg.get("push")) and aid in set(cfg.get("push_off") or ()))
                 if not delayed_push:
                     self._maybe_interrupt(agent, t)
-        if comp and owner_idle >= COMPOSER_IDLE_S:
+        if comp and owner_idle >= COMPOSER_IDLE_S and not redacted_panel:
             self._maybe_page_held(agent, "your draft in the composer")
         if not ready or (busy and not pushing) or comp or not settled or aid in self.switching:
             why = ("moving to another account" if aid in self.switching
                    else "no input box found on the agent's screen" if not ready
                    else "slash command waits for an idle prompt" if (busy and has_slash)
                    else "the agent is in a turn" if busy
-                   else f"unsent text in its composer: {comp[:40]!r}" if comp
+                   else ("unsent text in its composer" if redacted_panel else f"unsent text in its composer: {comp[:40]!r}") if comp
                    else "its screen just changed; typing once it holds still for 1.5 s")
             if why:  # shown by sb status and the UI, so a queue that does not move says why
                 self._waiting_on(aid, why)
             return
         if not pushing and self.before_deliver and self.before_deliver(agent):
             return  # moving to another account first; the message is typed after the relaunch
-        with self.s.tx():  # select and claim atomically against owner cancellation
-            ms = self.s.q("SELECT * FROM messages WHERE to_agent=? AND state='queued' ORDER BY created_at LIMIT ?",
-                          (aid, BATCH_MAX))
-            if not ms:
-                return
-            if pushing and any((m["body"] or "").lstrip().startswith("/") for m in ms):
-                self._waiting_on(aid, "slash command waits for an idle prompt")
-                return
-            bid = new_id("batch") if len(ms) > 1 else None
-            turn = f"pty-{bid}" if bid else "pty-" + ms[0]["id"]
-            text = self._batch(agent, bid, ms, pushed=pushing) if bid else None  # the file exists before anything is claimed
-            for m in ms:
-                self.s.db.execute("UPDATE messages SET state='delivering', turn_id=?, attempts=attempts+1, "
-                                  "delivered_at=?, error=NULL WHERE id=? AND state='queued'", (turn, now(), m["id"]))
-        if not bid:
-            m = ms[0]
-            text = m["body"] + "".join(" " + p for p in self._attachments(m))
-            if m["from_agent"] and m["from_agent"] != "owner":
-                text = f"[from {m['from_agent']} via sb] {text}"
-            if pushing:
-                text = f"{text}\n{PUSH_NOTE}"
-        text = autoclear.reminder(self.s, agent) + text  # once, after an auto-clear: where the old conversation went
-        t.write("\x1b[200~" + text + "\x1b[201~")
-        time.sleep(0.5)
-        t.write("\r")
-        self.s.event(aid, "user", text, turn)
+        with collar._COLLAR_LOCK:
+            with self.s.tx():  # select, revalidate inbound collar, and claim atomically against lock/cancellation
+                raw_ms = self.s.q("SELECT * FROM messages WHERE to_agent=? AND state='queued' ORDER BY created_at LIMIT ?",
+                                  (aid, BATCH_MAX))
+                if not raw_ms:
+                    return
+                ms = self._filter_inbound_queued(aid, raw_ms)
+                if not ms:
+                    return
+                # D12: never batch verified sterile egress messages (deliver solo and byte-exact).
+                sterile_solo = bool(ms[0].get("sterile"))
+                if sterile_solo:
+                    ms = [ms[0]]
+                else:
+                    non_sterile = []
+                    for item in ms:
+                        if item.get("sterile"):
+                            break
+                        non_sterile.append(item)
+                    ms = non_sterile
+                if pushing and any((m["body"] or "").lstrip().startswith("/") for m in ms):
+                    self._waiting_on(aid, "slash command waits for an idle prompt")
+                    return
+                bid = new_id("batch") if len(ms) > 1 else None
+                # V6-S2-05: fresh unique turn_id per single-message attempt so retries never reuse an earlier turn_id.
+                turn = f"pty-{bid}" if bid else f"pty-single-{uuid.uuid4().hex[:12]}"
+                text = self._batch(agent, bid, ms, pushed=pushing) if bid else None  # the file exists before anything is claimed
+                for m in ms:
+                    self.s.db.execute("UPDATE messages SET state='delivering', turn_id=?, attempts=attempts+1, "
+                                      "delivered_at=?, error=NULL WHERE id=? AND state='queued'", (turn, now(), m["id"]))
+                # F10b: persist exact original batch membership + sterile mode durably inside the claim tx.
+                self._save_turn_batch(turn, [m["id"] for m in ms], bool(sterile_solo))
+            if not bid:
+                m = ms[0]
+                if sterile_solo:
+                    # D12: preserve admitted sterile bytes verbatim (zero prose prefix, zero delivery instructions).
+                    text = m["body"]
+                else:
+                    text = m["body"] + "".join(" " + p for p in self._attachments(m, aid=aid))
+                    if m["from_agent"] and m["from_agent"] != "owner":
+                        text = f"[from {m['from_agent']} via sb] {text}"
+                    if pushing:
+                        text = f"{text}\n{PUSH_NOTE}"
+            if not sterile_solo:
+                text = autoclear.reminder(self.s, agent) + text  # once, after an auto-clear: where the old conversation went
+            t.write("\x1b[200~" + text + "\x1b[201~")
+            time.sleep(0.5)
+            t.write("\r")
+            self.s.event(aid, "user", text, turn)
         time.sleep(1.5)
         # an Enter swallowed by a paste preview leaves our text in the composer: one more Enter submits it
-        comp = t.view()[2]
-        if comp and (" ".join(comp.split())[:20] in " ".join(text.split()) or comp.lower().startswith("[pasted")):
-            t.write("\r")
-            if pushing and agent["provider"] == "antigravity":
-                time.sleep(0.3)
-        if pushing and agent["provider"] == "antigravity" and "(alt+m to send immediately)" in t.composer_tail().lower():
-            t.write("\x1bm")  # ONE single write of ESC+'m': split across two writes, ESC alone cancels the turn
+        # F10b + F08-F09a: recheck ALL originally typed rows + sterile consistency under _COLLAR_LOCK.
+        with collar._COLLAR_LOCK:
+            if not self._batch_retry_allowed(aid, turn, ms[0]["id"], fallback_sterile=sterile_solo):
+                return
+            comp = t.view()[2]
+            if comp and (" ".join(comp.split())[:20] in " ".join(text.split()) or comp.lower().startswith("[pasted")):
+                t.write("\r")
+                need_alt_sleep = bool(pushing and agent["provider"] == "antigravity")
+            else:
+                need_alt_sleep = False
+        if need_alt_sleep:
+            time.sleep(0.3)
+        if pushing and agent["provider"] == "antigravity":
+            with collar._COLLAR_LOCK:
+                if not self._batch_retry_allowed(aid, turn, ms[0]["id"], fallback_sterile=sterile_solo):
+                    return
+                if "(alt+m to send immediately)" in t.composer_tail().lower():
+                    t.write("\x1bm")  # ONE single write of ESC+'m': split across two writes, ESC alone cancels the turn
 
-    @staticmethod
-    def _attachments(m):
+    def _attachments(self, m, aid=None):
+        from . import barrier as _barrier
         from .store import upload_path
-        return [p for p in (upload_path(u)[0] for u in json.loads(m.get("attachments") or "[]")) if p]
+        out = []
+        recipient = aid or m.get("to_agent")
+        me = self.s.agent(recipient) if (recipient and hasattr(self, "s")) else None
+        if me and _barrier.unlimited(me["project"]):
+            me = None
+        for u in json.loads(m.get("attachments") or "[]"):
+            p, _ = upload_path(u)
+            if not p:
+                continue
+            if getattr(self, "hub", None) is not None and hasattr(self.hub, "upload_access_error"):
+                err = self.hub.upload_access_error(
+                    u, viewer=recipient, viewer_verified=bool(recipient), me=me,
+                )
+                if err:
+                    continue
+            out.append(p)
+        return out
 
     def _batch(self, agent, bid, ms, pushed=False):
         """Several waiting messages as one: a short attributed list to type, every message in full in an
@@ -1689,10 +1887,13 @@ class Terminals:
                    epoch(logged["t"]) if logged and logged["t"] else 0)
         if oldest and oldest["t"] and time.time() - epoch(oldest["t"]) > INTERRUPT_AFTER_S \
                 and time.time() - last > INTERRUPT_AFTER_S:
-            t.write("\x1b")
-            self.interrupted[agent["id"]] = self.last_esc[agent["id"]] = time.time()
-            self.s.event(agent["id"], "system", "interrupted: messages waited over "
-                         f"{INTERRUPT_AFTER_S // 60} min; they go in as one batch at the prompt")
+            with collar._COLLAR_LOCK:
+                if collar.is_locked(self.s, agent["id"]):
+                    return
+                t.write("\x1b")
+                self.interrupted[agent["id"]] = self.last_esc[agent["id"]] = time.time()
+                self.s.event(agent["id"], "system", "interrupted: messages waited over "
+                             f"{INTERRUPT_AFTER_S // 60} min; they go in as one batch at the prompt")
 
     def _stale_accepted(self, agent, m, t):
         """Accepted into a push provider's queue but unread for PUSH_STALE_S: Claude gets one Esc per window
@@ -1706,13 +1907,24 @@ class Terminals:
             last = max(self.interrupted.get(aid) or 0, self.last_esc.get(aid, 0),
                        epoch(logged["t"]) if logged and logged["t"] else 0)
             if time.time() - last > PUSH_STALE_S:
-                t.write("\x1b")
-                self.interrupted[aid] = self.last_esc[aid] = time.time()
-                self.s.event(aid, "system", f"interrupted: pushed message waited unread over "
-                             f"{PUSH_STALE_S // 60} min; sent one Esc")
+                with collar._COLLAR_LOCK:
+                    if collar.is_locked(self.s, aid):
+                        return
+                    # V6-S2-05: verify message is STILL delivering on the same turn_id before sending Escape.
+                    live = self.s.one("SELECT state, turn_id FROM messages WHERE id=?", (m["id"],))
+                    if not live or live.get("state") != "delivering" or live.get("turn_id") != m.get("turn_id"):
+                        return
+                    t.write("\x1b")
+                    self.interrupted[aid] = self.last_esc[aid] = time.time()
+                    self.s.event(aid, "system", f"interrupted: pushed message waited unread over "
+                                 f"{PUSH_STALE_S // 60} min; sent one Esc")
         else:
-            self.page(aid, f"pushed message {m['id']} accepted by {aid} but unread for over {PUSH_STALE_S // 60} min",
-                      f"push-stale:{m['id']}")
+            with collar._COLLAR_LOCK:
+                live = self.s.one("SELECT state, turn_id FROM messages WHERE id=?", (m["id"],))
+                if not live or live.get("state") != "delivering" or live.get("turn_id") != m.get("turn_id"):
+                    return
+                self.page(aid, f"pushed message {m['id']} accepted by {aid} but unread for over {PUSH_STALE_S // 60} min",
+                          f"push-stale:{m['id']}")
 
     def prune_batches(self):
         """Batch files of messages that are all finished, older than BATCH_KEEP_S."""
@@ -1745,7 +1957,10 @@ class Terminals:
             try:  # one unreadable transcript must not stop every other agent's queue
                 self._confirm_one(m)
             except Exception as e:
-                self.s.x("UPDATE messages SET error=? WHERE id=?", (f"checking delivery: {e}"[:300], m["id"]))
+                self.s.x(
+                    "UPDATE messages SET error=? WHERE id=? AND state=? AND turn_id=?",
+                    (f"checking delivery: {e}"[:300], m["id"], m["state"], m["turn_id"]),
+                )
 
     def _confirm_one(self, m):
         agent = self.s.agent(m["to_agent"])
@@ -1756,17 +1971,27 @@ class Terminals:
         if not discovery.transcript_format(agent["provider"]):
             self._confirm_screen(m, agent, since)
             return
+        turn_id = m["turn_id"]
         if m["state"] == "delivering":
             body = m["body"]
-            if m["turn_id"].startswith("pty-batch-"):  # a batch is found by its first line
-                body = f"[sb batch {m['turn_id'][4:]}:"
-            elif m["from_agent"] and m["from_agent"] != "owner":
+            if turn_id.startswith("pty-batch-"):  # a batch is found by its first line
+                body = f"[sb batch {turn_id[4:]}:"
+            elif not m.get("sterile") and m["from_agent"] and m["from_agent"] != "owner":
                 body = f"[from {m['from_agent']} via sb] {body}"
             read_ts = discovery.transcript_read_at(path, agent["provider"], body, since) if path else None
             if read_ts:
                 r_iso = read_ts if isinstance(read_ts, str) else now()
-                self.s.x("UPDATE messages SET state='delivered', read_at=?, error=NULL WHERE id=?", (r_iso, m["id"]))
-                self.retried_enter.pop(m["turn_id"], None)
+                # V6-S2-05: conditional state+turn_id transition under _COLLAR_LOCK -> tx().
+                with collar._COLLAR_LOCK:
+                    with self.s.tx():
+                        cur = self.s.db.execute(
+                            "UPDATE messages SET state='delivered', read_at=?, error=NULL "
+                            "WHERE id=? AND state='delivering' AND turn_id=?",
+                            (r_iso, m["id"], turn_id),
+                        )
+                        if cur.rowcount == 1:
+                            self.retried_enter.pop(turn_id, None)
+                            self._prune_turn_batch_if_finished(turn_id)
                 return
             t = self.term(agent["id"])
             accepted = (m.get("error") == ACCEPTED_WAIT
@@ -1775,40 +2000,80 @@ class Terminals:
                             and bool(AGY_QUEUED_RX.search(t.composer_tail()))))
             if accepted:
                 if m.get("error") != ACCEPTED_WAIT:
-                    self.s.x("UPDATE messages SET error=? WHERE id=?", (ACCEPTED_WAIT, m["id"]))
+                    with collar._COLLAR_LOCK:
+                        with self.s.tx():
+                            cur = self.s.db.execute(
+                                "UPDATE messages SET error=? WHERE id=? AND state='delivering' AND turn_id=?",
+                                (ACCEPTED_WAIT, m["id"], turn_id),
+                            )
+                            accepted_updated = (cur.rowcount == 1)
+                    # V6-S2-05: abort immediately if the message changed state/turn_id before reaching _stale_accepted().
+                    if not accepted_updated:
+                        return
+                else:
+                    with collar._COLLAR_LOCK:
+                        live_acc = self.s.one("SELECT state, turn_id FROM messages WHERE id=?", (m["id"],))
+                        if not live_acc or live_acc.get("state") != "delivering" or live_acc.get("turn_id") != turn_id:
+                            return
                 if not t:
                     lost = agent["id"] not in self.switching
                 else:
                     ready, busy, comp = t.view()
                     lost = ready and not busy and not comp and not t.dialog() and t.steady_for() >= ACCEPTED_IDLE_S
                 if lost:
-                    self.retried_enter.pop(m["turn_id"], None)
-                    if (m.get("attempts") or 0) < 2:
-                        self.s.x("UPDATE messages SET state='queued', turn_id=NULL, error=NULL "
-                                 "WHERE id=? AND state='delivering'", (m["id"],))
-                        self.s.event(agent["id"], "system",
-                                     f"requeued {m['id']}: accepted into the CLI queue but disappeared before being read")
-                    else:
-                        self.s.x("UPDATE messages SET state='failed', finished_at=?, error=? "
-                                 "WHERE id=? AND state='delivering'",
-                                 (now(), "accepted into the CLI queue twice but disappeared before being read; not retyped",
-                                  m["id"]))
+                    with collar._COLLAR_LOCK:
+                        with self.s.tx():
+                            if (m.get("attempts") or 0) < 2:
+                                cur = self.s.db.execute(
+                                    "UPDATE messages SET state='queued', turn_id=NULL, error=NULL "
+                                    "WHERE id=? AND state='delivering' AND turn_id=?",
+                                    (m["id"], turn_id),
+                                )
+                                if cur.rowcount == 1:
+                                    self.retried_enter.pop(turn_id, None)
+                                    self._prune_turn_batch_if_finished(turn_id)
+                                    self.s.event(agent["id"], "system",
+                                                 f"requeued {m['id']}: accepted into the CLI queue but disappeared before being read")
+                            else:
+                                cur = self.s.db.execute(
+                                    "UPDATE messages SET state='failed', finished_at=?, error=? "
+                                    "WHERE id=? AND state='delivering' AND turn_id=?",
+                                    (now(), "accepted into the CLI queue twice but disappeared before being read; not retyped",
+                                     m["id"], turn_id),
+                                )
+                                if cur.rowcount == 1:
+                                    self.retried_enter.pop(turn_id, None)
+                                    self._prune_turn_batch_if_finished(turn_id)
                     return
                 if t and t.view()[1] and time.time() - since > PUSH_STALE_S:
                     self._stale_accepted(agent, m, t)
                 return
             if time.time() - since > CONFIRM_S:
-                if t and m["turn_id"] not in self.retried_enter:
-                    comp = t.view()[2]
-                    if comp and (" ".join(comp.split())[:20] in " ".join(body.split()) or comp.lower().startswith("[pasted")):
-                        self.retried_enter[m["turn_id"]] = time.time()
-                        t.write("\r")
-                        return
-                if m["turn_id"] in self.retried_enter and time.time() - self.retried_enter[m["turn_id"]] < 15:
+                if t and turn_id not in self.retried_enter:
+                    with collar._COLLAR_LOCK:
+                        # F10b + F08-F09a: recheck EVERY originally typed batch row (including requeued/failed rows)
+                        # and verify sterile solo classification has not tightened since typing.
+                        if self._batch_retry_allowed(
+                            agent["id"], turn_id, m["id"], fallback_sterile=bool(m.get("sterile")),
+                        ):
+                            comp = t.view()[2]
+                            if comp and (" ".join(comp.split())[:20] in " ".join(body.split()) or comp.lower().startswith("[pasted")):
+                                self.retried_enter[turn_id] = time.time()
+                                t.write("\r")
+                                return
+                if turn_id in self.retried_enter and time.time() - self.retried_enter[turn_id] < 15:
                     return
-                self.retried_enter.pop(m["turn_id"], None)
-                self.s.x("UPDATE messages SET state='failed', finished_at=?, error=? WHERE id=?",
-                         (now(), "typed once but not seen in the session transcript; not retyped", m["id"]))
+                with collar._COLLAR_LOCK:
+                    with self.s.tx():
+                        cur = self.s.db.execute(
+                            "UPDATE messages SET state='failed', finished_at=?, error=? "
+                            "WHERE id=? AND state='delivering' AND turn_id=?",
+                            (now(), "typed once but not seen in the session transcript; not retyped", m["id"], turn_id),
+                        )
+                        if cur.rowcount == 1:
+                            self._prune_turn_batch_if_finished(turn_id)
+                            if not self.s.one("SELECT 1 n FROM messages WHERE turn_id=? AND state='delivering' LIMIT 1", (turn_id,)):
+                                self.retried_enter.pop(turn_id, None)
             return
         t = self.term(agent["id"])
         if t:  # done only at a real idle prompt: not mid-turn, not on an approval or other choice
@@ -1827,13 +2092,21 @@ class Terminals:
             text, ts = transcript.last_reply(path, agent["provider"])
             if ts and epoch(ts) >= since - 1:
                 if not t or t.steady_for() > 2:  # not "no output": footers repaint
-                    answered = m["turn_id"].startswith("pty-batch-") and self.s.one(  # one reply per sender per batch
-                        "SELECT 1 n FROM messages WHERE turn_id=? AND from_agent IS ? AND state='done' AND id<>?",
-                        (m["turn_id"], m["from_agent"], m["id"]))
-                    self.s.x("UPDATE messages SET state='done', finished_at=?, reply=? WHERE id=?",
-                             (now(), (text or "")[:20000], m["id"]))
-                    self._confirm_checked.pop(m["id"], None)
-                    if self.on_reply and not answered:
+                    fire_reply = False
+                    with collar._COLLAR_LOCK:
+                        with self.s.tx():
+                            answered = turn_id.startswith("pty-batch-") and self.s.one(  # one reply per sender per batch
+                                "SELECT 1 n FROM messages WHERE turn_id=? AND from_agent IS ? AND state='done' AND id<>?",
+                                (turn_id, m["from_agent"], m["id"]))
+                            cur = self.s.db.execute(
+                                "UPDATE messages SET state='done', finished_at=?, reply=? "
+                                "WHERE id=? AND state='delivered' AND turn_id=?",
+                                (now(), (text or "")[:20000], m["id"], turn_id),
+                            )
+                            if cur.rowcount == 1:
+                                self._confirm_checked.pop(m["id"], None)
+                                fire_reply = bool(self.on_reply and not answered)
+                    if fire_reply:
                         self.on_reply(agent, m, text or "")
                 return
             err = exhausted.turn_error(agent, path=path, screen=(t.text() if t else None),
@@ -1841,9 +2114,16 @@ class Terminals:
             if err:
                 if not t or t.steady_for() > 2:
                     label = "out of context" if err["kind"] == "out_of_context" else "out of tokens"
-                    self.s.x("UPDATE messages SET state='failed', finished_at=?, error=? WHERE id=? AND state='delivered'",
-                             (now(), f"{label}: {err['reason']}"[:300], m["id"]))
-                    self._confirm_checked.pop(m["id"], None)
+                    with collar._COLLAR_LOCK:
+                        with self.s.tx():
+                            reason = collar.REDACTED_MARKER if collar.is_redacted(self.s, agent["id"], None, verified=False) else err["reason"]
+                            cur = self.s.db.execute(
+                                "UPDATE messages SET state='failed', finished_at=?, error=? "
+                                "WHERE id=? AND state='delivered' AND turn_id=?",
+                                (now(), f"{label}: {reason}"[:300], m["id"], turn_id),
+                            )
+                            if cur.rowcount == 1:
+                                self._confirm_checked.pop(m["id"], None)
                 return
             if fsig is not None:
                 self._confirm_checked[m["id"]] = fsig
@@ -1852,26 +2132,57 @@ class Terminals:
             err = exhausted.turn_error(agent, screen=t.text(), since=since, last_output=t.last_output)
             if err and t.steady_for() > 2:
                 label = "out of context" if err["kind"] == "out_of_context" else "out of tokens"
-                self.s.x("UPDATE messages SET state='failed', finished_at=?, error=? WHERE id=? AND state='delivered'",
-                         (now(), f"{label}: {err['reason']}"[:300], m["id"]))
-                self._confirm_checked.pop(m["id"], None)
+                with collar._COLLAR_LOCK:
+                    with self.s.tx():
+                        reason = collar.REDACTED_MARKER if collar.is_redacted(self.s, agent["id"], None, verified=False) else err["reason"]
+                        cur = self.s.db.execute(
+                            "UPDATE messages SET state='failed', finished_at=?, error=? "
+                            "WHERE id=? AND state='delivered' AND turn_id=?",
+                            (now(), f"{label}: {reason}"[:300], m["id"], turn_id),
+                        )
+                        if cur.rowcount == 1:
+                            self._confirm_checked.pop(m["id"], None)
         else:
-            self.s.x("UPDATE messages SET state='done', finished_at=? WHERE id=?", (now(), m["id"]))
+            with collar._COLLAR_LOCK:
+                with self.s.tx():
+                    self.s.db.execute(
+                        "UPDATE messages SET state='done', finished_at=? WHERE id=? AND state='delivered' AND turn_id=?",
+                        (now(), m["id"], turn_id),
+                    )
 
     def _confirm_screen(self, m, agent, since):
         """CLIs whose sessions we cannot read (Gemini): delivered once the composer is empty again, done when the
         terminal has been idle and quiet for a few seconds; the reply is not recorded."""
+        turn_id = m["turn_id"]
         t = self.term(agent["id"])
         if not t:
-            self.s.x("UPDATE messages SET state='done', finished_at=? WHERE id=?", (now(), m["id"]))
+            with collar._COLLAR_LOCK:
+                with self.s.tx():
+                    self.s.db.execute(
+                        "UPDATE messages SET state='done', finished_at=? WHERE id=? AND state=? AND turn_id=?",
+                        (now(), m["id"], m["state"], turn_id),
+                    )
+                    self._prune_turn_batch_if_finished(turn_id)
             return
         ready, busy, comp = t.view()
         quiet = t.steady_for() > 4
         if m["state"] == "delivering" and ready and not comp and time.time() - since > 2:
-            self.s.x("UPDATE messages SET state='delivered' WHERE id=?", (m["id"],))
+            with collar._COLLAR_LOCK:
+                with self.s.tx():
+                    cur = self.s.db.execute(
+                        "UPDATE messages SET state='delivered' WHERE id=? AND state='delivering' AND turn_id=?",
+                        (m["id"], turn_id),
+                    )
+                    if cur.rowcount == 1:
+                        self._prune_turn_batch_if_finished(turn_id)
         elif m["state"] == "delivered" and ready and not busy and not comp and not t.dialog() and quiet \
                 and time.time() - since > 6:  # done only at a real idle prompt: no draft, no approval or other choice
-            self.s.x("UPDATE messages SET state='done', finished_at=? WHERE id=?", (now(), m["id"]))
+            with collar._COLLAR_LOCK:
+                with self.s.tx():
+                    self.s.db.execute(
+                        "UPDATE messages SET state='done', finished_at=? WHERE id=? AND state='delivered' AND turn_id=?",
+                        (now(), m["id"], turn_id),
+                    )
 
     def _find_codex_thread(self, agent, t):
         sid = autoclear.codex_claim(self.s, agent["id"], discovery.recent_codex_rollouts(1),

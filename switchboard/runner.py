@@ -11,10 +11,11 @@ import os
 import shlex
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
-from . import discovery, shared
+from . import barrier, collar, discovery, shared
 from .terminals import file_flags, hub_url, launch_cwd
 import base64
 
@@ -26,7 +27,7 @@ SB_BIN = os.path.join(ROOT, "bin")
 
 
 def compose_prompt(msgs):
-    if len(msgs) == 1 and msgs[0]["from_agent"] == "owner":
+    if len(msgs) == 1 and (msgs[0]["from_agent"] == "owner" or msgs[0].get("sterile")):
         return msgs[0]["body"]
     parts = []
     for m in msgs:
@@ -183,6 +184,7 @@ def with_image_paths(prompt, images):
 class Runner:
     def __init__(self, store):
         self.s = store
+        self.hub = None
         self.summary_fn = None  # set by the hub: live one-line-per-project summary for the router
         self.account_fn = None  # set by the hub: the account a turn runs on (moves off an account that is out)
 
@@ -218,7 +220,7 @@ class Runner:
             if not agent:
                 self._fail_queued(row["to_agent"], "unknown agent")
                 continue
-            if agent["paused"] or agent["attached"] or agent["mode"] == "terminal":
+            if agent["paused"] or agent["attached"] or agent["mode"] in ("terminal", "omni") or agent.get("provider") == "atlas-ingine":
                 continue
             proj = self.s.project(agent["project"]) if agent.get("project") else None
             if proj and proj.get("paused"):
@@ -242,17 +244,127 @@ class Runner:
         self.s.x("UPDATE messages SET state='failed', error=?, finished_at=? WHERE to_agent=? AND state='queued'",
                  (err, now(), agent_id))
 
+    def _row_inbound_detail(self, aid, m):
+        """Return (ok, err_str, inbound_sterile) checking current inbound collar/lock rules and brief freshness."""
+        from . import nodes
+        if nodes.brief_is_stale(self.s, m):
+            return False, "queued brief stale after collar change", False
+        frm = m.get("from_agent")
+        is_owner = frm in (None, "owner")
+        sender_id = None if frm in (None, "owner", "system") else frm
+        try:
+            atts = json.loads(m.get("attachments") or "[]")
+        except (TypeError, ValueError):
+            atts = []
+        try:
+            inbound_sterile = bool(collar.check_inbound(
+                self.s, sender_id, aid, is_owner=is_owner,
+                text=m.get("body") or "", attachments=atts,
+            ))
+            return True, None, inbound_sterile
+        except PermissionError as e:
+            return False, str(e), False
+
+    def _row_inbound_ok(self, aid, m):
+        """Return (ok, err_str) checking current inbound collar/lock rules and brief freshness for row `m`."""
+        ok, err, _ = self._row_inbound_detail(aid, m)
+        return ok, err
+
+    def _claim_queued_batch(self, aid, turn, limit=10):
+        """Atomically revalidate queued backlog, reproject/hold stale briefs, isolate sterile rows solo, and claim."""
+        from . import nodes
+        with collar._COLLAR_LOCK:
+            with self.s.tx():
+                raw = self.s.q("SELECT * FROM messages WHERE to_agent=? AND state='queued' ORDER BY created_at LIMIT ?",
+                               (aid, limit))
+                if not raw:
+                    return [], False
+                ok = []
+                for m in raw:
+                    ok_b, m, err_b = nodes.refresh_queued_brief(self.hub or self.s, m)
+                    if not ok_b:
+                        self.s.db.execute(
+                            "UPDATE messages SET state='held', error=? WHERE id=? AND state='queued'",
+                            (err_b, m["id"]),
+                        )
+                        continue
+                    good, err, inbound_sterile = self._row_inbound_detail(aid, m)
+                    if not good:
+                        self.s.db.execute(
+                            "UPDATE messages SET state='held', error=? WHERE id=? AND state='queued'",
+                            (err, m["id"]),
+                        )
+                        continue
+                    if inbound_sterile and not m.get("sterile"):
+                        m = dict(m, sterile=1)
+                        self.s.db.execute(
+                            "UPDATE messages SET sterile=1 WHERE id=? AND state='queued'",
+                            (m["id"],),
+                        )
+                    ok.append(m)
+                if not ok:
+                    return [], False
+                sterile_solo = bool(ok[0].get("sterile"))
+                if sterile_solo:
+                    msgs = [ok[0]]
+                else:
+                    msgs = []
+                    for item in ok:
+                        if item.get("sterile"):
+                            break
+                        msgs.append(item)
+                ids = [m["id"] for m in msgs]
+                self.s.db.execute(
+                    f"UPDATE messages SET state='delivering', turn_id=?, attempts=attempts+1, "
+                    f"delivered_at=? WHERE id IN ({','.join('?' * len(ids))}) AND state='queued'",
+                    (turn, now(), *ids),
+                )
+                return msgs, sterile_solo
+
+    def _authorized_attachments(self, msgs, recipient_aid):
+        """Resolve attachment paths authorized for `recipient_aid` (V5-S2-03)."""
+        out = []
+        me = self.s.agent(recipient_aid) if recipient_aid else None
+        if me and barrier.unlimited(me["project"]):
+            me = None
+        with collar._COLLAR_LOCK:
+            for m in msgs:
+                for uid in json.loads(m.get("attachments") or "[]"):
+                    p, mt = upload_path(uid)
+                    if not p:
+                        continue
+                    if self.hub is not None and hasattr(self.hub, "upload_access_error"):
+                        err = self.hub.upload_access_error(
+                            uid, viewer=recipient_aid, viewer_verified=bool(recipient_aid), me=me,
+                        )
+                        if err:
+                            continue
+                    else:
+                        from .store import upload_meta_checked
+                        umeta, st = upload_meta_checked(uid)
+                        if st != "ok":
+                            continue
+                        oag = umeta.get("agent_id")
+                        if oag and oag not in ("owner", "system") and collar.is_redacted(
+                            self.s, oag, recipient_aid, verified=bool(recipient_aid)
+                        ):
+                            continue
+                    out.append((p, mt))
+        return out
+
+    def _stdin_lock(self, turn):
+        locks = self.__dict__.setdefault("_stdin_locks", {})
+        lk = locks.get(turn)
+        if lk is None:
+            lk = locks[turn] = threading.Lock()
+        return lk
+
     # ---------- managed turns ----------
     def start_turn(self, agent):
         turn = new_id("t")
-        with self.s.tx():
-            msgs = self.s.q("SELECT * FROM messages WHERE to_agent=? AND state='queued' ORDER BY created_at LIMIT 10",
-                            (agent["id"],))
-            if not msgs:
-                return
-            ids = [m["id"] for m in msgs]
-            self.s.db.execute(f"UPDATE messages SET state='delivering', turn_id=?, attempts=attempts+1, "
-                              f"delivered_at=? WHERE id IN ({','.join('?' * len(ids))})", (turn, now(), *ids))
+        msgs, sterile_solo = self._claim_queued_batch(agent["id"], turn, limit=10)
+        if not msgs:
+            return
         if agent.get("role") == "desk":
             agent["_summary"] = self.summary_fn() if self.summary_fn else ""
             if self.account_fn:
@@ -264,15 +376,23 @@ class Runner:
         if agent["provider"] in ("claude", "api") and not agent.get("session_id"):
             agent["session_id"] = str(uuid.uuid4())
             self.s.set_agent(agent["id"], session_id=agent["session_id"])
-        prompt = compose_prompt(msgs)
-        images = attachment_paths(msgs)
-        if agent["provider"] == "codex":
-            prompt = f"[{switchboard_note(agent)}]\n\n{prompt}"
-            first_input = prompt
-        elif agent["provider"] == "api":
-            first_input = with_image_paths(prompt, images)
+        if sterile_solo:
+            prompt = msgs[0]["body"]
+            images = []
+            if agent["provider"] in ("codex", "api"):
+                first_input = prompt
+            else:
+                first_input = claude_prompt_line(prompt, ())
         else:
-            first_input = claude_prompt_line(prompt, images)
+            prompt = compose_prompt(msgs)
+            images = self._authorized_attachments(msgs, agent["id"])
+            if agent["provider"] == "codex":
+                prompt = f"[{switchboard_note(agent)}]\n\n{prompt}"
+                first_input = prompt
+            elif agent["provider"] == "api":
+                first_input = with_image_paths(prompt, images)
+            else:
+                first_input = claude_prompt_line(prompt, images)
         prompt_file = os.path.join(TURNS, f"{turn}.prompt")
         with open(prompt_file, "w") as f:
             f.write(prompt + ("\n" + "\n".join(p for p, _ in images) if images else ""))
@@ -288,87 +408,238 @@ class Runner:
         env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] = "1"
         env["PATH"] = SB_BIN + os.pathsep + env.get("PATH", "")
         env["PYTHONPATH"] = ROOT + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-        out = open(os.path.join(TURNS, f"{turn}.jsonl"), "w")
-        err = open(os.path.join(TURNS, f"{turn}.stderr"), "w")
-        proc = subprocess.Popen(argv, cwd=launch_cwd(agent), stdin=subprocess.PIPE,
-                                stdout=out, stderr=err, env=env, start_new_session=True)
-        out.close()
-        err.close()
-        proc.stdin.write(first_input.encode())
-        proc.stdin.flush()
-        self._stdin = getattr(self, "_stdin", {})
-        if agent["provider"] == "claude":
-            # Claude stream-json keeps reading user messages: the owner can inject into this turn until
-            # its first result, when the hub closes the channel (lines already written are still read).
-            self._stdin[turn] = proc.stdin
-        else:
-            proc.stdin.close()
-        self.s.x("UPDATE messages SET pid=? WHERE turn_id=?", (proc.pid, turn))
+        claimed_ids = [m["id"] for m in msgs]
+        with collar._COLLAR_LOCK:
+            # V5-S2-08: reload live delivery rows right before spawning; abort if interrupted/cancelled/requeued.
+            live_rows = self.s.q("SELECT * FROM messages WHERE turn_id=?", (turn,))
+            live_by_id = {r["id"]: r for r in live_rows}
+            if len(live_rows) != len(claimed_ids) or any(
+                (mid not in live_by_id) or (live_by_id[mid].get("state") != "delivering")
+                for mid in claimed_ids
+            ):
+                return
+            requeue_sterile = False
+            sterile_upgrade_ids = []
+            for mid in claimed_ids:
+                lr = live_by_id[mid]
+                good, err, now_sterile = self._row_inbound_detail(agent["id"], lr)
+                if not good:
+                    self.s.x("UPDATE messages SET state='held', error=?, turn_id=NULL WHERE turn_id=? AND state='delivering'",
+                             (err, turn))
+                    return
+                if now_sterile and not lr.get("sterile"):
+                    sterile_upgrade_ids.append(mid)
+                # F08-F09a: if tightened to require sterile solo after claim, never deliver an earlier ordinary/batched render!
+                if now_sterile and (not sterile_solo or len(claimed_ids) > 1):
+                    requeue_sterile = True
+            if requeue_sterile:
+                with self.s.tx():
+                    for mid in sterile_upgrade_ids:
+                        self.s.db.execute("UPDATE messages SET sterile=1 WHERE id=?", (mid,))
+                    self.s.db.execute(
+                        "UPDATE messages SET state='queued', turn_id=NULL, delivered_at=NULL "
+                        "WHERE turn_id=? AND state='delivering'",
+                        (turn,),
+                    )
+                return
+            # V5-S2-03: re-verify attachment provenance/authorization under _COLLAR_LOCK right before spawning.
+            if not sterile_solo and images:
+                live_images = self._authorized_attachments([live_by_id[mid] for mid in claimed_ids], agent["id"])
+                if live_images != images:
+                    with self.s.tx():
+                        self.s.db.execute(
+                            "UPDATE messages SET state='queued', turn_id=NULL, delivered_at=NULL "
+                            "WHERE turn_id=? AND state='delivering'",
+                            (turn,),
+                        )
+                    return
+            out = open(os.path.join(TURNS, f"{turn}.jsonl"), "w")
+            err = open(os.path.join(TURNS, f"{turn}.stderr"), "w")
+            proc = subprocess.Popen(argv, cwd=launch_cwd(agent), stdin=subprocess.PIPE,
+                                    stdout=out, stderr=err, env=env, start_new_session=True)
+            out.close()
+            err.close()
+            pid_start = barrier._proc_start_time(proc.pid)
+            self.s.x("UPDATE messages SET pid=?, pid_start=? WHERE turn_id=? AND state='delivering'",
+                     (proc.pid, pid_start, turn))
+            self._procs = getattr(self, "_procs", {})
+            self._procs[turn] = proc
+        # V5-S2-06: perform blocking pipe write OUTSIDE _COLLAR_LOCK under a per-turn stdin lock.
+        keep_open = (agent["provider"] == "claude" and not sterile_solo)
+        pipe_ok = False
+        with self._stdin_lock(turn):
+            try:
+                proc.stdin.write(first_input.encode())
+                proc.stdin.flush()
+                pipe_ok = True
+            except (BrokenPipeError, ValueError, OSError):
+                pipe_ok = False
+            if not keep_open or not pipe_ok:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+        if keep_open and pipe_ok:
+            close_now = False
+            with collar._COLLAR_LOCK:
+                still_live = self.s.one(
+                    "SELECT 1 n FROM messages WHERE turn_id=? AND state='delivering' LIMIT 1", (turn,),
+                )
+                if still_live:
+                    self._stdin = getattr(self, "_stdin", {})
+                    self._stdin[turn] = proc.stdin
+                else:
+                    close_now = True
+            if close_now:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
         self.s.set_agent(agent["id"], state="busy", last_activity=now())
         self.s.event(agent["id"], "user", prompt + (f"\n[{len(images)} image(s) attached]" if images else ""), turn)
         self.s.event(agent["id"], "system", f"turn {turn} started: {' '.join(shlex.quote(a) for a in argv[:6])} …",
                      turn)
-        self._procs = getattr(self, "_procs", {})
-        self._procs[turn] = proc
 
     def injectable_turn(self, agent_id):
-        """The running turn of this agent that still accepts injected messages, or None."""
+        """The running non-sterile turn of this agent that still accepts injected messages, or None (F09b)."""
         for t, pipe in list(getattr(self, "_stdin", {}).items()):
             if pipe.closed:
                 continue
-            row = self.s.one("SELECT to_agent FROM messages WHERE turn_id=? AND state='delivering' LIMIT 1", (t,))
-            if row and row["to_agent"] == agent_id:
+            rows = self.s.q("SELECT to_agent, sterile FROM messages WHERE turn_id=? AND state='delivering'", (t,))
+            if rows and rows[0]["to_agent"] == agent_id and not any(r.get("sterile") for r in rows):
                 return t
         return None
 
     def inject(self, message):
-        """Write a queued message into the agent's running turn. Returns True if it went in."""
-        turn = self.injectable_turn(message["to_agent"])
-        if not turn:
-            return False
-        m = dict(message)
-        prompt = compose_prompt([m])
-        if m["from_agent"] == "owner":
-            prompt = "[The owner sent this while you were working — read it now and adjust.]\n" + prompt
-        line = claude_prompt_line(prompt, attachment_paths([m]))
-        pipe = self._stdin[turn]
-        try:
-            pipe.write(line.encode())
-            pipe.flush()
-        except (BrokenPipeError, ValueError, OSError):
-            self._stdin.pop(turn, None)
-            return False
-        pid = self.s.one("SELECT pid FROM messages WHERE turn_id=? LIMIT 1", (turn,))["pid"]
-        self.s.x("UPDATE messages SET state='delivering', turn_id=?, pid=?, attempts=attempts+1, delivered_at=?, "
-                 "mode='inject' WHERE id=? AND state='queued'", (turn, pid, now(), m["id"]))
+        """Atomically claim the live queued row under `_COLLAR_LOCK -> store.tx()` BEFORE writing to the running turn.
+
+        Sterile rows are reserved for a dedicated solo turn and never injected into an active turn (F09b).
+        Returns True if claimed and written to the pipe.
+        """
+        from . import nodes
+        mid = message["id"]
+        with collar._COLLAR_LOCK:
+            with self.s.tx():
+                m = self.s.message(mid)
+                if not m or m.get("state") != "queued":
+                    return False
+                ok_b, m, err_b = nodes.refresh_queued_brief(self.hub or self.s, m)
+                if not ok_b:
+                    self.s.db.execute(
+                        "UPDATE messages SET state='held', error=? WHERE id=? AND state='queued'",
+                        (err_b, mid),
+                    )
+                    return False
+                good, err, inbound_sterile = self._row_inbound_detail(m["to_agent"], m)
+                if not good:
+                    self.s.db.execute(
+                        "UPDATE messages SET state='held', error=? WHERE id=? AND state='queued'",
+                        (err, mid),
+                    )
+                    return False
+                if m.get("sterile") or inbound_sterile:
+                    if inbound_sterile and not m.get("sterile"):
+                        self.s.db.execute("UPDATE messages SET sterile=1 WHERE id=? AND state='queued'", (mid,))
+                    return False  # F09b: reserve sterile rows for a dedicated turn
+                turn = self.injectable_turn(m["to_agent"])
+                if not turn:
+                    return False
+                pipe = getattr(self, "_stdin", {}).get(turn)
+                if not pipe or pipe.closed:
+                    return False
+                row = self.s.one("SELECT pid, pid_start FROM messages WHERE turn_id=? AND state='delivering' LIMIT 1", (turn,))
+                if not row:
+                    return False
+                pid, pid_start = row.get("pid"), row.get("pid_start")
+                cur_upd = self.s.db.execute(
+                    "UPDATE messages SET state='delivering', turn_id=?, pid=?, pid_start=?, attempts=attempts+1, "
+                    "delivered_at=?, mode='inject' WHERE id=? AND state='queued'",
+                    (turn, pid, pid_start, now(), mid),
+                )
+                if cur_upd.rowcount != 1:
+                    return False
+            prompt = compose_prompt([m])
+            if m["from_agent"] == "owner":
+                prompt = "[The owner sent this while you were working — read it now and adjust.]\n" + prompt
+            images = self._authorized_attachments([m], m["to_agent"])
+            line = claude_prompt_line(prompt, images)
+            turn_lock = self._stdin_lock(turn)
+        # V5-S2-06: write/flush child pipe OUTSIDE _COLLAR_LOCK; roll back claim atomically on pipe error.
+        with turn_lock:
+            try:
+                pipe.write(line.encode())
+                pipe.flush()
+            except (BrokenPipeError, ValueError, OSError):
+                with collar._COLLAR_LOCK:
+                    self._stdin.pop(turn, None)
+                    with self.s.tx():
+                        self.s.db.execute(
+                            "UPDATE messages SET state='queued', turn_id=NULL, pid=NULL, pid_start=NULL, "
+                            "delivered_at=NULL, mode='queue' WHERE id=? AND state='delivering' AND turn_id=?",
+                            (mid, turn),
+                        )
+                return False
         self.s.event(m["to_agent"], "user", "(injected) " + prompt, turn)
         return True
 
+    def interrupt_locked(self, agent_id, note="stopped by the owner"):
+        """Locked state-transition half of interrupt (V5-S2-06 + F10a): validates lock policy, updates DB rows,
+        and pops in-memory handles under `_COLLAR_LOCK -> store.tx()`. Caller MUST invoke `_interrupt_io(handles)`
+        OUTSIDE `_COLLAR_LOCK` so pipe close, kill, and tmux Esc never run while holding the global lock."""
+        to_close = []
+        to_kill = []
+        to_escape = []
+        with collar._COLLAR_LOCK:
+            collar.check_lock_action(self.s, agent_id, "interrupt")
+            rows = self.s.q("SELECT DISTINCT turn_id, pid, pid_start FROM messages WHERE to_agent=? AND state IN "
+                            "('delivering','delivered')", (agent_id,))
+            agent = self.s.agent(agent_id)
+            with self.s.tx():
+                for r in rows:
+                    if r["turn_id"] and r["turn_id"].startswith("p-"):
+                        if agent and agent.get("pane"):
+                            to_escape.append(agent["pane"])
+                    else:
+                        pipe = getattr(self, "_stdin", {}).pop(r["turn_id"], None)
+                        if pipe:
+                            to_close.append(pipe)
+                        to_kill.append((r["pid"], r.get("pid_start")))
+                        getattr(self, "_procs", {}).pop(r["turn_id"], None)
+                        getattr(self, "_results", {}).pop(r["turn_id"], None)
+                    self.s.db.execute(
+                        "UPDATE messages SET state='interrupted', error=?, finished_at=? "
+                        "WHERE turn_id=? AND state IN ('delivering','delivered')",
+                        (note, now(), r["turn_id"]),
+                    )
+                    self.s.event(agent_id, "system", f"turn {r['turn_id']} {note}", r["turn_id"])
+                if agent:
+                    self.s.set_agent(agent_id, state="idle", last_activity=now())
+        return (len(rows), to_escape, to_close, to_kill)
+
+    def _interrupt_io(self, handles):
+        """Unlocked I/O half of interrupt (V5-S2-06 + V5-S2-07): sends tmux Esc, closes pipes, and kills verified pgids."""
+        if not handles:
+            return 0
+        count, to_escape, to_close, to_kill = handles
+        for pane in to_escape:
+            try:
+                subprocess.run(["tmux", "send-keys", "-t", pane, "Escape"], timeout=5)
+            except OSError:
+                pass
+        for pipe in to_close:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+        for pid, pid_start in to_kill:
+            self._kill(pid, pid_start=pid_start)
+        return count
+
     def interrupt(self, agent_id, note="stopped by the owner"):
-        """Stop the running turn now. Its messages end as 'interrupted'; queued mail starts the next turn."""
-        rows = self.s.q("SELECT DISTINCT turn_id, pid FROM messages WHERE to_agent=? AND state IN "
-                        "('delivering','delivered')", (agent_id,))
-        agent = self.s.agent(agent_id)
-        for r in rows:
-            if r["turn_id"] and r["turn_id"].startswith("p-"):
-                if agent and agent.get("pane"):
-                    subprocess.run(["tmux", "send-keys", "-t", agent["pane"], "Escape"], timeout=5)
-            else:
-                pipe = getattr(self, "_stdin", {}).pop(r["turn_id"], None)
-                if pipe:
-                    try:
-                        pipe.close()
-                    except OSError:
-                        pass
-                self._kill(r["pid"])
-                getattr(self, "_procs", {}).pop(r["turn_id"], None)
-                getattr(self, "_results", {}).pop(r["turn_id"], None)
-            self.s.x("UPDATE messages SET state='interrupted', error=?, finished_at=? "
-                     "WHERE turn_id=? AND state IN ('delivering','delivered')", (note, now(), r["turn_id"]))
-            self.s.event(agent_id, "system", f"turn {r['turn_id']} {note}", r["turn_id"])
-        if agent:
-            self.s.set_agent(agent_id, state="idle", last_activity=now())
-        return len(rows)
+        """Stop the running turn now after revalidating lock policy under `_COLLAR_LOCK` (F10a + V5-S2-06 + V5-S2-07).
+        Records state transition atomically under `_COLLAR_LOCK` and performs pipe close, kill, and tmux Esc OUTSIDE the lock."""
+        handles = self.interrupt_locked(agent_id, note=note)
+        return self._interrupt_io(handles)
 
     def _has_history(self, agent):
         if agent["provider"] in ("claude", "api"):
@@ -407,20 +678,29 @@ class Runner:
                 res = self._record(agent, e, turn)
                 if res is not None:  # a resumed session can emit several results; the last one counts
                     results[turn] = dict(res, at=time.time())
-                    pipe = getattr(self, "_stdin", {}).pop(turn, None)
-                    if pipe:  # no more injection; lines already written are still processed before exit
+                    with collar._COLLAR_LOCK:
+                        pipe = getattr(self, "_stdin", {}).pop(turn, None)
+                    if pipe:  # no more injection; close strictly OUTSIDE _COLLAR_LOCK (V5-S2-06)
                         try:
                             pipe.close()
                         except OSError:
                             pass
         proc = getattr(self, "_procs", {}).get(turn)
-        alive = proc.poll() is None if proc is not None else discovery.pid_alive(pid)
+        if proc is not None:
+            alive = proc.poll() is None
+        else:
+            rec_st = msgs[0].get("pid_start")
+            alive = discovery.pid_alive(pid)
+            if alive and rec_st is not None:
+                cur_st = barrier._proc_start_time(pid)
+                if cur_st is None or int(cur_st) != int(rec_st):
+                    alive = False
         result = results.get(turn)
         if alive:
             if result and time.time() - result["at"] > 120:
-                self._kill(pid)  # result written but the CLI never exited
+                self._kill(pid, pid_start=msgs[0].get("pid_start"))  # result written but the CLI never exited
             elif epoch(msgs[0]["delivered_at"]) < time.time() - 6 * 3600:
-                self._kill(pid)
+                self._kill(pid, pid_start=msgs[0].get("pid_start"))
                 results[turn] = result = {"ok": False, "text": "turn exceeded 6 h and was stopped"}
             else:
                 return
@@ -522,18 +802,41 @@ class Runner:
             target = self.s.agent(sender)
             if not target or target["gone"]:
                 continue
-            try:
-                self.s.check_message_scope(agent["id"], target)
-            except PermissionError:
-                continue
-            self.s.enqueue(sender, f"Reply from {agent['id']} to your message {m['id']}:\n\n{reply}",
-                           frm=agent["id"], idem=f"reply:{m['id']}", hop=m["hop"] + 1, is_reply=True)
+            with collar._COLLAR_LOCK:
+                try:
+                    self.s.check_message_scope(agent["id"], target)
+                    chk = collar.check_send(
+                        self.s, agent["id"], sender, reply,
+                        attachments=None, is_owner=False,
+                    )
+                except PermissionError:
+                    continue
+                sterile = bool(chk.get("sterile_egress"))
+                body = reply if sterile else f"Reply from {agent['id']} to your message {m['id']}:\n\n{reply}"
+                try:
+                    self.s.enqueue(
+                        sender, body, frm=agent["id"], idem=f"reply:{m['id']}",
+                        hop=m["hop"] + 1, is_reply=True, sterile=sterile,
+                    )
+                except PermissionError:
+                    continue
 
-    def _kill(self, pid):
+    def _kill(self, pid, pid_start=None):
+        """Signal turn process group ONLY after verifying live `/proc/<pid>/stat` start_time matches `pid_start` (V5-S2-07).
+        Fails closed when `pid_start` is missing so unverified PIDs are never signaled."""
+        if not pid or pid_start is None:
+            return False
         try:
-            os.killpg(int(pid), 15)
+            p = int(pid)
+            if p <= 0:
+                return False
+            live_st = barrier._proc_start_time(p)
+            if live_st is None or int(live_st) != int(pid_start):
+                return False
+            os.killpg(p, 15)
+            return True
         except (OSError, ValueError, TypeError):
-            pass
+            return False
 
     def stop(self, agent_id):
         self.interrupt(agent_id)
@@ -546,34 +849,78 @@ class Runner:
         if not agent.get("pane"):
             self._hold_queued(agent["id"], "no tmux pane for this session; adopt it or open it in a pane")
             return
-        with self.s.tx():
-            msgs = self.s.q("SELECT * FROM messages WHERE to_agent=? AND state='queued' ORDER BY created_at LIMIT 10",
-                            (agent["id"],))
-            if not msgs:
-                return
-            turn = new_id("p")
-            ids = [m["id"] for m in msgs]
-            self.s.db.execute(f"UPDATE messages SET state='delivering', turn_id=?, attempts=attempts+1, "
-                              f"delivered_at=? WHERE id IN ({','.join('?' * len(ids))})", (turn, now(), *ids))
-        full = with_image_paths(compose_prompt(msgs), attachment_paths(msgs))
-        inbox_file = os.path.join(INBOX, f"{turn}.md")
-        with open(inbox_file, "w") as f:
-            f.write(full + "\n")
-        senders = ", ".join(sorted({m["from_agent"] for m in msgs}))
-        flat = " ".join(full.split())
-        if len(flat) <= 300 and len(msgs) == 1 and msgs[0]["from_agent"] == "owner":
-            line = flat
+        turn = new_id("p")
+        msgs, sterile_solo = self._claim_queued_batch(agent["id"], turn, limit=10)
+        if not msgs:
+            return
+        if sterile_solo:
+            # F09: preserve admitted sterile bytes verbatim (zero pointer/attribution/instructions).
+            full = msgs[0]["body"]
+            line = full
         else:
-            line = (f"[switchboard {turn} from {senders}] {flat[:160]}… Full message: {inbox_file} "
-                    f"(read it, then reply with `sb reply {turn} \"…\"`)")
+            full = with_image_paths(compose_prompt(msgs), self._authorized_attachments(msgs, agent["id"]))
+            inbox_file = os.path.join(INBOX, f"{turn}.md")
+            with open(inbox_file, "w") as f:
+                f.write(full + "\n")
+            senders = ", ".join(sorted({m["from_agent"] for m in msgs}))
+            flat = " ".join(full.split())
+            if len(flat) <= 300 and len(msgs) == 1 and msgs[0]["from_agent"] == "owner":
+                line = flat
+            else:
+                line = (f"[switchboard {turn} from {senders}] {flat[:160]}… Full message: {inbox_file} "
+                        f"(read it, then reply with `sb reply {turn} \"…\"`)")
         started = time.time()
-        subprocess.run(["tmux", "send-keys", "-t", agent["pane"], "-l", line], check=True, timeout=10)
+        claimed_ids = [m["id"] for m in msgs]
+
+        def _pane_recheck():
+            live_rows = self.s.q("SELECT * FROM messages WHERE turn_id=?", (turn,))
+            live_by_id = {r["id"]: r for r in live_rows}
+            if len(live_rows) != len(claimed_ids) or any(
+                (mid not in live_by_id) or (live_by_id[mid].get("state") != "delivering")
+                for mid in claimed_ids
+            ):
+                return False
+            sterile_upgrade = []
+            need_requeue = False
+            for mid in claimed_ids:
+                lr = live_by_id[mid]
+                good, err, now_sterile = self._row_inbound_detail(agent["id"], lr)
+                if not good:
+                    self.s.x("UPDATE messages SET state='held', error=?, turn_id=NULL WHERE turn_id=? AND state='delivering'",
+                             (err, turn))
+                    return False
+                if now_sterile and not lr.get("sterile"):
+                    sterile_upgrade.append(mid)
+                if now_sterile and (not sterile_solo or len(claimed_ids) > 1):
+                    need_requeue = True
+            if need_requeue:
+                with self.s.tx():
+                    for mid in sterile_upgrade:
+                        self.s.db.execute("UPDATE messages SET sterile=1 WHERE id=?", (mid,))
+                    self.s.db.execute(
+                        "UPDATE messages SET state='queued', turn_id=NULL, delivered_at=NULL "
+                        "WHERE turn_id=? AND state='delivering'",
+                        (turn,),
+                    )
+                return False
+            return True
+
+        with collar._COLLAR_LOCK:
+            if not _pane_recheck():
+                return
+            subprocess.run(["tmux", "send-keys", "-t", agent["pane"], "-l", line], check=True, timeout=10)
         time.sleep(0.4)
-        subprocess.run(["tmux", "send-keys", "-t", agent["pane"], "Enter"], check=True, timeout=10)
+        with collar._COLLAR_LOCK:
+            if not _pane_recheck():
+                return
+            subprocess.run(["tmux", "send-keys", "-t", agent["pane"], "Enter"], check=True, timeout=10)
         self.s.event(agent["id"], "user", full, turn)
         self.s.set_agent(agent["id"], state="busy", last_activity=now())
         self._pending_pane = getattr(self, "_pending_pane", {})
-        self._pending_pane[turn] = {"agent": agent["id"], "line": line, "t0": started, "enter_retry": False}
+        self._pending_pane[turn] = {
+            "agent": agent["id"], "line": line, "t0": started, "enter_retry": False,
+            "msg_ids": claimed_ids, "sterile_solo": bool(sterile_solo),
+        }
 
     def poll_panes(self):
         pend = getattr(self, "_pending_pane", {})
@@ -587,12 +934,32 @@ class Runner:
                 continue
             age = time.time() - p["t0"]
             if age > 20 and not p["enter_retry"]:
-                screen = subprocess.run(["tmux", "capture-pane", "-p", "-t", agent["pane"]], capture_output=True,
-                                        text=True).stdout
-                if p["line"][:40] in " ".join(screen.split()):
-                    subprocess.run(["tmux", "send-keys", "-t", agent["pane"], "Enter"], timeout=10)
-                    self.s.event(agent["id"], "system", f"{turn}: text still in the composer, pressed Enter once",
-                                 turn)
+                with collar._COLLAR_LOCK:
+                    orig_ids = list(p.get("msg_ids") or [])
+                    was_sterile = bool(p.get("sterile_solo"))
+                    if orig_ids:
+                        ph = ",".join("?" * len(orig_ids))
+                        cur_ms = self.s.q(f"SELECT * FROM messages WHERE id IN ({ph})", orig_ids)
+                        allowed = (
+                            len(cur_ms) == len(orig_ids)
+                            and all(cm["state"] == "delivering" and cm.get("turn_id") == turn for cm in cur_ms)
+                        )
+                    else:
+                        cur_ms = self.s.q("SELECT * FROM messages WHERE turn_id=?", (turn,))
+                        allowed = bool(cur_ms) and all(cm["state"] == "delivering" for cm in cur_ms)
+                    if allowed:
+                        for cm in cur_ms:
+                            good, _err, now_sterile = self._row_inbound_detail(agent["id"], cm)
+                            if not good or (now_sterile and (not was_sterile or len(cur_ms) > 1)):
+                                allowed = False
+                                break
+                    if allowed:
+                        screen = subprocess.run(["tmux", "capture-pane", "-p", "-t", agent["pane"]], capture_output=True,
+                                                text=True).stdout
+                        if p["line"][:40] in " ".join(screen.split()):
+                            subprocess.run(["tmux", "send-keys", "-t", agent["pane"], "Enter"], timeout=10)
+                            self.s.event(agent["id"], "system", f"{turn}: text still in the composer, pressed Enter once",
+                                         turn)
                 p["enter_retry"] = True
             elif age > 90:
                 self.s.x("UPDATE messages SET state='held', error=? WHERE turn_id=? AND state='delivering'",

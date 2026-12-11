@@ -254,7 +254,7 @@ def account_exhaustion(store, agent, use=None, now=None):
         return {
             "kind": "out_of_tokens",
             "source": "credit_guard",
-            "reason": "Credit Guard active: only neon-lead (switchboard) may use Antigravity usage credits",
+            "reason": "Credit Guard active: only allowlisted coordinator agents may use Antigravity usage credits",
             "resets": None,
             "since": None,
         }
@@ -438,6 +438,16 @@ def status(hub_or_terms, agent, use=None, now=None):
             }
 
     return None
+
+
+def redact(ex):
+    """Return a safe redacted exhaustion projection with zero terminal/transcript-derived text (F07)."""
+    if not isinstance(ex, dict):
+        return ex
+    return {
+        "kind": ex.get("kind"),
+        "reason": "[BLINDED]",
+    }
 
 
 def short_tag(ex):

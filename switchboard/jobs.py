@@ -18,7 +18,7 @@ import shlex
 import threading
 import time
 
-from . import hosts, placers
+from . import collar, hosts, placers
 from .store import epoch, new_id, now
 
 _launching, _launching_lock = set(), threading.Lock()  # jobs a launch_queued call is working on right now
@@ -86,6 +86,8 @@ def view(r):
 # ---------- submit and place ----------
 def submit(hub, b):
     """sb run: validate, record, and try to launch right away. Returns the job view (queued if nothing fits)."""
+    actor = b.get("from") or b.get("agent")
+    collar.check_egress(hub, actor, "jobs", byte_len=len(json.dumps(b or {}, default=str).encode("utf-8")))
     name = (b.get("name") or "").strip()
     if not NAME_RE.match(name):
         raise ValueError("--name: letters, digits, . _ - up to 40 characters, starting with a letter or digit")
@@ -186,12 +188,15 @@ def submit(hub, b):
                     raise ValueError(
                         f"statically infeasible: no eligible host ({', '.join(pnames)}) has a matching GPU{detail}"
                     )
-    jid = new_id("job")
-    hub.s.x("INSERT INTO jobs(id,name,project,agent,host,unit,cwd,argv,threads,mem_mib,gpu_mib,hours,state,reason,"
-            "created_at,host_pref,lane,protected,gpu_pin,no_stall_kill,min_cc,exclude_hosts,strict_ram) "
-            "VALUES(?,?,?,?,NULL,?,?,?,?,?,?,?,'queued','not placed yet',?,?,?,?,?,?,?,?,?)",
-            (jid, name, project, agent, f"sb-job-{jid}.service", cwd, json.dumps(argv), threads, mem_mib, gpu_mib,
-             hours, now(), host_pref, lane, protected, gpu_pin, no_stall_kill, min_cc, json.dumps(exclude_hosts), strict_ram))
+    with collar._COLLAR_LOCK:
+        collar.check_egress(hub, actor, "jobs", byte_len=len(json.dumps(b or {}, default=str).encode("utf-8")))
+        jid = new_id("job")
+        with hub.s.tx():
+            hub.s.x("INSERT INTO jobs(id,name,project,agent,host,unit,cwd,argv,threads,mem_mib,gpu_mib,hours,state,reason,"
+                    "created_at,host_pref,lane,protected,gpu_pin,no_stall_kill,min_cc,exclude_hosts,strict_ram) "
+                    "VALUES(?,?,?,?,NULL,?,?,?,?,?,?,?,'queued','not placed yet',?,?,?,?,?,?,?,?,?)",
+                    (jid, name, project, agent, f"sb-job-{jid}.service", cwd, json.dumps(argv), threads, mem_mib, gpu_mib,
+                     hours, now(), host_pref, lane, protected, gpu_pin, no_stall_kill, min_cc, json.dumps(exclude_hosts), strict_ram))
     launch_queued(hub, cfg, only=jid)
     return view(_row(hub, jid))
 
@@ -844,11 +849,18 @@ def placers_view(hub, cfg):
 
 # ---------- stop, adopt, views ----------
 def stop(hub, jid, who, reason=""):
-    job = _row(hub, jid)
-    if job["state"] in FINAL:
-        raise ValueError(f"{jid} is already {job['state']}")
-    if job["state"] == "queued":
-        _set(hub, jid, state="stopped", reason=f"stopped by {who} before it was placed", finished_at=now(), stopped_by=who)
+    blen = len(str(reason or "").encode("utf-8"))
+    with collar._COLLAR_LOCK:
+        collar.check_egress(hub, who, "jobs", byte_len=blen)
+        job = _row(hub, jid)
+        if job["state"] in FINAL:
+            raise ValueError(f"{jid} is already {job['state']}")
+        if job["state"] == "queued":
+            _set(hub, jid, state="stopped", reason=f"stopped by {who} before it was placed", finished_at=now(), stopped_by=who)
+            was_queued = True
+        else:
+            was_queued = False
+    if was_queued:
         if job.get("board_id"):
             try:
                 cfg = hosts.load_config()
@@ -859,7 +871,9 @@ def stop(hub, jid, who, reason=""):
         return view(_row(hub, jid))
     cfg = hosts.load_config()
     h = hosts.host(cfg, job["host"])
-    _set(hub, jid, state="stopping", stopped_by=who, reason=reason or None)
+    with collar._COLLAR_LOCK:
+        collar.check_egress(hub, who, "jobs", byte_len=blen)
+        _set(hub, jid, state="stopping", stopped_by=who, reason=reason or None)
     rc, out, err = hosts.run_on(h, f"systemctl --user stop -- {shlex.quote(job['unit'])} && echo stopped\n", timeout=90)
     if "stopped" in out:
         _set(hub, jid, state="stopped", reason=f"stopped by {who}" + (f": {reason}" if reason else ""),
@@ -871,6 +885,8 @@ def stop(hub, jid, who, reason=""):
 
 def adopt(hub, b):
     """Bring an existing unit (or the unit of a pid) under tracking, without relaunching it."""
+    actor = b.get("from") or b.get("agent")
+    collar.check_egress(hub, actor, "jobs", byte_len=len(json.dumps(b or {}, default=str).encode("utf-8")))
     name = (b.get("name") or "").strip()
     if not NAME_RE.match(name):
         raise ValueError("--name: letters, digits, . _ - up to 40 characters")
@@ -893,17 +909,20 @@ def adopt(hub, b):
     props = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
     if props.get("ActiveState") not in ("active", "activating"):
         raise ValueError(f"{unit} on {hname} is {props.get('ActiveState') or 'unknown'}, not running")
-    if hub.s.one("SELECT id FROM jobs WHERE host=? AND unit=? AND state IN ('running','stopping')", (hname, unit)):
-        raise ValueError(f"{unit} on {hname} is already tracked")
-    jid = new_id("job")
-    ts = now()
-    hub.s.x("INSERT INTO jobs(id,name,project,agent,host,unit,cwd,argv,threads,mem_mib,gpu_mib,hours,state,reason,"
-            "adopted,pid,invocation,created_at,started_at,last_seen) VALUES(?,?,?,?,?,?,NULL,'[]',?,?,?,NULL,'running',"
-            "'adopted: watched, never halted',1,?,?,?,?,?)",
-            (jid, name, b.get("project"), b.get("agent") or "owner", hname, unit, int(b.get("threads") or 0),
-             int(b.get("mem_mib") or 0), int(b["gpu_mib"]) if b.get("gpu_mib") else None,
-             int(props["MainPID"]) if props.get("MainPID", "0").isdigit() and props["MainPID"] != "0" else None,
-             props.get("InvocationID") or None, ts, ts, ts))
+    with collar._COLLAR_LOCK:
+        collar.check_egress(hub, actor, "jobs", byte_len=len(json.dumps(b or {}, default=str).encode("utf-8")))
+        with hub.s.tx():
+            if hub.s.one("SELECT id FROM jobs WHERE host=? AND unit=? AND state IN ('running','stopping')", (hname, unit)):
+                raise ValueError(f"{unit} on {hname} is already tracked")
+            jid = new_id("job")
+            ts = now()
+            hub.s.x("INSERT INTO jobs(id,name,project,agent,host,unit,cwd,argv,threads,mem_mib,gpu_mib,hours,state,reason,"
+                    "adopted,pid,invocation,created_at,started_at,last_seen) VALUES(?,?,?,?,?,?,NULL,'[]',?,?,?,NULL,'running',"
+                    "'adopted: watched, never halted',1,?,?,?,?,?)",
+                    (jid, name, b.get("project"), b.get("agent") or "owner", hname, unit, int(b.get("threads") or 0),
+                     int(b.get("mem_mib") or 0), int(b["gpu_mib"]) if b.get("gpu_mib") else None,
+                     int(props["MainPID"]) if props.get("MainPID", "0").isdigit() and props["MainPID"] != "0" else None,
+                     props.get("InvocationID") or None, ts, ts, ts))
     return view(_row(hub, jid))
 
 
