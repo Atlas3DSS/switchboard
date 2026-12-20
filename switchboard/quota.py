@@ -3,9 +3,9 @@
 Reads per-account 5h/weekly headroom across all configured providers (Antigravity `agy -p "/usage"`,
 Codex, Claude via `accounts.usage()`), ranks accounts by bottleneck headroom `min(session_left, weekly_left)`
 (tie-breaking by weekly headroom, available slots, fewer active leases), enforces dynamic per-account
-concurrency caps that throttle before 5h exhaustion, spills fan-out leases across healthy sibling
-accounts (single-provider or multi-provider pools), and emits deterministic `PAUSE_AND_CHECKPOINT` +
-`backoff_seconds` guidance on approaching limits or HTTP 429 reports.
+concurrency caps that taper down to 1 slot to drain accounts gracefully to 0% remaining (100% used) without
+early hard cuts, spills fan-out leases across healthy sibling accounts (single-provider or multi-provider pools),
+and emits deterministic `PAUSE_AND_CHECKPOINT` + `backoff_seconds` guidance when all accounts are exhausted or in HTTP 429 cooldown.
 """
 import math
 import threading
@@ -13,7 +13,7 @@ import time
 import uuid
 
 from . import accounts as acct_mod
-from . import discovery, handoff
+from . import discovery, handoff, provider_ban
 from .store import epoch, iso_from_epoch
 
 DEFAULT_MAX_PER_ACCOUNT = 4
@@ -21,27 +21,30 @@ MIN_MAX_PER_ACCOUNT = 1
 MAX_MAX_PER_ACCOUNT = 12
 THROTTLE_SESSION_PCT = 70
 CAUTION_SESSION_PCT = 80
-PAUSE_SESSION_PCT = 85
-PAUSE_WEEKLY_PCT = 95
+DRAIN_WEEKLY_PCT = 90
+PAUSE_SESSION_PCT = 100
+PAUSE_WEEKLY_PCT = 100
 DEFAULT_LEASE_TTL_S = 600
 MAX_LEASE_TTL_S = 3600
 DEFAULT_429_COOLDOWN_S = 180
 MAX_429_COOLDOWN_S = 5 * 3600
 ENV_HINT_KEYS = ("HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "ANTIGRAVITY_HOME", "HERMES_HOME")
-POOL_PROVIDERS = ("antigravity", "claude", "codex")
+POOL_PROVIDERS = ("antigravity", "codex")
 
 
-def parse_providers(providers=None, provider=None):
-    """Normalize provider/providers args into a tuple of provider names, or None (all CLI providers)."""
+def parse_providers(providers=None, provider=None, *, hub=None, reject_banned=False, action="quota"):
+    """Normalize provider/providers args into a tuple of provider names, or None (all non-banned CLI providers)."""
+    if reject_banned:
+        provider_ban.check_providers(providers, hub, provider=provider, action=action)
     raw = providers if providers is not None else provider
     if raw is None or raw == "":
         return None
     if isinstance(raw, str):
-        toks = [x.strip().lower() for x in raw.split(",") if x.strip()]
+        toks = [provider_ban.normalize_provider(x) for x in raw.split(",") if x.strip()]
     else:
-        toks = [str(x).strip().lower() for x in raw if str(x).strip()]
+        toks = [provider_ban.normalize_provider(x) for x in raw if str(x).strip()]
     if not toks or "any" in toks or "all" in toks:
-        return POOL_PROVIDERS
+        return provider_ban.filter_allowed(POOL_PROVIDERS, hub)
     seen = []
     for t in toks:
         if t in discovery.AGENT_CLIS and t not in seen:
@@ -110,8 +113,8 @@ class QuotaGovernor:
                 for row in sorted(self._leases.values(), key=lambda r: r["created_at"])
             ]
 
-    def _refresh_providers(self, provs=None):
-        want = set(provs) if provs else set(POOL_PROVIDERS)
+    def _refresh_providers(self, provs=None, hub=None):
+        want = set(provider_ban.filter_allowed(provs if provs else POOL_PROVIDERS, hub))
         if "antigravity" in want:
             from . import antigravity
             for a in discovery.accounts():
@@ -130,7 +133,7 @@ class QuotaGovernor:
             return {}
         return {k: raw[k] for k in ENV_HINT_KEYS if raw.get(k)}
 
-    def _evaluate_account(self, a, u, *, active_slots, backoff, parked, base_cap, now_s):
+    def _evaluate_account(self, a, u, *, active_slots, backoff, parked, banned=False, base_cap, now_s):
         limits = (u or {}).get("limits") or []
         sess = next((l for l in limits if l.get("key") == "session"), None)
         week = next((l for l in limits if l.get("key") == "weekly"), None)
@@ -157,7 +160,10 @@ class QuotaGovernor:
                 reset_s = cand if reset_s is None else min(reset_s, cand)
 
         # Compute dynamic concurrency cap & deterministic status
-        if parked:
+        if banned:
+            cap, status, why = 0, "BANNED", provider_ban.ban_message(a.get("kind"), action="quota")
+            wait_s = None
+        elif parked:
             cap, status, why = 0, "PARKED", "account is parked in handoff settings"
             wait_s = None
         elif bo_s > 0:
@@ -173,7 +179,10 @@ class QuotaGovernor:
             cap, status, why = 0, "PAUSE_AND_CHECKPOINT", f"weekly usage at {w_used}% (>= {PAUSE_WEEKLY_PCT}% safety floor)"
             wait_s = reset_s or DEFAULT_429_COOLDOWN_S
         elif s_used is not None and s_used >= CAUTION_SESSION_PCT:
-            cap, status, why = 1, "THROTTLE", f"5h session at {s_used}% (capped to 1 slot)"
+            cap, status, why = 1, "THROTTLE", f"5h session at {s_used}% (draining gracefully to 0%, capped to 1 slot)"
+            wait_s = 0
+        elif w_used is not None and w_used >= DRAIN_WEEKLY_PCT:
+            cap, status, why = 1, "THROTTLE", f"weekly usage at {w_used}% (draining gracefully to 0%, capped to 1 slot)"
             wait_s = 0
         elif s_used is not None and s_used >= THROTTLE_SESSION_PCT:
             cap = min(base_cap, max(2, base_cap // 2))
@@ -212,9 +221,10 @@ class QuotaGovernor:
     def snapshot(self, hub=None, *, provider=None, providers=None, refresh=False,
                  max_per_account=DEFAULT_MAX_PER_ACCOUNT, now_s=None,
                  usage_override=None, accounts_override=None):
-        provs = parse_providers(providers=providers, provider=provider)
+        provs = parse_providers(providers=providers, provider=provider, hub=hub, reject_banned=False)
+        banned_set = provider_ban.banned_providers(hub)
         if refresh and usage_override is None:
-            self._refresh_providers(provs)
+            self._refresh_providers(provs, hub=hub)
         now_s = time.time() if now_s is None else float(now_s)
         base_cap = max(MIN_MAX_PER_ACCOUNT, min(int(max_per_account or DEFAULT_MAX_PER_ACCOUNT), MAX_MAX_PER_ACCOUNT))
         store = hub.s if (hub is not None and hasattr(hub, "s")) else hub
@@ -234,15 +244,19 @@ class QuotaGovernor:
 
         rows = []
         for a in raw_accounts:
-            if a.get("kind") not in discovery.AGENT_CLIS:
+            kind = a.get("kind")
+            if kind not in discovery.AGENT_CLIS:
                 continue
-            if provs and a.get("kind") not in provs:
+            if provs and kind not in provs:
+                continue
+            if not provs and provider_ban.normalize_provider(kind) in banned_set:
                 continue
             rows.append(self._evaluate_account(
                 a, use_map.get(a["name"]),
                 active_slots=active.get(a["name"], 0),
                 backoff=backoffs.get(a["name"]),
                 parked=a["name"] in parked_set,
+                banned=provider_ban.normalize_provider(kind) in banned_set,
                 base_cap=base_cap,
                 now_s=now_s,
             ))
@@ -287,9 +301,11 @@ class QuotaGovernor:
             "ts": iso_from_epoch(now_s),
             "provider": provider,
             "providers": list(provs) if provs else None,
+            "banned_providers": sorted(banned_set),
             "thresholds": {
                 "throttle_session_pct": THROTTLE_SESSION_PCT,
                 "caution_session_pct": CAUTION_SESSION_PCT,
+                "drain_weekly_pct": DRAIN_WEEKLY_PCT,
                 "pause_session_pct": PAUSE_SESSION_PCT,
                 "pause_weekly_pct": PAUSE_WEEKLY_PCT,
                 "max_per_account": base_cap,
@@ -312,7 +328,10 @@ class QuotaGovernor:
              max_per_account=DEFAULT_MAX_PER_ACCOUNT, exclude=None, refresh=False, now_s=None,
              usage_override=None, accounts_override=None):
         """Deterministically allocate `tasks` across healthy accounts ranked by bottleneck headroom."""
-        provs = parse_providers(providers=providers, provider=provider or "antigravity")
+        provs = parse_providers(
+            providers=providers, provider=provider or "antigravity",
+            hub=hub, reject_banned=True, action="sb quota plan",
+        )
         n_tasks = max(1, min(int(tasks or 1), 500))
         excl = {str(x).strip() for x in (exclude or []) if str(x).strip()}
         snap = self.snapshot(
@@ -402,7 +421,11 @@ class QuotaGovernor:
               exclude=None, holder="owner", now_s=None,
               usage_override=None, accounts_override=None):
         """Atomically grant up to `count` concurrency-governed account slot leases ranked by bottleneck headroom."""
-        provs = parse_providers(providers=providers, provider=provider or "antigravity")
+        provs = parse_providers(
+            providers=providers, provider=provider or "antigravity",
+            hub=hub, reject_banned=True, action="sb quota lease",
+        )
+        banned_set = provider_ban.banned_providers(hub)
         want = max(1, min(int(count or 1), 32))
         ttl = max(30, min(int(ttl_s or DEFAULT_LEASE_TTL_S), MAX_LEASE_TTL_S))
         excl = {str(x).strip() for x in (exclude or []) if str(x).strip()}
@@ -419,13 +442,17 @@ class QuotaGovernor:
             backoffs = dict(self._backoffs)
             rows = []
             for a in raw_accounts:
-                if a.get("kind") not in (provs or POOL_PROVIDERS) or a["name"] in excl:
+                kind = a.get("kind")
+                if kind not in (provs or POOL_PROVIDERS) or a["name"] in excl:
+                    continue
+                if provider_ban.normalize_provider(kind) in banned_set:
                     continue
                 rows.append(self._evaluate_account(
                     a, use_map.get(a["name"]),
                     active_slots=active.get(a["name"], 0),
                     backoff=backoffs.get(a["name"]),
                     parked=a["name"] in parked_set,
+                    banned=False,
                     base_cap=base_cap,
                     now_s=now_s,
                 ))

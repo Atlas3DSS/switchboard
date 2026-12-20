@@ -47,6 +47,9 @@ class CollarTests(unittest.TestCase):
 
         self.store = Store(os.path.join(self.tmp.name, "hub.db"))
         self.hub = Hub(self.store)
+        from switchboard import provider_ban
+        assert provider_ban.is_banned("claude", self.store)
+        provider_ban.set_policy(self.store, {"banned": []}, actor="owner")
         self.hub.s.upsert_project({"id": "alpha", "name": "Alpha"})
         self.hub.s.upsert_project({"id": "beta", "name": "Beta"})
         self.hub.s.upsert_project({"id": "switchboard", "name": "Switchboard"})
@@ -922,6 +925,7 @@ class CollarTests(unittest.TestCase):
             "account": "acct-1", "model": "claude-sonnet-4-5", "mode": "terminal",
             "session_id": None, "cwd": self.tmp.name, "state": "idle",
         })
+        self.hub.s.upsert_project({"id": "alpha", "lead": "blind-1"})
         self.hub.s.set_outside("alpha", write=True)
         collar.set_collar(self.hub, "blind-1", {"mode": "AIRLOCK_1BIT", "group": "cross-g7"})
         collar.set_collar(self.hub, "beta-peer", {"mode": "AIRLOCK_1BIT", "group": "cross-g7"})
@@ -5476,6 +5480,116 @@ class CollarTests(unittest.TestCase):
         self.assertEqual(len(rows_seat), 2)
         self.assertTrue(rows_seat[0].get("brief_meta"))
         self.assertIn("valid first contact", rows_seat[1]["body"])
+
+    def test_82_curtain_fast_path_nonblocking_and_coherent(self):
+        """Fast curtain cache serves OPEN keystrokes without blocking on _COLLAR_LOCK, invalidates on mutation/rollback,
+        and _deliver_one / pane_deliver release _COLLAR_LOCK before sleep and tmux subprocess I/O."""
+        self.assertIsNone(collar.curtain_reason_fast(self.hub, "lead-1"))
+
+        held = threading.Event()
+        release = threading.Event()
+
+        def hold_lock():
+            with collar._COLLAR_LOCK:
+                held.set()
+                release.wait(5.0)
+
+        holder = threading.Thread(target=hold_lock, daemon=True)
+        holder.start()
+        self.assertTrue(held.wait(2.0))
+        res_box = []
+        probe = threading.Thread(target=lambda: res_box.append(collar.curtain_reason_fast(self.hub, "lead-1")))
+        probe.start()
+        probe.join(timeout=1.0)
+        release.set()
+        holder.join(timeout=2.0)
+        self.assertFalse(probe.is_alive(), "curtain_reason_fast stalled behind _COLLAR_LOCK for OPEN panel")
+        self.assertEqual(res_box, [None])
+
+        collar.set_collar(self.hub, "lead-1", {"mode": "AIRLOCK_1BIT", "logic_only_lock": True, "run_id": "run-fast"})
+        self.assertEqual(collar.curtain_reason_fast(self.hub, "lead-1"), collar.LOCK_REFUSAL)
+        collar.break_glass(self.hub, "lead-1", reason="fast-path test cleanup")
+        collar.set_collar(self.hub, "lead-1", {"mode": "OPEN"})
+        self.assertIsNone(collar.curtain_reason_fast(self.hub, "lead-1"))
+
+        try:
+            with self.hub.s.tx():
+                self.hub.s.set_setting("blind_agents", ["lead-1"])
+                raise RuntimeError("abort tx")
+        except RuntimeError:
+            pass
+        self.assertIsNone(collar.curtain_reason_fast(self.hub, "lead-1"))
+
+        from switchboard import runner as _runner
+        self.hub.s.set_agent("peer-1", mode="observed", pane="%77", state="idle")
+        self.hub.send({"to": "peer-1", "body": "hello pane", "from": "owner"})
+        lock_free_during_tmux = []
+        orig_run = _runner.subprocess.run
+        orig_rsleep = _runner.time.sleep
+
+        def spy_run(argv, **kw):
+            def check_from_other_thread():
+                got = collar._COLLAR_LOCK.acquire(blocking=False)
+                if got:
+                    collar._COLLAR_LOCK.release()
+                lock_free_during_tmux.append(got)
+            t = threading.Thread(target=check_from_other_thread)
+            t.start()
+            t.join(timeout=1.0)
+            return None
+
+        _runner.subprocess.run = spy_run
+        _runner.time.sleep = lambda _s: None
+        try:
+            self.hub.r.pane_deliver(self.hub.s.agent("peer-1"))
+        finally:
+            _runner.subprocess.run = orig_run
+            _runner.time.sleep = orig_rsleep
+        self.assertTrue(lock_free_during_tmux and all(lock_free_during_tmux),
+                        f"_COLLAR_LOCK was held during tmux send-keys: {lock_free_during_tmux}")
+
+        import switchboard.terminals as _termmod
+
+        class _FastTerm:
+            def __init__(self):
+                self.writes = []
+                self.alive = True
+                self.last_output = 0.0
+                self.last_owner_input = 0.0
+                self.state = {"pid": 55556, "started_at": time.time() - 60}
+            def text(self): return ""
+            def view(self): return True, False, ""
+            def dialog(self): return None
+            def steady_for(self): return 30.0
+            def write(self, data): self.writes.append(data)
+            def composer_tail(self): return ""
+
+        ft = _FastTerm()
+        old_term = self.hub.t.term
+        old_tsleep = _termmod.time.sleep
+        sleep_lock_free = []
+
+        def spy_tsleep(sec):
+            def chk():
+                got = collar._COLLAR_LOCK.acquire(blocking=False)
+                if got:
+                    collar._COLLAR_LOCK.release()
+                sleep_lock_free.append((sec, got))
+            th = threading.Thread(target=chk)
+            th.start()
+            th.join(timeout=1.0)
+
+        self.hub.t.term = lambda aid: ft if aid == "lead-1" else None
+        _termmod.time.sleep = spy_tsleep
+        try:
+            self.hub.send({"from": "owner", "to": "lead-1", "body": "nonblocking paste"})
+            self.hub.t._deliver_one(self.hub.s.agent("lead-1"))
+        finally:
+            self.hub.t.term = old_term
+            _termmod.time.sleep = old_tsleep
+        self.assertEqual(len(ft.writes), 2)
+        self.assertTrue(sleep_lock_free and all(ok for _, ok in sleep_lock_free),
+                        f"_COLLAR_LOCK held during _deliver_one sleep: {sleep_lock_free}")
 
 
 if __name__ == "__main__":

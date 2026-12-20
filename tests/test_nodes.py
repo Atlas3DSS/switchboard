@@ -29,6 +29,9 @@ def tearDownModule():
 class NodeTests(unittest.TestCase):
     def setUp(self):
         self.h = Hub(Store(os.path.join(tempfile.mkdtemp(dir=TMP), "hub.db")))
+        from switchboard import provider_ban
+        assert provider_ban.is_banned("claude", self.h.s)
+        provider_ban.set_policy(self.h.s, {"banned": []}, actor="owner")
         self.h.s.upsert_project({"id": "alpha", "name": "Alpha", "goal": "ship alpha", "next_step": "write the parser"})
 
     def agent(self, aid, model, hours_ago, provider="claude"):
@@ -120,10 +123,14 @@ class NodeTests(unittest.TestCase):
         lim = lambda pct: {"read_at": "x", "stale": False, "error": None, "limits": [{"key": "weekly", "used": pct}]}
         with mock.patch.object(nodes.discovery, "accounts", return_value=accts):
             self.assertEqual(nodes.pick_account(self.h, "claude", "claude-opus-5-5", {"one": lim(80), "two": lim(20)}), "two")
+            # Graceful drain-to-zero: 97% still has 3% remaining, so it stays on Claude account 'two'
             self.assertEqual(nodes.place(self.h, "tasker", "claude", "claude-opus-5-5",
-                                         {"one": lim(99), "two": lim(97), "oai": lim(10)}), ("codex", "gpt-6.1-terra", "oai"))
+                                         {"one": lim(100), "two": lim(97), "oai": lim(10)}), ("claude", "claude-opus-5-5", "two"))
+            # Once all Claude accounts reach 100%, moves type to Codex
             self.assertEqual(nodes.place(self.h, "tasker", "claude", "claude-opus-5-5",
-                                         {"one": lim(99), "two": lim(97), "oai": lim(100)}), (None, None, None))
+                                         {"one": lim(100), "two": lim(100), "oai": lim(10)}), ("codex", "gpt-6.1-terra", "oai"))
+            self.assertEqual(nodes.place(self.h, "tasker", "claude", "claude-opus-5-5",
+                                         {"one": lim(100), "two": lim(100), "oai": lim(100)}), (None, None, None))
 
     def test_one_setting_moves_every_seat_without_its_own_choice_to_another_account_type(self):
         self.assertIsNone(nodes.seats(self.h, "alpha")["default_provider"])

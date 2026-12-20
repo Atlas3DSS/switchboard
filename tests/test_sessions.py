@@ -85,8 +85,11 @@ class SessionIndexTests(unittest.TestCase):
         self.assertEqual(self.ix.search("lantern rollback")[0]["id"], self.sid)  # older asks still searchable
 
     def test_resume_makes_project_then_reuses_agent(self):
+        from switchboard import provider_ban
         self.ix.refresh()
         hub = Hub(Store(os.path.join(tempfile.mkdtemp(), "hub.db")))
+        assert provider_ban.is_banned("claude", hub.s)
+        provider_ban.set_policy(hub.s, {"banned": []}, actor="owner")
         hub._ix = self.ix
         with mock.patch.object(discovery, "accounts", return_value=[
                 {"name": "main", "kind": "claude", "config_dir": ""},

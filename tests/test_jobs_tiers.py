@@ -42,7 +42,8 @@ class ClawBack(unittest.TestCase):
 
     def test_vram_follows_use_once_settled(self):
         self.assertEqual(jobs.gpu_hold_mib(30000, 4000, settled=False), 30000)
-        self.assertEqual(jobs.gpu_hold_mib(30000, 4000, settled=True), 6048)        # +2 GiB beats x1.25 here
+        self.assertEqual(jobs.gpu_hold_mib(30000, 4000, settled=True), 30000)       # below 15% dip floor keeps declaration
+        self.assertEqual(jobs.gpu_hold_mib(30000, 5000, settled=True), 7048)        # +2 GiB beats x1.25 here
         self.assertEqual(jobs.gpu_hold_mib(30000, 20000, settled=True), 25000)
         self.assertEqual(jobs.gpu_hold_mib(30000, 29000, settled=True), 30000)
 

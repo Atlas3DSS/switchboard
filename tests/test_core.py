@@ -9,7 +9,7 @@ os.environ["SB_STATE"] = tempfile.mkdtemp(prefix="sbtest-")
 os.environ["SB_CONFIG"] = os.path.join(tempfile.mkdtemp(prefix="sbcfg-"), "accounts.json")
 os.environ["SB_WORKSPACE"] = tempfile.mkdtemp(prefix="sbws-")
 
-from switchboard import config, runner  # noqa: E402
+from switchboard import config, provider_ban, runner  # noqa: E402
 from switchboard.hub import Hub  # noqa: E402
 from switchboard.store import Store  # noqa: E402
 
@@ -86,6 +86,8 @@ class PrivateStateTests(unittest.TestCase):
 class HubTests(unittest.TestCase):
     def setUp(self):
         self.hub = Hub(Store(os.path.join(tempfile.mkdtemp(), "hub.db")))
+        assert provider_ban.is_banned("claude", self.hub.s)
+        provider_ban.set_policy(self.hub.s, {"banned": []}, actor="owner")
         self.hub.s.add_agent({"id": "a", "mode": "managed", "provider": "claude", "account": "main",
                               "session_id": "s-a", "state": "idle"})
         self.hub.s.add_agent({"id": "b", "mode": "managed", "provider": "claude", "account": "main",
@@ -152,8 +154,12 @@ class HubTests(unittest.TestCase):
 class CommandTests(unittest.TestCase):
     def test_claude_first_turn_then_resume(self):
         a = {"id": "x", "provider": "claude", "session_id": "sid", "model": "haiku", "permission_mode": "auto"}
-        self.assertIn("--session-id", runner.turn_command(a, "f", True))
-        self.assertIn("--resume", runner.turn_command(a, "f", False))
+        with self.assertRaisesRegex(PermissionError, "PROVIDER_BANNED"):
+            runner.turn_command(a, "f", True)
+        s = Store(os.path.join(tempfile.mkdtemp(), "hub.db"))
+        provider_ban.set_policy(s, {"banned": []}, actor="owner")
+        self.assertIn("--session-id", runner.turn_command(a, "f", True, store=s))
+        self.assertIn("--resume", runner.turn_command(a, "f", False, store=s))
 
     def test_codex_resume_uses_thread(self):
         a = {"provider": "codex", "session_id": "tid", "model": "gpt-test", "cwd": "/tmp"}

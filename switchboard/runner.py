@@ -15,25 +15,49 @@ import threading
 import time
 import uuid
 
-from . import barrier, collar, discovery, shared
+from . import airlock, barrier, collar, discovery, provider_ban, shared
 from .terminals import file_flags, hub_url, launch_cwd
 import base64
 
 from .store import INBOX, TURNS, epoch, new_id, now, upload_path
 
+CODEX_LIMITS = {"astra": 1, "sol": 2}
 ACCOUNT_TURN_CAP = 4
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SB_BIN = os.path.join(ROOT, "bin")
 
 
-def compose_prompt(msgs):
-    if len(msgs) == 1 and (msgs[0]["from_agent"] == "owner" or msgs[0].get("sterile")):
+def compose_prompt(msgs, store=None, recipient=None):
+    def _env(m):
+        if m.get("sterile"):
+            return ""
+        if "_airlock_envelope" in m:
+            return m["_airlock_envelope"] or ""
+        meta = airlock.parse_meta(m.get("airlock_meta"))
+        if meta and meta.get("active"):
+            return meta.get("envelope") or ""
+        if store is not None:
+            ev = airlock.evaluate(
+                store, m.get("from_agent"), m.get("to_agent"), m.get("body") or "",
+                recipient_agent=recipient, msg_id=m.get("id"), sterile=bool(m.get("sterile")),
+            )
+            return ev.get("envelope") or "" if ev.get("active") else ""
+        return ""
+
+    if len(msgs) == 1 and msgs[0].get("sterile"):
         return msgs[0]["body"]
+    if len(msgs) == 1 and msgs[0]["from_agent"] == "owner":
+        env = _env(msgs[0])
+        return airlock.wrap_text(env, msgs[0]["body"]) if env else msgs[0]["body"]
     parts = []
     for m in msgs:
         who = "the owner" if m["from_agent"] == "owner" else f"agent {m['from_agent']}"
         tag = " (reply to your earlier message; no reply needed)" if m["is_reply"] else ""
-        parts.append(f"[switchboard message {m['id']} from {who}{tag}]\n{m['body']}")
+        part = f"[switchboard message {m['id']} from {who}{tag}]\n{m['body']}"
+        env = _env(m)
+        if env:
+            part = airlock.wrap_text(env, part)
+        parts.append(part)
     footer = ("\n\n(Your final answer to this turn is delivered back to each sender automatically; do not "
               "`sb send` a reply. To start a new conversation with another agent: `sb send <agent> \"text\"`; "
               "to ask the owner a question: `sb ask \"question\" --options a,b`; `sb agents` lists agents.)")
@@ -105,8 +129,9 @@ ROUTER_NOTE = shared.OWNER_RELAY_POLICY + "\n\n" + (
     "the agent (or past session) that spawned it, its description and when, linked as [[open:<project-id>/<agent-id>]].")
 
 
-def turn_command(agent, prompt_file, first_turn, images=()):
+def turn_command(agent, prompt_file, first_turn, images=(), *, store=None):
     """argv for one headless turn. The prompt is fed on stdin."""
+    provider_ban.check_provider(agent.get("provider"), store, model=agent.get("model"), action="runner.turn_command")
     if agent["provider"] == "claude":
         argv = ["claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
                 "--permission-mode", agent.get("permission_mode") or "auto"]
@@ -138,7 +163,12 @@ def turn_command(agent, prompt_file, first_turn, images=()):
         return argv + ["--append-system-prompt", note]
     if agent["provider"] == "codex":
         base = ["codex", "exec"]
-        flags = ["--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox"]
+        out = shared.agent_outside(agent)
+        if out["is_lead"]:
+            flags = ["--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox"]
+        else:
+            flags = ["--json", "--skip-git-repo-check", "--sandbox", "workspace-write",
+                     "-c", "sandbox_workspace_write.network_access=true"]
         if agent.get("model"):
             flags += ["-m", agent["model"]]
         if agent.get("effort"):
@@ -202,6 +232,13 @@ class Runner:
                         and agents.get(r["to_agent"], {}).get("mode") == "managed"]
         if agent["mode"] == "managed" and len(same_account) >= ACCOUNT_TURN_CAP:
             return False, f"account {agent['account']} at {ACCOUNT_TURN_CAP} concurrent turns"
+        if agent["provider"] == "codex":
+            model = (agent.get("model") or "").lower()
+            for fam, cap in CODEX_LIMITS.items():
+                if fam in model:
+                    n = sum(1 for r in running if fam in (agents.get(r["to_agent"], {}).get("model") or "").lower())
+                    if n >= cap:
+                        return False, f"codex limit: {cap} {fam} at a time"
         return True, ""
 
     def tick(self):
@@ -314,6 +351,17 @@ class Runner:
                             break
                         msgs.append(item)
                 ids = [m["id"] for m in msgs]
+                recip_ag = self.s.agent(aid)
+                stamped = []
+                for m in msgs:
+                    al_env, al_meta = airlock.prepare_delivery(
+                        self.s, m, recipient=recip_ag, sterile=sterile_solo, persist=True,
+                    )
+                    m_copy = dict(m)
+                    m_copy["airlock_meta"] = json.dumps(al_meta, sort_keys=True)
+                    m_copy["_airlock_envelope"] = al_env
+                    stamped.append(m_copy)
+                msgs = stamped
                 self.s.db.execute(
                     f"UPDATE messages SET state='delivering', turn_id=?, attempts=attempts+1, "
                     f"delivered_at=? WHERE id IN ({','.join('?' * len(ids))}) AND state='queued'",
@@ -361,6 +409,7 @@ class Runner:
 
     # ---------- managed turns ----------
     def start_turn(self, agent):
+        provider_ban.check_provider(agent.get("provider"), self.s, model=agent.get("model"), action="runner.start_turn")
         turn = new_id("t")
         msgs, sterile_solo = self._claim_queued_batch(agent["id"], turn, limit=10)
         if not msgs:
@@ -384,7 +433,7 @@ class Runner:
             else:
                 first_input = claude_prompt_line(prompt, ())
         else:
-            prompt = compose_prompt(msgs)
+            prompt = compose_prompt(msgs, store=self.s, recipient=agent)
             images = self._authorized_attachments(msgs, agent["id"])
             if agent["provider"] == "codex":
                 prompt = f"[{switchboard_note(agent)}]\n\n{prompt}"
@@ -396,7 +445,7 @@ class Runner:
         prompt_file = os.path.join(TURNS, f"{turn}.prompt")
         with open(prompt_file, "w") as f:
             f.write(prompt + ("\n" + "\n".join(p for p, _ in images) if images else ""))
-        argv = turn_command(agent, prompt_file, first_turn, images if agent["provider"] == "codex" else ())
+        argv = turn_command(agent, prompt_file, first_turn, images if agent["provider"] == "codex" else (), store=self.s)
         env = discovery.account_env(agent["account"], agent["provider"])
         env.update(discovery.endpoint_env(agent))  # a model on its own endpoint, with its own home
         env["SB_AGENT"] = agent["id"]
@@ -558,7 +607,11 @@ class Runner:
                 )
                 if cur_upd.rowcount != 1:
                     return False
-            prompt = compose_prompt([m])
+                al_env, al_meta = airlock.prepare_delivery(
+                    self.s, m, recipient=self.s.agent(m["to_agent"]), sterile=False, persist=True,
+                )
+                m = dict(m, airlock_meta=json.dumps(al_meta, sort_keys=True), _airlock_envelope=al_env)
+            prompt = compose_prompt([m], store=self.s)
             if m["from_agent"] == "owner":
                 prompt = "[The owner sent this while you were working — read it now and adjust.]\n" + prompt
             images = self._authorized_attachments([m], m["to_agent"])
@@ -908,12 +961,12 @@ class Runner:
         with collar._COLLAR_LOCK:
             if not _pane_recheck():
                 return
-            subprocess.run(["tmux", "send-keys", "-t", agent["pane"], "-l", line], check=True, timeout=10)
+        subprocess.run(["tmux", "send-keys", "-t", agent["pane"], "-l", line], check=True, timeout=5)
         time.sleep(0.4)
         with collar._COLLAR_LOCK:
             if not _pane_recheck():
                 return
-            subprocess.run(["tmux", "send-keys", "-t", agent["pane"], "Enter"], check=True, timeout=10)
+        subprocess.run(["tmux", "send-keys", "-t", agent["pane"], "Enter"], check=True, timeout=5)
         self.s.event(agent["id"], "user", full, turn)
         self.s.set_agent(agent["id"], state="busy", last_activity=now())
         self._pending_pane = getattr(self, "_pending_pane", {})
@@ -934,32 +987,40 @@ class Runner:
                 continue
             age = time.time() - p["t0"]
             if age > 20 and not p["enter_retry"]:
-                with collar._COLLAR_LOCK:
-                    orig_ids = list(p.get("msg_ids") or [])
-                    was_sterile = bool(p.get("sterile_solo"))
-                    if orig_ids:
-                        ph = ",".join("?" * len(orig_ids))
-                        cur_ms = self.s.q(f"SELECT * FROM messages WHERE id IN ({ph})", orig_ids)
-                        allowed = (
-                            len(cur_ms) == len(orig_ids)
-                            and all(cm["state"] == "delivering" and cm.get("turn_id") == turn for cm in cur_ms)
-                        )
-                    else:
-                        cur_ms = self.s.q("SELECT * FROM messages WHERE turn_id=?", (turn,))
-                        allowed = bool(cur_ms) and all(cm["state"] == "delivering" for cm in cur_ms)
-                    if allowed:
-                        for cm in cur_ms:
-                            good, _err, now_sterile = self._row_inbound_detail(agent["id"], cm)
-                            if not good or (now_sterile and (not was_sterile or len(cur_ms) > 1)):
-                                allowed = False
-                                break
-                    if allowed:
-                        screen = subprocess.run(["tmux", "capture-pane", "-p", "-t", agent["pane"]], capture_output=True,
-                                                text=True).stdout
-                        if p["line"][:40] in " ".join(screen.split()):
-                            subprocess.run(["tmux", "send-keys", "-t", agent["pane"], "Enter"], timeout=10)
+                def _poll_pane_allowed():
+                    with collar._COLLAR_LOCK:
+                        orig_ids = list(p.get("msg_ids") or [])
+                        was_sterile = bool(p.get("sterile_solo"))
+                        if orig_ids:
+                            ph = ",".join("?" * len(orig_ids))
+                            cur_ms = self.s.q(f"SELECT * FROM messages WHERE id IN ({ph})", orig_ids)
+                            ok = (
+                                len(cur_ms) == len(orig_ids)
+                                and all(cm["state"] == "delivering" and cm.get("turn_id") == turn for cm in cur_ms)
+                            )
+                        else:
+                            cur_ms = self.s.q("SELECT * FROM messages WHERE turn_id=?", (turn,))
+                            ok = bool(cur_ms) and all(cm["state"] == "delivering" for cm in cur_ms)
+                        if ok:
+                            for cm in cur_ms:
+                                good, _err, now_sterile = self._row_inbound_detail(agent["id"], cm)
+                                if not good or (now_sterile and (not was_sterile or len(cur_ms) > 1)):
+                                    return False
+                        return ok
+
+                if _poll_pane_allowed():
+                    try:
+                        screen = subprocess.run(["tmux", "capture-pane", "-p", "-t", agent["pane"]],
+                                                capture_output=True, text=True, timeout=5).stdout
+                    except (subprocess.TimeoutExpired, OSError):
+                        screen = ""
+                    if p["line"][:40] in " ".join(screen.split()) and _poll_pane_allowed():
+                        try:
+                            subprocess.run(["tmux", "send-keys", "-t", agent["pane"], "Enter"], timeout=5)
                             self.s.event(agent["id"], "system", f"{turn}: text still in the composer, pressed Enter once",
                                          turn)
+                        except (subprocess.TimeoutExpired, OSError):
+                            pass
                 p["enter_retry"] = True
             elif age > 90:
                 self.s.x("UPDATE messages SET state='held', error=? WHERE turn_id=? AND state='delivering'",

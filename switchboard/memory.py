@@ -36,15 +36,15 @@ import re
 import subprocess
 import time
 
-from . import collar, discovery, ledger, shared, transcript
+from . import collar, discovery, ledger, provider_ban, shared, transcript
 from .store import STATE, iso_from_epoch, now, private_dir
 
 # `writers`: which subscriptions may write the memory, in order. The next one is used only when the one before it
 # cannot be reached at all (no login, subscription ended, CLI missing), so the memory keeps being written when a
 # provider is dropped. `model` is the Claude model; `writer_models` names the small model of each other writer.
-WRITERS = ("claude", "antigravity", "codex")
-DEFAULTS = {"enabled": True, "model": "claude-haiku-5-5", "daily_cap": 60, "idle_hours": 2, "versions": 10,
-            "writers": list(WRITERS),
+WRITERS = ("antigravity", "codex", "claude")
+DEFAULTS = {"enabled": True, "model": "claude-haiku-5-5", "daily_cap": None, "idle_hours": 2, "versions": 10,
+            "writers": ["antigravity", "codex"],
             "writer_models": {"antigravity": "gemini-3.8-flash-medium", "codex": "gpt-6.1-terra"}}
 NO_ACCESS = re.compile(r"authenticat|OAuth|log ?in|credential|subscription|billing|payment|unauthori[sz]ed|\b40[13]\b",
                        re.I)
@@ -164,13 +164,29 @@ def redact(text):
 def settings(store):
     cfg = dict(DEFAULTS)
     cfg.update(store.setting("memory", {}) or {})
+    if not provider_ban.is_banned("claude", store) and "writers" not in (store.setting("memory", {}) or {}):
+        cfg["writers"] = ["claude", "antigravity", "codex"]
     return cfg
+
+
+def _parse_daily_cap(val):
+    """None for unlimited, or a non-negative integer daily cap."""
+    if val is None:
+        return None
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("", "none", "off", "unlimited", "inf"):
+            return None
+        val = int(s)
+    else:
+        val = int(val)
+    return None if val < 0 else val
 
 
 def set_settings(store, upd):
     cfg = {**settings(store), **{k: v for k, v in (upd or {}).items() if k in DEFAULTS}}
     cfg["enabled"] = bool(cfg["enabled"])
-    cfg["daily_cap"] = max(0, int(cfg["daily_cap"]))
+    cfg["daily_cap"] = _parse_daily_cap(cfg.get("daily_cap"))
     cfg["idle_hours"] = max(0.0, float(cfg["idle_hours"]))
     cfg["versions"] = max(1, min(int(cfg["versions"]), 100))
     if not isinstance(cfg["model"], str) or not cfg["model"].strip():
@@ -283,7 +299,7 @@ def idle_sweep(hub):
     """Queue the conversations that have sat untouched for idle_hours with something new in them: an agent that is
     never cleared still reaches the memory. Nothing is queued once the day's cap is spent."""
     cfg = settings(hub.s)
-    if not cfg["enabled"] or not cfg["idle_hours"] or calls_today(hub.s) >= cfg["daily_cap"]:
+    if not cfg["enabled"] or not cfg["idle_hours"] or (cfg["daily_cap"] is not None and calls_today(hub.s) >= cfg["daily_cap"]):
         return 0
     n = 0
     for a in hub.s.agents():
@@ -534,9 +550,13 @@ def _dispatch_call(hub, row, system, prompt, cfg, spent, *, expected_gen=None, p
 def _call(hub, row, system, prompt, cfg, spent, *, expected_gen=None, pre_submit=None):
     """One call to the small model. Returns its text; adds what it cost to `spent`.
     The writers are tried in order; the next is used only when the one before cannot be reached at all.
+    Banned providers (e.g. categorical `claude` ban) are skipped unconditionally.
     Revalidates collar/generation immediately before EVERY writer attempt and retry (F12a)."""
     first = None
-    for w in cfg.get("writers") or ["claude"]:
+    writers = [w for w in (cfg.get("writers") or list(DEFAULTS["writers"])) if not provider_ban.is_banned(w, hub)]
+    if not writers:
+        raise PermissionError(provider_ban.ban_message("claude", action="memory writer"))
+    for w in writers:
         _check_submit(hub, row, expected_gen=expected_gen, pre_submit=pre_submit)
         fn = {"claude": _call_claude, "antigravity": _call_antigravity, "codex": _call_codex}[w]
         try:
@@ -556,6 +576,7 @@ def _call(hub, row, system, prompt, cfg, spent, *, expected_gen=None, pre_submit
 
 
 def _call_claude(hub, row, system, prompt, cfg, spent, *, expected_gen=None, pre_submit=None):
+    provider_ban.check_provider("claude", hub, action="memory._call_claude")
     account = row["account"] if row["provider"] == "claude" else hub.default_accounts().get("claude")
     # An account whose login has expired answers in a tenth of a second and costs nothing: the next Claude account is
     # tried, the handoff reserve last.
@@ -574,6 +595,7 @@ def _call_claude(hub, row, system, prompt, cfg, spent, *, expected_gen=None, pre
                 return _call_on(
                     acct, system, prompt, cfg, spent,
                     check_fn=lambda: _check_submit(hub, row, expected_gen=expected_gen, pre_submit=pre_submit),
+                    hub=hub,
                 )
             return _call_on(acct, system, prompt, cfg, spent)
         except RuntimeError as e:
@@ -645,7 +667,8 @@ _REAL_CALL_ANTIGRAVITY = _call_antigravity
 _REAL_CALL_CODEX = _call_codex
 
 
-def _call_on(account, system, prompt, cfg, spent, *, check_fn=None):
+def _call_on(account, system, prompt, cfg, spent, *, check_fn=None, hub=None):
+    provider_ban.check_provider("claude", hub, action="memory._call_on")
     from .terminals import cli_bin
     env = discovery.account_env(account, "claude")
     for k in ("SB_AGENT", "SB_TURN", "SB_HOP"):
@@ -974,6 +997,35 @@ def recover(store):
     store.x("UPDATE memory_sessions SET state='pending' WHERE state='working'")
 
 
+def requeue_capped(store):
+    """Re-queue today's conversations that were skipped only for hitting a daily cap, keeping only the latest row per session."""
+    cfg = settings(store)
+    if not cfg["enabled"] or (cfg["daily_cap"] is not None and calls_today(store) >= cfg["daily_cap"]):
+        return 0
+    rows = store.q("""SELECT id, agent, session_id FROM memory_sessions
+                      WHERE state='capped' AND note LIKE 'daily cap%' AND created_at>=?
+                      ORDER BY id DESC""", (now()[:10],))
+    if not rows:
+        return 0
+    seen, ids = set(), []
+    for r in rows:
+        if collar.is_redacted(store, r.get("agent"), None, verified=False):
+            continue
+        sid = r["session_id"]
+        if sid:
+            if sid in seen:
+                continue
+            newer = store.one("SELECT id FROM memory_sessions WHERE session_id=? AND id>? LIMIT 1", (sid, r["id"]))
+            seen.add(sid)
+            if newer:
+                continue
+        ids.append(r["id"])
+    if ids:
+        marks = ",".join("?" * len(ids))
+        store.x(f"UPDATE memory_sessions SET state='pending', note=NULL WHERE id IN ({marks})", ids)
+    return len(ids)
+
+
 def tick(hub):
     """One queued conversation per call, oldest first, so a project's memory is rewritten in order."""
     s = hub.s
@@ -1005,7 +1057,7 @@ def tick(hub):
             upd.update(state="skipped", note="too short to outline")
         elif not cfg["enabled"]:
             upd.update(state="capped", note="project memory is switched off")
-        elif calls_today(s) >= cfg["daily_cap"]:
+        elif cfg["daily_cap"] is not None and calls_today(s) >= cfg["daily_cap"]:
             upd.update(state="capped", note=f"daily cap of {cfg['daily_cap']} conversations reached")
         else:
             gist, outline = outline_conversation(hub, row, entries, cfg, spent, expected_gen=start_gen)

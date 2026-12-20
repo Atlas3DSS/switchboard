@@ -37,6 +37,9 @@ class SharedContextTests(unittest.TestCase):
         q.start()
         self.addCleanup(q.stop)
         self.hub = Hub(Store(os.path.join(self.tmp, "hub.db")))
+        from switchboard import provider_ban
+        assert provider_ban.is_banned("claude", self.hub.s)
+        provider_ban.set_policy(self.hub.s, {"banned": []}, actor="owner")
         for pid in ("alpha", "beta"):
             self.hub.s.upsert_project({"id": pid, "name": pid})
         self.sid = {}
@@ -163,19 +166,43 @@ class SharedContextTests(unittest.TestCase):
             self.hub.set_outside("nowhere", read=True)
 
     def test_agent_http_scope(self):
+        import subprocess
         import threading
-        import urllib.request
         import urllib.error
         from http.server import ThreadingHTTPServer
         from switchboard.hub import make_handler
         server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.hub))
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
+        worker_code = (
+            "import http.client, json, os, sys\n"
+            "port = int(os.environ['TEST_PORT'])\n"
+            "print('READY', flush=True)\n"
+            "for line in sys.stdin:\n"
+            "    req = json.loads(line)\n"
+            "    c = http.client.HTTPConnection('127.0.0.1', port, timeout=15)\n"
+            "    hdrs = {'Host': '127.0.0.1:8802', 'Content-Type': 'application/json', 'X-Switchboard-Agent': 'a1'}\n"
+            "    body = json.dumps(req['body']).encode() if req['body'] is not None else None\n"
+            "    c.request('POST' if body is not None else 'GET', req['path'], body, hdrs)\n"
+            "    r = c.getresponse()\n"
+            "    raw = r.read().decode('utf-8', 'replace')\n"
+            "    c.close()\n"
+            "    print(json.dumps({'status': r.status, 'body': raw}), flush=True)\n"
+        )
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SB_")}
+        env.update(TEST_PORT=str(server.server_port), SB_AGENT="a1", SB_HUB=f"http://127.0.0.1:{server.server_port}")
+        proc = subprocess.Popen([sys.executable, "-u", "-c", worker_code], env=env,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(proc.stdout.readline().strip(), "READY")
+        self.hub.register_agent_pid("a1", proc.pid)
+
         def request(path, body=None):
-            req = urllib.request.Request(f"http://127.0.0.1:{server.server_port}" + path,
-                data=json.dumps(body).encode() if body is not None else None,
-                headers={"Host": "127.0.0.1:8802", "Content-Type": "application/json", "X-Switchboard-Agent": "a1"})
-            return json.load(urllib.request.urlopen(req))
+            proc.stdin.write(json.dumps({"path": path, "body": body}) + "\n")
+            proc.stdin.flush()
+            res = json.loads(proc.stdout.readline())
+            if res["status"] >= 400:
+                raise urllib.error.HTTPError(path, res["status"], res["body"], {}, None)
+            return json.loads(res["body"])
         try:
             self.assertEqual({a["id"] for a in request("/api/agents")["agents"]}, {"a1", "a2"})
             for path, body in (("/api/agents/b1/context", None),
@@ -200,6 +227,12 @@ class SharedContextTests(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError):  # reading opens context only, not the agent's chat or card
                 request("/api/agents/b1/chat")
         finally:
+            self.hub.unregister_agent_pid(proc.pid)
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
             server.shutdown()
             server.server_close()
             thread.join()
@@ -338,6 +371,32 @@ class RestartTests(unittest.TestCase):
         eth = shared.ethnographic_notes(s, "alpha")
         self.assertEqual(len(eth), 2)
         self.assertEqual(eth[-1]["text"], "ethnographic note -- captured from terminal\nsecond line")
+        s.db.close()
+
+    def test_4bit_comms_launch_note_and_zero_wakeup_fleet_directive(self):
+        from switchboard import collar, shared
+        s = Store(os.path.join(tempfile.mkdtemp(), "hub.db"))
+        s.upsert_project({"id": "alpha", "name": "Alpha"})
+        ag_codex = {"id": "c1", "project": "alpha", "provider": "codex", "account": "chatgpt", "mode": "terminal"}
+        ag_agy = {"id": "g1", "project": "alpha", "provider": "antigravity", "account": "antigravity-a", "mode": "terminal"}
+        ag_ghost = {"id": "gh1", "project": "alpha", "provider": "antigravity", "ghost": 1}
+        ag_blind = {"id": "b1", "project": "alpha", "provider": "antigravity", "account": "antigravity-a", "mode": "terminal"}
+        s.add_agent(ag_blind)
+        self.assertIn("4-BIT COMMS", shared.launch_note(ag_codex))
+        self.assertIn("4-BIT COMMS", shared.launch_note(ag_agy))
+        self.assertEqual(shared.take_fleet_directive(s, ag_agy), "")
+        shared.set_fleet_directive(s, {"id": "4bit-20261216", "text": "Move to 4-bit comms unless more needed."})
+        collar.set_collar(s, "b1", {"mode": "BLIND_UI"})
+        first = shared.take_fleet_directive(s, ag_agy)
+        self.assertIn("4bit-20261216", first)
+        self.assertIn("4-bit comms", first)
+        self.assertEqual(shared.take_fleet_directive(s, ag_agy), "")
+        self.assertEqual(shared.take_fleet_directive(s, ag_ghost), "")
+        self.assertEqual(shared.take_fleet_directive(s, ag_blind), "")
+        self.assertIn("4-bit comms", shared.take_fleet_directive(s, ag_codex))
+        self.assertEqual(shared.take_fleet_directive(s, ag_codex), "")
+        shared.set_fleet_directive(s, None)
+        self.assertIsNone(shared.fleet_directive(s))
         s.db.close()
 
 

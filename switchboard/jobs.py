@@ -523,15 +523,20 @@ def _launch_script(cfg, h, doc, job, gpu):
     nice, unit_weight = {0: (0, 1000), 1: (4, 400), 2: (7, 200)}.get(rank, (10, weight))
     total = ((doc.get("memory") or {}).get("total_mib")) or 0
     high = max(1024, int(total - h["reserve"]["ram_gib"] * 1024)) if total else None
-    slice_text = f"[Unit]\nDescription={SLICE_DESCRIPTION}\n[Slice]\nCPUWeight={weight}\n" + (
+    desktop_io = ("IOReadBandwidthMax=/dev/nvme0n1 150M\nIOWriteBandwidthMax=/dev/nvme0n1 100M\n"
+                  if h.get("desktop") and h.get("ssh") is None and os.path.exists("/dev/nvme0n1") else "")
+    slice_text = f"[Unit]\nDescription={SLICE_DESCRIPTION}\n[Slice]\nCPUWeight={weight}\n" + desktop_io + (
         f"MemoryHigh={high}M\n" if high else "")
     slice_name = "switchboard-jobs.slice"
     if rank == 0:  # the first-tier project's own slice: it competes with app.slice as an equal, not at the jobs weight
         slice_name = "switchboard-priority.slice"
-        slice_text = f"[Unit]\nDescription={SLICE_DESCRIPTION} (first-tier project)\n[Slice]\nCPUWeight=1000\n"
+        slice_text = f"[Unit]\nDescription={SLICE_DESCRIPTION} (first-tier project)\n[Slice]\nCPUWeight=1000\n" + desktop_io
     desc = f"sb job {job['name']} ({job['project'] or '-'}/{job['agent']})"
+    t = max(1, int(job.get("threads") or 1))
     env = ["-E", f"SB_JOB_ID={job['id']}", "-E", f"SB_AGENT={job['agent']}", "-E", f"SB_PROJECT={job['project'] or ''}",
-           "-E", f"SB_HOST={h['name']}", "-E", "SB=" + os.path.join(SB_BIN, "sb"), "-E", "__SB_PATH__"]
+           "-E", f"SB_HOST={h['name']}", "-E", "SB=" + os.path.join(SB_BIN, "sb"), "-E", "__SB_PATH__",
+           "-E", f"OMP_NUM_THREADS={t}", "-E", f"OPENBLAS_NUM_THREADS={t}", "-E", f"MKL_NUM_THREADS={t}",
+           "-E", f"NUMEXPR_NUM_THREADS={t}", "-E", f"RAYON_NUM_THREADS={t}"]
     if gpu:
         env += ["-E", f"CUDA_VISIBLE_DEVICES={gpu['uuid']}", "-E", f"SB_GPU={gpu['uuid']}"]
     if job.get("board_id"):
@@ -829,6 +834,11 @@ def collect(hub, cfg=None):
 
 def tick(hub):
     reconcile(hub)
+    try:
+        from . import autopilot
+        autopilot.archive_completed_jobs(hub)  # archive logs + SHA-256 artifacts BEFORE collect() removes units
+    except Exception:
+        pass
     launch_queued(hub)
     heartbeat(hub)
     collect(hub)

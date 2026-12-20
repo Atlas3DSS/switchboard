@@ -9,7 +9,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from switchboard import barrier, collapse, quota, spawner
+from switchboard import barrier, collapse, nodes, quota, spawner
 from switchboard.store import Store, iso_from_epoch, now
 
 
@@ -184,9 +184,15 @@ class SpawnerAndCollapseTests(unittest.TestCase):
         c1 = collapse.candidates(self.hub, project="alpha", now_s=self.now_s)
         self.assertEqual([c["id"] for c in c1], ["alpha-w1"])
 
-        # Once job finishes and project is truly idle -> BOTH worker AND lead collapse (scale to zero)!
+        # Once job finishes: alpha-lead STILL stays alive because lead is pinned ON (projects.lead='alpha-lead')!
         self.store.x("UPDATE jobs SET state='finished' WHERE id='job-live-1'")
         collapse.set_config(self.store, {"enabled": True})
+        c_pinned = collapse.candidates(self.hub, project="alpha", now_s=self.now_s)
+        self.assertEqual([c["id"] for c in c_pinned], ["alpha-w1"])
+
+        # Unpin lead (now only an 'auto' fallback lead) -> BOTH worker AND auto lead collapse (scale to zero)!
+        self.store.upsert_project({"id": "alpha", "lead": ""})
+        self.hub.lead_of = lambda pid: "alpha-lead" if pid == "alpha" else None
         collapsed = collapse.tick(self.hub, now_s=self.now_s)
         self.assertEqual({c["id"] for c in collapsed}, {"alpha-lead", "alpha-w1"})
         self.assertEqual(self.store.agent("alpha-lead")["gone"], 1)
@@ -313,25 +319,23 @@ class SpawnerAndCollapseTests(unittest.TestCase):
 
         saved_env = {k: os.environ.get(k) for k in ("SB_CLAUDE_BIN", "SB_CODEX_BIN", "SB_ANTIGRAVITY_BIN")}
         try:
-            # Missing binary raises FileNotFoundError cleanly
-            os.environ["SB_CLAUDE_BIN"] = "definitely-nonexistent-binary-xyz"
-            with self.assertRaises(FileNotFoundError):
+            # Categorical provider ban refuses claude fail-closed at both resolve_cli_bin & _exec_cli_task
+            with self.assertRaises(PermissionError):
                 spawner.resolve_cli_bin("claude")
+            with self.assertRaises(PermissionError):
+                spawner._exec_cli_task("claude", "atlas", "--leading-dash prompt", cwd=self.tmp.name, model="sonnet", timeout_s=30)
 
-            # Point all 3 provider env overrides at our real executable script
-            os.environ["SB_CLAUDE_BIN"] = fake_bin
+            # Missing binary on an allowed provider raises FileNotFoundError cleanly
+            os.environ["SB_CODEX_BIN"] = "definitely-nonexistent-binary-xyz"
+            with self.assertRaises(FileNotFoundError):
+                spawner.resolve_cli_bin("codex")
+
+            # Point allowed provider env overrides at our real executable script
             os.environ["SB_CODEX_BIN"] = fake_bin
             os.environ["SB_ANTIGRAVITY_BIN"] = fake_bin
 
-            self.assertEqual(spawner.resolve_cli_bin("claude"), fake_bin)
             self.assertEqual(spawner.resolve_cli_bin("codex"), fake_bin)
             self.assertEqual(spawner.resolve_cli_bin("antigravity"), fake_bin)
-
-            # Exercise real _exec_cli_task for claude (stdin prompt, -p, --model sonnet)
-            rc, out, err = spawner._exec_cli_task("claude", "atlas", "--leading-dash prompt", cwd=self.tmp.name, model="sonnet", timeout_s=30)
-            self.assertEqual(rc, 0, err)
-            self.assertIn("CLAUDE_IN:--leading-dash prompt", out)
-            self.assertIn("--model sonnet", out)
 
             # Exercise real _exec_cli_task for codex (stdin prompt via '-', reads -o output file)
             rc, out, err = spawner._exec_cli_task("codex", "oai", "codex stdin prompt", cwd=self.tmp.name, model="gpt-6.2-astra", timeout_s=30)
@@ -712,6 +716,14 @@ class SpawnerAndCollapseTests(unittest.TestCase):
             return live[0]["id"] if live else None
 
         self.hub.lead_of = fallback_lead_of
+        # Pinned lead is exempt from idle run_collapse (only unpinned worker collapses)
+        r_idle = collapse.run_collapse(self.hub, project="alpha", now_s=self.now_s)
+        self.assertEqual([c["id"] for c in r_idle["collapsed"]], ["alpha-w1"])
+        self.assertEqual(self.store.agent("alpha-lead")["gone"], 0)
+        # Re-open worker and test explicit lead collapse followed by worker collapse: worker never promoted to is_lead
+        self.store.set_agent("alpha-w1", gone=0, state="idle")
+        collapse._archive_pop(self.store, "alpha-w1")
+        collapse.collapse_agent(self.hub, "alpha-lead", reason="manual")
         collapse.run_collapse(self.hub, project="alpha", now_s=self.now_s)
         arc = collapse.archived(self.store)
         self.assertTrue(arc["alpha-lead"]["is_lead"])
@@ -809,7 +821,7 @@ class SpawnerAndCollapseTests(unittest.TestCase):
         sock.listen(1)
         busy_port = sock.getsockname()[1]
 
-        old_rg, old_out = sharedmod.read_grants, sharedmod.outside
+        old_rg, old_out, old_lo = sharedmod.read_grants, sharedmod.outside, sharedmod.lead_of
         with mock.patch.object(termmod, "PTY_DIR", os.path.join(self.tmp.name, "pty")):
             hub2 = hubmod.Hub(Store(os.path.join(self.tmp.name, "hub2.db")))
         hub2.sweeps = spawner.SweepManager(governor=self.gov)
@@ -839,6 +851,7 @@ class SpawnerAndCollapseTests(unittest.TestCase):
             hub2.s.db.close()
             sharedmod.read_grants = old_rg
             sharedmod.outside = old_out
+            sharedmod.lead_of = old_lo
 
     def test_ephemeral_task_captures_error_tail_and_spills_cyber_policy_refusal(self):
         # 1) Long stderr banner (~500 bytes) before actual failure reason must preserve the tail in receipt.error
@@ -885,6 +898,55 @@ class SpawnerAndCollapseTests(unittest.TestCase):
         self.assertEqual([p for p, _ in seen], ["codex", "antigravity"])
         with open(out2, encoding="utf-8") as f:
             self.assertEqual(f.read(), "CLEAN_AUDIT_OUTPUT\n")
+
+    def test_role_pinned_agents_exempt_from_idle_collapse(self):
+        """Any agent with a role toggled ON (lead, architect, illustrator, pinned seat) never collapses due to idle."""
+        old_ts = iso_from_epoch(self.now_s - 24 * 3600)
+        self.store.upsert_project({"id": "alpha", "lead": ""})
+        for aid, mode in (
+            ("alpha-lead", "terminal"),
+            ("alpha-arch", "terminal"),
+            ("alpha-illus", "terminal"),
+            ("alpha-tasker", "terminal"),
+            ("alpha-worker", "terminal"),
+            ("alpha-obs", "observed"),
+        ):
+            self.store.x(
+                "INSERT INTO agents(id,project,title,provider,account,model,mode,session_id,paused,gone,state,last_activity,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,0,0,'idle',?,?)",
+                (aid, "alpha", aid, "antigravity", "agy-mid", "gemini-4-neon-high", mode, f"sid-{aid}", old_ts, old_ts),
+            )
+        nodes.set_mark(self.hub, "alpha", "lead", "alpha-lead", True)
+        nodes.set_mark(self.hub, "alpha", "architect", "alpha-arch", True)
+        nodes.set_mark(self.hub, "alpha", "illustrator", "alpha-illus", True)
+        nodes.set_seat(self.hub, "alpha", "tasker", {"agent": "alpha-tasker"})
+
+        collapse.set_config(self.store, {"enabled": True})
+        st = collapse.status(self.hub, project="alpha")
+        rp = {x["id"]: x["roles"] for x in st["role_pinned"]}
+        self.assertEqual(rp, {
+            "alpha-lead": ["lead"],
+            "alpha-arch": ["architect"],
+            "alpha-illus": ["illustrator"],
+            "alpha-tasker": ["tasker"],
+        })
+
+        collapsed = collapse.tick(self.hub, now_s=self.now_s)
+        self.assertEqual([c["id"] for c in collapsed], ["alpha-worker"])
+        for kept in ("alpha-lead", "alpha-arch", "alpha-illus", "alpha-tasker", "alpha-obs"):
+            self.assertEqual(self.store.agent(kept)["gone"], 0, f"{kept} should stay alive")
+
+        nodes.set_mark(self.hub, "alpha", "architect", "alpha-arch", False)
+        nodes.set_mark(self.hub, "alpha", "illustrator", "alpha-illus", False)
+        collapsed2 = collapse.tick(self.hub, now_s=self.now_s)
+        self.assertEqual({c["id"] for c in collapsed2}, {"alpha-arch", "alpha-illus"})
+        self.assertEqual(self.store.agent("alpha-lead")["gone"], 0)
+        self.assertEqual(self.store.agent("alpha-tasker")["gone"], 0)
+
+        nodes.set_mark(self.hub, "alpha", "lead", "alpha-lead", False)
+        collapsed3 = collapse.tick(self.hub, now_s=self.now_s)
+        self.assertEqual([c["id"] for c in collapsed3], ["alpha-lead"])
+        self.assertEqual(self.store.agent("alpha-tasker")["gone"], 0)
 
 
 if __name__ == "__main__":

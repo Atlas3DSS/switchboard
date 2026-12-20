@@ -118,6 +118,7 @@ class Screen:
         self.buf, self.att = self._screens[False]
         self.x = self.y = 0
         self.wrap, self.dim, self.g0, self.autowrap = False, False, False, True
+        self.bracketed_paste = False
         self.top, self.bot = 0, self.rows - 1
         self._saved = {False: None, True: None}
         self._alt_saved = None
@@ -500,4 +501,6 @@ class Screen:
             self._set_alt(on)
         elif p == 7:
             self.autowrap = on
-        # 1, 25, 1000-1006, 2004, 2026, ...: ignored
+        elif p == 2004:
+            self.bracketed_paste = on
+        # 1, 25, 1000-1006, 2026, ...: ignored

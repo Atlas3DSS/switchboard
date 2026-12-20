@@ -48,7 +48,7 @@ REMOTE_CHILD_RE = re.compile(r"^(ssh|scp|sftp|rsync|mosh-client|vastai|gcloud|ku
 DEFAULTS = {
     "mode": "auto",               # auto (local fallback when cloud quota exhausted) | on | off
     "archive": True,              # always archive job logs + SHA-256 artifact ledger before unit collection
-    "credit_guard": "auto",       # auto (pause non-exempt agents when quota hits 98%/429) | on | off
+    "credit_guard": "auto",       # auto (pause non-exempt agents when quota hits 100%/429) | on | off
     "credit_allowed_projects": ["switchboard"],
     "credit_allowed_agents": [],
     "local_url": None,            # optional override; defaults to http://127.0.0.1:8003
@@ -344,7 +344,7 @@ def archive_completed_jobs(hub, g4_db_path=G4_QUEUE_DB):
 
 # ---------- Google quota falloff detection ----------
 def google_quota_status(store, use=None):
-    """Check whether all non-parked Antigravity (Google) accounts are exhausted (>=98% or active 429)."""
+    """Check whether all non-parked Antigravity (Google) accounts are exhausted (100% or active 429)."""
     from . import handoff
     parked = set(handoff.settings(store).get("parked") or ())
     use = use if use is not None else accounts.usage()
@@ -367,7 +367,7 @@ def google_quota_status(store, use=None):
                 quota_hit_active = True
             elif l.get("used") is not None:
                 max_pct = max(max_pct, int(l["used"]))
-        has_room = (not quota_hit_active) and (max_pct < 98)
+        has_room = (not quota_hit_active) and (max_pct < 100)
         if has_room:
             any_room = True
         details.append({"account": name, "max_used_pct": max_pct, "quota_hit": quota_hit_active, "has_room": has_room})
@@ -506,7 +506,7 @@ def sync_credit_guard(hub, use=None):
         return engage_credit_guard(hub, reason="owner_credits_on")
     if mode == "off":
         return release_credit_guard(hub, reason="owner_credits_off") if st.get("active") else {"active": False}
-    # mode == "auto": engage automatically when all Google accounts hit >=98% / active 429;
+    # mode == "auto": engage automatically when all Google accounts hit 100% / active 429;
     # never auto-release once engaged until owner runs `sb autopilot credits-off` (prevents surprise credit burn!)
     q = google_quota_status(hub.s, use=use)
     if q["exhausted"]:

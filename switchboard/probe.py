@@ -214,25 +214,33 @@ def unit_of(pid):
     return hits[-1] if hits else None
 
 
-def processes(n=15):
-    rc, out = run(["ps", "-eo", "pid,ppid,pcpu,rss,etimes,comm,args", "--sort=-pcpu"], 10)
-    rows = []
-    for line in (out or "").splitlines()[1:]:
-        parts = line.split(None, 6)
-        if len(parts) < 7:
-            continue
-        pid, ppid, pcpu, rss, etimes, comm, args = parts
-        if comm == "ps":
-            continue
-        try:
-            cwd = os.readlink(f"/proc/{pid}/cwd")
-        except OSError:
-            cwd = None
-        rows.append({"pid": int(pid), "ppid": int(ppid), "cpu": float(pcpu), "rss_mib": int(rss) // 1024,
-                     "age_s": int(etimes), "comm": comm, "args": args[:160], "unit": unit_of(pid), "cwd": cwd,
-                     "ancestors": ancestors(int(ppid))})
-        if len(rows) >= n:
-            break
+def processes(n=25, n_rss=15):
+    """Top processes by CPU union top by RSS, so multi-worker RAM floods never hide below the CPU cutoff."""
+    rows, seen = [], set()
+    for sort_key, limit in (("-pcpu", n), ("-rss", n_rss)):
+        rc, out = run(["ps", "-eo", "pid,ppid,pcpu,rss,etimes,comm,args", f"--sort={sort_key}"], 10)
+        taken = 0
+        for line in (out or "").splitlines()[1:]:
+            parts = line.split(None, 6)
+            if len(parts) < 7:
+                continue
+            pid, ppid, pcpu, rss, etimes, comm, args = parts
+            if comm == "ps":
+                continue
+            ipid = int(pid)
+            if ipid in seen:
+                continue
+            seen.add(ipid)
+            try:
+                cwd = os.readlink(f"/proc/{pid}/cwd")
+            except OSError:
+                cwd = None
+            rows.append({"pid": ipid, "ppid": int(ppid), "cpu": float(pcpu), "rss_mib": int(rss) // 1024,
+                         "age_s": int(etimes), "comm": comm, "args": args[:160], "unit": unit_of(pid), "cwd": cwd,
+                         "ancestors": ancestors(int(ppid))})
+            taken += 1
+            if taken >= limit:
+                break
     return rows
 
 

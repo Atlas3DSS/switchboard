@@ -19,7 +19,7 @@ os.environ.setdefault("FAKE_PROJECTS", os.path.join(TMP, "projects"))
 os.environ.setdefault("FAKE_CLI_LOG", os.path.join(TMP, "cli.jsonl"))
 os.environ.setdefault("FAKE_BUSY_S", "0.5")
 
-from switchboard import discovery, fleet  # noqa: E402
+from switchboard import discovery, fleet, provider_ban  # noqa: E402
 from switchboard.hub import Hub  # noqa: E402
 from switchboard.store import Store, iso_from_epoch  # noqa: E402
 
@@ -38,6 +38,8 @@ def wait_for(fn, timeout=30.0, step=0.3):
 
 def new_hub():
     h = Hub(Store(os.path.join(tempfile.mkdtemp(dir=TMP), "hub.db")))
+    assert provider_ban.is_banned("claude", h.s)
+    provider_ban.set_policy(h.s, {"banned": []}, actor="owner")
     h.s.upsert_project({"id": "alpha", "name": "Alpha", "next_step": "ship alpha"})
     h.s.upsert_project({"id": "beta", "name": "Beta"})
     for aid, pid in (("a1", "alpha"), ("a2", "alpha"), ("b1", "beta"), ("idle1", "beta")):

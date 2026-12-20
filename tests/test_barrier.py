@@ -40,6 +40,9 @@ class Barrier(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.h = Hub(Store(os.path.join(TMP, "hub.db")))
+        from switchboard import provider_ban
+        assert provider_ban.is_banned("claude", cls.h.s)
+        provider_ban.set_policy(cls.h.s, {"banned": []}, actor="owner")
         for aid, pid in (("chem", "labwork"), ("rat", "rats"), ("sbdev", "switchboard")):
             cls.h.s.upsert_project({"id": pid, "name": pid})
             cls.h.s.add_agent({"id": aid, "project": pid, "title": aid, "provider": "claude", "account": "x",
@@ -49,11 +52,49 @@ class Barrier(unittest.TestCase):
         cls.port = cls.srv.server_port
         cls.old = hubmod.ALLOWED_HOSTS
         hubmod.ALLOWED_HOSTS = {f"127.0.0.1:{cls.port}"}
+        cls._workers = {}
 
     @classmethod
     def tearDownClass(cls):
+        for proc in cls._workers.values():
+            cls.h.unregister_agent_pid(proc.pid)
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+        cls._workers.clear()
         hubmod.ALLOWED_HOSTS = cls.old
         cls.srv.shutdown()
+        cls.srv.server_close()
+
+    def _get_worker(self, agent):
+        proc = self._workers.get(agent)
+        if proc is not None and proc.poll() is None:
+            return proc
+        worker_code = (
+            "import http.client, json, os, sys\n"
+            "port = int(os.environ['TEST_PORT'])\n"
+            "print('READY', flush=True)\n"
+            "for line in sys.stdin:\n"
+            "    req = json.loads(line)\n"
+            "    c = http.client.HTTPConnection('127.0.0.1', port, timeout=20)\n"
+            "    h = {'Content-Type': 'application/json', 'Host': f'127.0.0.1:{port}', 'X-Switchboard-Agent': req['agent']}\n"
+            "    data = json.dumps(req['body']) if req['body'] is not None else None\n"
+            "    c.request(req['method'], req['path'], data, h)\n"
+            "    r = c.getresponse()\n"
+            "    raw = r.read().decode('utf-8', 'replace')\n"
+            "    c.close()\n"
+            "    print(json.dumps({'status': r.status, 'body': json.loads(raw) if raw else None}), flush=True)\n"
+        )
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SB_")}
+        env.update(TEST_PORT=str(self.port), SB_AGENT=agent, SB_HUB=f"http://127.0.0.1:{self.port}")
+        proc = subprocess.Popen([sys.executable, "-u", "-c", worker_code], env=env,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(proc.stdout.readline().strip(), "READY")
+        self.h.register_agent_pid(agent, proc.pid)
+        self._workers[agent] = proc
+        return proc
 
     def setUp(self):  # nothing in this file may reach the real hosts
         for name in ("halt", "resume", "guards", "add_host"):
@@ -62,22 +103,39 @@ class Barrier(unittest.TestCase):
             self.addCleanup(p.stop)
 
     def call(self, method, path, body=None, agent=None):
-        """From this very process: the hub's own threads, so only the header decides."""
-        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
-        h = {"Content-Type": "application/json"}
+        """Authenticated HTTP call: verified live agent child process when `agent` is set, else owner token."""
         if agent:
-            h["X-Switchboard-Agent"] = agent
+            proc = self._get_worker(agent)
+            proc.stdin.write(json.dumps({"method": method, "path": path, "body": body, "agent": agent}) + "\n")
+            proc.stdin.flush()
+            res = json.loads(proc.stdout.readline())
+            return res["status"], res["body"]
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
+        h = {"Content-Type": "application/json", barrier.OWNER_TOKEN_HEADER: self.h.owner_token}
         c.request(method, path, json.dumps(body) if body is not None else None, h)
         r = c.getresponse()
         data = r.read().decode()
         c.close()
         return r.status, json.loads(data) if data else None
 
-    def shell(self, script, *argv, env=None):
+    def shell(self, script, *argv, env=None, register_as=None):
         """A client run the way an agent's Bash tool runs one: a shell carrying the agent's environment, that may then
         change the environment of what it starts."""
         e = {k: v for k, v in os.environ.items() if not k.startswith("SB_")}
         e.update(PORT=str(self.port), SB_HUB=f"http://127.0.0.1:{self.port}", CLIENT=CLIENT, **(env or {}))
+        if register_as:
+            wrapped = "echo READY; read _go\n" + script + "\nrc=$?; exit $rc"
+            proc = subprocess.Popen(["bash", "-c", wrapped, "bash", *argv], env=e,
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                self.assertEqual(proc.stdout.readline().strip(), "READY")
+                self.h.register_agent_pid(register_as, proc.pid)
+                out, err = proc.communicate("GO\n", timeout=30)
+                return out.strip() + err.strip()
+            finally:
+                self.h.unregister_agent_pid(proc.pid)
+                if proc.poll() is None:
+                    proc.kill()
         # The trailing command keeps this shell alive above the client, as the agent's CLI always is (bash would
         # otherwise exec its last command and the agent would be gone from the ancestry).
         r = subprocess.run(["bash", "-c", script + "\nrc=$?; exit $rc", "bash", *argv], env=e, capture_output=True,
@@ -107,7 +165,7 @@ class Barrier(unittest.TestCase):
                 ("env forged", 'SB_AGENT=owner python3 -c "$CLIENT" "$@"', ("owner",)),
                 ("another agent claimed", 'SB_AGENT=rat python3 -c "$CLIENT" "$@"', ("rat",)),
                 ("hub address changed", 'SB_HUB=http://elsewhere:1 python3 -c "$CLIENT" "$@"', ())):
-            out = self.shell(script, *halt, *extra, env=agent)
+            out = self.shell(script, *halt, *extra, env=agent, register_as="chem")
             self.assertTrue(out.startswith("409"), f"{label}: {out}")
             self.assertIn("only the owner", out, label)
         self.halt.assert_not_called()
@@ -161,15 +219,19 @@ class Barrier(unittest.TestCase):
         self.assertIn("rats", {p["project"] for p in self.call("GET", "/api/wiki", agent="chem")[1]["projects"]})
 
     def test_sb_halt_refused_in_plain_words(self):
-        out = self.shell(f'{sys.executable} {ROOT}/bin/sb halt', env={"SB_AGENT": "chem"})
+        out = self.shell(f'{sys.executable} {ROOT}/bin/sb halt', env={"SB_AGENT": "chem"}, register_as="chem")
         self.assertIn("only the owner", out)
         self.assertIn("sb fleet", out)
         self.halt.assert_not_called()
 
     def test_a_plain_owner_process_still_works(self):
-        out = self.shell(f'{sys.executable} {ROOT}/bin/sb fleet --json >/dev/null; python3 -c "$CLIENT" "$@"',
-                         "POST", "/api/fleet/halt", "{}")
-        self.assertIn("200", out)  # no agent above it
+        # Unauthenticated bare client without owner token is refused fail-closed (409)
+        unauth = self.shell('python3 -c "$CLIENT" "$@"', "POST", "/api/fleet/halt", "{}")
+        self.assertTrue(unauth.startswith("409"), unauth)
+        self.halt.assert_not_called()
+        # Authenticated owner with X-Switchboard-Owner-Token succeeds (200)
+        st, _ = self.call("POST", "/api/fleet/halt", {})
+        self.assertEqual(st, 200)
         self.halt.assert_called_once()
 
     # ---------- everything else that crossed ----------
@@ -295,6 +357,29 @@ class Barrier(unittest.TestCase):
         self.assertEqual(caller.agent, "chem")
         self.assertFalse(caller.unmanaged)
         self.assertFalse(caller.owner_surface)
+
+    def test_holder_checks_recent_verified_pids_before_scanning_proc(self):
+        calls = []
+        def fake_holds(pid, want):
+            calls.append((pid, want))
+            return pid == 2449468 and want == "socket:[99999]"
+        with barrier._RECENT_LOCK:
+            old_recent = list(barrier._RECENT_HOLDER_PIDS)
+            barrier._RECENT_HOLDER_PIDS[:] = []
+        try:
+            with mock.patch.object(barrier, "_pid_holds_socket", side_effect=fake_holds), \
+                 mock.patch.object(barrier.os, "listdir", return_value=["3803009", "2449468"]) as ld:
+                self.assertEqual(barrier._holder("99999"), 2449468)
+                self.assertEqual(ld.call_count, 1)
+                calls.clear()
+                self.assertEqual(barrier._holder("99999"), 2449468)
+                self.assertEqual(ld.call_count, 1)
+                self.assertEqual(calls, [(2449468, "socket:[99999]")])
+                self.assertIsNone(barrier._holder("88888"))
+                self.assertEqual(ld.call_count, 2)
+        finally:
+            with barrier._RECENT_LOCK:
+                barrier._RECENT_HOLDER_PIDS[:] = old_recent
 
 
 if __name__ == "__main__":

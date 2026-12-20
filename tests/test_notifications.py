@@ -42,7 +42,7 @@ class NotificationTests(unittest.TestCase):
         response.__enter__ = Mock(return_value=response)
         response.__exit__ = Mock(return_value=False)
         response.read.return_value = b'{"id":"saved"}'
-        with patch('urllib.request.urlopen', side_effect=[urllib.error.URLError('restart'), response]) as request, patch('time.sleep'):
+        with patch.object(cli['_SB_OPENER'], 'open', side_effect=[urllib.error.URLError('restart'), response]) as request, patch('time.sleep'):
             result = cli['call']('POST', '/api/notifications', {'text': 'hello', 'idem': 'stable'}, retries=1)
         self.assertEqual(result, {'id': 'saved'})
         bodies = [json.loads(c.args[0].data) for c in request.call_args_list]

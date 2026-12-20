@@ -76,15 +76,26 @@ CREATE INDEX IF NOT EXISTS chain_tasks_job ON chain_tasks(job_id);
 
 def init(store):
     """Ensure chain tables exist and seed default fleet pools idempotently."""
-    store.db.executescript(SCHEMA)
-    ts = now()
-    for p in DEFAULT_POOLS:
-        store.x(
-            "INSERT OR IGNORE INTO chain_pools(name,host,gpu_required,min_queue,alert_cooldown_s,notify_agents,"
-            "paused,updated_at) VALUES(?,?,?,?,?,?,0,?)",
-            (p["name"], p["host"], p["gpu_required"], p["min_queue"], p["alert_cooldown_s"],
-             json.dumps(p["notify_agents"]), ts),
-        )
+    with store.lock:
+        if getattr(store, "_chains_inited", False):
+            return
+        if store.db.in_transaction:
+            # executescript() implicitly commits any open sqlite3 transaction; run DDL statements directly instead.
+            for stmt in SCHEMA.split(";"):
+                s = stmt.strip()
+                if s:
+                    store.db.execute(s)
+        else:
+            store.db.executescript(SCHEMA)
+        ts = now()
+        for p in DEFAULT_POOLS:
+            store.x(
+                "INSERT OR IGNORE INTO chain_pools(name,host,gpu_required,min_queue,alert_cooldown_s,notify_agents,"
+                "paused,updated_at) VALUES(?,?,?,?,?,?,0,?)",
+                (p["name"], p["host"], p["gpu_required"], p["min_queue"], p["alert_cooldown_s"],
+                 json.dumps(p["notify_agents"]), ts),
+            )
+        store._chains_inited = True
 
 
 def _jlist(raw):
@@ -299,8 +310,9 @@ def add(hub, b):
     return _task_view(hub.s.one("SELECT * FROM chain_tasks WHERE id=?", (tid,)))
 
 
-def _task_row(hub, tid):
-    init(hub.s)
+def _task_row(hub, tid, *, do_init=True):
+    if do_init:
+        init(hub.s)
     r = hub.s.one("SELECT * FROM chain_tasks WHERE id=?", (int(tid),))
     if not r:
         raise LookupError(f"no chain task #{tid}")
@@ -331,7 +343,7 @@ def action(hub, tid, act, who="owner"):
     with collar._COLLAR_LOCK:
         collar.check_egress(hub, who, "chain", byte_len=blen)
         with hub.s.tx():
-            r = _task_row(hub, tid)
+            r = _task_row(hub, tid, do_init=False)
             ts = now()
             if act == "pause":
                 if r["state"] in ("done", "cancelled"):
@@ -403,20 +415,24 @@ def _host_gpu_slots(hub, cfg, host_name):
         eligible.append(uuid)
         if uuid in open_uuids:
             continue
+        compute_procs = g.get("procs") or []
         if wbc:
             if wbc.get("fresh") is False:
                 continue
             held = float(wbc.get("held_mib") or 0)
-            used = float(wbc.get("used_mib") or g.get("vram_used_mib") or 0)
+            active_jobs = wbc.get("active_jobs") or []
             total = float(wbc.get("total_mib") or g.get("vram_total_mib") or 0)
+            used = float(wbc.get("used_mib") if wbc.get("used_mib") is not None else (g.get("vram_used_mib") or 0))
             free_mib = float(wbc.get("free_mib") if wbc.get("free_mib") is not None else max(0.0, total - used))
-            if held == 0 and used < 1500 and free_mib > 0:
+            # Desktop hosts carry ~1.8-4 GiB of compositor VRAM even when compute-idle.
+            idle_vram_cap = max(4096.0, total * 0.10) if h.get("desktop") else 1500.0
+            if held == 0 and not active_jobs and not compute_procs and used < idle_vram_cap and free_mib > 0:
                 free.append({"uuid": uuid, "label": label, "free_mib": int(free_mib), "total_mib": int(total)})
         else:
             used = float(g.get("vram_used_mib") or 0)
             total = float(g.get("vram_total_mib") or 0)
-            procs = g.get("procs") or []
-            if not procs and used < 1500 and total > 0:
+            idle_vram_cap = max(4096.0, total * 0.10) if h.get("desktop") else 1500.0
+            if not compute_procs and used < idle_vram_cap and total > 0:
                 free.append({"uuid": uuid, "label": label, "free_mib": int(total - used), "total_mib": int(total)})
     if unpinned_q and free:
         free = free[unpinned_q:]

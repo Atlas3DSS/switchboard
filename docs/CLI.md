@@ -105,8 +105,8 @@ path.
 | `sb quota lease [--count N] [--providers P1,P2] [--ttl 600] [--exclude A,B] [--json]` | Atomically lease slot(s) on the highest-headroom healthy account(s) |
 | `sb quota release <lease-id>` | Release an active slot lease immediately |
 | `sb quota report-429 <account> [--lease ID] [--retry-after S] [--reset-at ISO] [--reason "..."]` | Put an account into rate-limit/auth cooldown and return the next healthy spill account |
-| `sb spawn [--project P] [--title T] [--providers P1,P2\|any] [--model M] [--models JSON] [--cwd DIR] [--blind] [--task\|--prompt "..."] [--prompt-file PATH] [--out PATH] [--timeout 600] [--exclude A,B] [--json]` | Spawn an agent pane (or ephemeral headless worker when `--out` is set, writing atomic output + `<out>.receipt.json` with `out_sha256`) on the highest-headroom healthy account, with automatic 429 and expired-login spill |
-| `sb sweep run <manifest.jsonl\|json> [--project P] [--providers P1,P2\|any] [--model M] [--models JSON] [--cwd DIR] [--out-dir DIR] [--max-per-account 4] [--max-concurrency N] [--timeout 600] [--retries 4] [--exclude A,B] [--blind] [--wait] [--json]` | Run a quota-governed N-task fan-out across all healthy accounts with per-account caps, verified checkpoint resume, and per-task 429/auth-expired spill |
+| `sb spawn [--project P] [--title T] [--providers P1,P2\|any] [--model M] [--models JSON] [--cwd DIR] [--blind] [--task\|--prompt "..."] [--prompt-file PATH] [--out PATH] [--timeout 600] [--exclude A,B] [--allow-headless-sb-commands] [--json]` | Spawn an agent pane (or ephemeral headless worker when `--out` is set, writing atomic output + `<out>.receipt.json` with `out_sha256` and rejecting semantic failure JSON payloads even on exit 0) on the highest-headroom healthy account, with automatic 429 and expired-login spill |
+| `sb sweep run <manifest.jsonl\|json> [--project P] [--providers P1,P2\|any] [--model M] [--models JSON] [--cwd DIR] [--out-dir DIR] [--max-per-account 4] [--max-concurrency N] [--timeout 600] [--retries 4] [--exclude A,B] [--blind] [--allow-headless-sb-commands] [--wait] [--json]` | Run a quota-governed N-task fan-out across all healthy accounts with per-account caps, verified semantic checkpoint resume, and per-task 429/auth-expired spill |
 | `sb sweep list\|status <id>\|cancel <id> [--project P] [--json]` | List sweeps, check per-task progress and account distribution, or cancel a running sweep |
 | `sb collapse [status] [--project P] [--json]` | Show idle-agent collapse status (OFF by default) and `>7d` stale-queue auto-collapse status (ON by default) |
 | `sb collapse wake [--project P] [--agent A] [--providers P1,P2] [--json]` | Deterministically wake/respawn a collapsed agent or project lead on the highest-headroom account |
@@ -128,7 +128,7 @@ path.
 | `sb queue claim [--pool P] [--kind K] [--max-pri N] [--id ID] [--by NAME] [--lease-min 30]` | Atomically claim the highest-priority unblocked item, or one item by id |
 | `sb queue start <id> [--job JID]` | Mark an item running and link a job; the hub closes the item when the job ends |
 | `sb queue heartbeat <id> [--lease-min N]` | Renew a claim's lease |
-| `sb queue done <id> [--summary "..."] [--result PATH]`, `sb queue fail <id> [--error "..."] [--requeue]` | Record the outcome |
+| `sb queue done <id> [--summary "..."] [--result PATH] [--force-manual-reconcile --attest ATT_ID]`, `sb queue fail <id> [--error "..."] [--requeue]` | Record the outcome; compute items require a linked passing `sb run` job unless manually reconciled with `--force-manual-reconcile`, a verified `--attest` receipt, and an existing `--result` file |
 | `sb queue release\|pause\|resume\|cancel\|retry <id>` | Move an item through its other states |
 | `sb queue set <id> [--pri N] [--pool P] [--kind K] [--title T] [--work '#N'] [--after ID] [--job JID] [--note "..."] [--result PATH] [--summary "..."]` | Change an item |
 | `sb queue lull [status\|on\|off] [--project P] [--lull-min 10] [--cooldown-min 30] [--opt-out\|--opt-in] [--target AGENT] [--json]` | Idle-GPU lull keeper: sends one quiet, cooldown-bounded nudge to the project lead/fleet manager when idle GPUs match unblocked queued work |
@@ -146,6 +146,16 @@ path.
 | `sb autopilot [status] [--json]`, `sb autopilot results [--n 20] [--project P] [--json]`, `sb autopilot log` | Guard status; archived job results; the audit log |
 | `sb credits [--refresh] [--n 20] [--json]` | Antigravity extra usage credits: balance, burn rate, runway, turn/token efficiency and recent spend/top-up events |
 | `sb vast [status] [--json]` | The Vast.ai chainer's slots, spend and caps |
+
+## Airlock, phase gates, subagent lock, and provider ban
+
+| Command | What it does |
+|---|---|
+| `sb airlock [status\|breaks\|escalate\|resolve\|policy] ...` | Cross-Project Airlock (`S=0` envelopes on cross-project messages), fail-closed break escalation (`abrk-*`), and owner-only policy overrides |
+| `sb oofda [status\|show\|verify\|trigger\|observe\|orient\|falsify\|decide\|act\|done\|override\|policy] ...` | Deterministic fail-closed 5-phase OOFDA (`Observe->Orient->Falsify->Decide->Act`) launch gate with SHA-256 hash-chained receipts |
+| `sb oodpfa [status\|show\|verify\|trigger\|observe\|orient\|decide\|plan\|falsify\|act\|done\|override\|policy] ...` | Canonical deterministic fail-closed 6-phase OODPFA (`Observe->Orient->Decide->Plan->Falsify->Act`) launch gate with host-verified plan/falsification receipts |
+| `sb subagent-lock [status\|classify\|enable\|disable\|policy] ...` | PreToolUse subagent hard lock (`bin/sb-pretool-guard`) + Pre-LLM `<2 ms` NLP spawn classifier/router; `enable`/`disable`/`policy` are owner-only |
+| `sb provider-ban [status\|ban\|unban] ...` | Network-wide categorical provider hard-block status (`claude` banned by default); `ban`/`unban` are strictly owner-only |
 
 ## Owner only
 
@@ -178,7 +188,7 @@ The hub accepts these from the dashboard, a Switchboard shell pane, the owner's 
 | `sb vast on`, `sb vast off [--destroy]`, `sb vast tick` | Switch the Vast.ai chainer; `--destroy` removes its instances at once; run one pass now |
 | `sb vast config [--slots N] [--max-dph X] [--max-total-dph X] [--min-credit X] [--ttl-min N] [--idle-s N] [--warm-standby on\|off] [--preset NAME] [--gpu QUERY] [--image IMAGE] [--disk GB] [--projects a,b] [--external-orphan-min N] [--external-max-idle-min M] [--external-max-wall-hours H]` | Set the chainer's caps, what it rents, and external Vast orphan watchdog thresholds; presets are `rtxp6k`, `rtxp6k-2x`, `rtxp6k-4x`, `gb10`, `rtx5090`, `rtx4090`, `any24` |
 | `sb vast destroy <slot-or-instance-id> [--reason "..."]` | Destroy one slot |
-| `sb memory --usage`, `--on`, `--off`, `--cap N`, `--idle HOURS`, `--model M` | What project memory costs, and its switches |
+| `sb memory --usage`, `--on`, `--off`, `--cap N\|none`, `--idle HOURS`, `--model M` | What project memory costs, and its switches (`--cap none` disables the daily cap and re-queues capped sessions) |
 | `sb memory --project P --versions`, `--restore [N]`, `--set FILE` | Earlier versions of a project's memory, go back, correct by hand |
 | `sb collapse on\|off\|run [--project P] [--idle-min 30] [--lead-idle-min 60] [--pin A] [--unpin A] [--dry-run] [--json]` | Enable/disable or trigger lossless idle-agent scale-to-zero collapse (preserves 100% of transcripts & memory on disk; wakes on message) |
 | `sb collapse stale [--project P] [--days 7] [--stale-on\|--stale-off] [--dry-run] [--json]` | Configure or run the `>7d` stale work/queue auto-collapse rule (drops stale open work, cancels stale non-running queue items; never deletes history or touches running jobs) |

@@ -23,10 +23,18 @@ os.environ["FAKE_PROJECTS"] = os.path.join(TMP, "projects")
 os.environ["FAKE_CLI_LOG"] = os.path.join(TMP, "cli.jsonl")
 os.environ["FAKE_BUSY_S"] = "0.5"
 
-from switchboard import discovery, helpers, terminals  # noqa: E402
+from switchboard import discovery, helpers, provider_ban, terminals  # noqa: E402
 from switchboard import hub as hubmod  # noqa: E402
 from switchboard.hub import Hub  # noqa: E402
-from switchboard.store import Store  # noqa: E402
+from switchboard.store import Store as _BaseStore  # noqa: E402
+
+
+def Store(path):
+    """Legacy fake-CLI test harness store: verifies default fail-closed claude ban, then unbans for fake_cli.py tests."""
+    s = _BaseStore(path)
+    assert provider_ban.is_banned("claude", s)
+    provider_ban.set_policy(s, {"banned": []}, actor="owner")
+    return s
 
 discovery.CLAUDE_PROJECTS = os.environ["FAKE_PROJECTS"]
 json.dump({"accounts": [{"name": "one", "kind": "claude", "config_dir": os.path.join(TMP, "cfg-one")},
@@ -155,9 +163,7 @@ class AccountToggleTests(unittest.TestCase):
         c = {"id": "y", "provider": "codex", "account": "chatgpt", "session_id": "th-1", "model": None}
         self.assertEqual(terminals.launch_argv(c)[1:3], ["resume", "th-1"])
         self.assertIn("--no-alt-screen", terminals.launch_argv(c))  # inline, so its tab scrolls
-        self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", terminals.launch_argv(c))  # only if asked
-        self.assertIn("--dangerously-bypass-approvals-and-sandbox",
-                      terminals.launch_argv({**c, "permission_mode": "bypassPermissions"}))
+        self.assertIn("--dangerously-bypass-approvals-and-sandbox", terminals.launch_argv(c))
         self.assertTrue(terminals.launch_argv(c)[-3].startswith("developer_instructions=\""))
         self.assertEqual(terminals.launch_argv(c)[-2:], ["-c", "check_for_update_on_startup=false"])
         self.assertEqual(terminals.launch_env(c)["CODEX_HOME"], os.path.join(TMP, "codex"))
@@ -188,9 +194,10 @@ class AccountToggleTests(unittest.TestCase):
         argv = terminals.launch_argv(a)  # the variadic flag sits right before the note, never last
         self.assertEqual(argv[argv.index("--settings"):argv.index("--append-system-prompt")], flags)
         from switchboard import runner
-        turn = runner.turn_command({**a, "session_id": "sid"}, "f", True)
+        s = Store(os.path.join(tempfile.mkdtemp(dir=TMP), "hub.db"))
+        turn = runner.turn_command({**a, "session_id": "sid"}, "f", True, store=s)
         self.assertEqual(turn[turn.index("--settings"):turn.index("--append-system-prompt")], flags)
-        self.assertNotIn("--settings", runner.turn_command({**a, "session_id": "sid", "role": "desk"}, "f", True))
+        self.assertNotIn("--settings", runner.turn_command({**a, "session_id": "sid", "role": "desk"}, "f", True, store=s))
         self.assertEqual(terminals.extra_dirs({**a, "cwd": real}), [])  # no symlink in the cwd
 
     def test_memory_folder_is_named_after_the_main_checkout(self):
@@ -1307,7 +1314,7 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual((a["model"], a["mode"], a["cwd"], a["project"]), (None, "terminal", TMP, "ops"))
         self.assertEqual(len([x for x in h.s.agents() if x["project"] == "ops"]), 1)
         try:
-            mid = h.s.one("SELECT id FROM messages WHERE idem='task-1'")["id"]
+            mid = h.s.one("SELECT id FROM messages WHERE client_idem='task-1' OR idem='task-1'")["id"]
             self.assertTrue(wait_for(lambda: (h.t.tick(), h.s.message(mid)["state"])[1] == "done", 30, 0.3))
             self.assertEqual(transcript_users(h.s.agent(a["id"])["session_id"]),
                              ["fix bug 42"])

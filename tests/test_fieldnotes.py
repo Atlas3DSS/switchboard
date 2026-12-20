@@ -491,6 +491,39 @@ class FieldnotesTests(unittest.TestCase):
             fieldnotes.append_fieldnote(os.path.join(proj, "ETHNOGRAPHIC_FIELDNOTES.md"), "must fail", allowed_roots=[proj])
         self.assertFalse(os.path.exists(os.path.join(outside, "ETHNOGRAPHIC_FIELDNOTES.md")))
 
+    def test_auto_capture_emits_hub_event_and_metadata_only_last_capture(self):
+        p = os.path.join(self.tmp.name, "AUTO_CONFIRM.md")
+        fieldnotes.set_fieldnote_path(self.hub, "alpha", p, actor="owner")
+        secret_body = "ethnographic note -- sensitive verbatim framing text that stays out of toast metadata"
+        res = fieldnotes.maybe_append_from_owner(self.hub, "alpha", secret_body, agent_id="alpha-lead")
+        self.assertIsNotNone(res)
+        self.assertEqual(res["entry"], 1)
+        self.assertIsNotNone(res["note_id"])
+
+        # Metadata-only last_capture exposed for dashboard confirmation toast (zero note body text!)
+        cap = fieldnotes.last_capture(self.store)
+        self.assertIsNotNone(cap)
+        self.assertEqual(cap["project"], "alpha")
+        self.assertEqual(cap["agent"], "alpha-lead")
+        self.assertEqual(cap["entry"], 1)
+        self.assertEqual(cap["note_id"], res["note_id"])
+        self.assertEqual(cap["file"], "AUTO_CONFIRM.md")
+        self.assertNotIn("sensitive verbatim", str(cap))
+        self.assertEqual(fieldnotes.status(self.hub, "alpha")["last_auto_capture"], cap)
+        self.assertIsNone(fieldnotes.last_capture(self.store, project="other"))
+
+        # Hub event recorded on the agent stream
+        evs = self.store.events("alpha-lead")
+        fn_evs = [e for e in evs if e.get("kind") == "fieldnote"]
+        self.assertEqual(len(fn_evs), 1)
+        self.assertIn("Entry 1", fn_evs[0]["text"])
+        self.assertIn(f"n{res['note_id']}", fn_evs[0]["text"])
+
+        # Idempotent re-scan does not emit a second event
+        self.assertIsNone(fieldnotes.maybe_append_from_owner(self.hub, "alpha", secret_body, agent_id="alpha-lead"))
+        fn_evs_after = [e for e in self.store.events("alpha-lead") if e.get("kind") == "fieldnote"]
+        self.assertEqual(len(fn_evs_after), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

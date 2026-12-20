@@ -16,7 +16,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import accounts, autoclear, autopilot, barrier, boardwatch, branches, chains, claims, collapse, collar, config, credits, discovery, exhausted, fieldnotes, fleet, ghost, handoff, helpers, hosts, inbox, ingine, insights, jobs, kill, leasedecay, ledger, memory, nodes, omni, orphans, queues, quota, rewind, seal, spawner, team, terminals, tokenrate, trace, vast, phone, retention, sessions, shared, sources, transcript, ws
+from . import accounts, airlock, autoclear, autopilot, barrier, boardwatch, branches, chains, claims, collapse, collar, config, credits, discovery, exhausted, fieldnotes, fleet, ghost, handoff, helpers, hosts, inbox, ingine, insights, jobs, kill, leasedecay, ledger, memory, nlp_router, nodes, omni, oodpfa, oofda, orphans, provider_ban, queues, quota, rewind, seal, spawner, subagent_guard, team, terminals, tokenrate, trace, vast, phone, retention, sessions, shared, sources, transcript, ws
 from .runner import Runner
 from .terminals import PROVIDERS, NeedsConfirm, Terminals, is_fable
 from .store import STATE, Store, epoch, iso_from_epoch, new_id, now, save_upload, upload_meta, upload_meta_checked, upload_path
@@ -175,8 +175,9 @@ def _desktop_open_cmd():
     return ([gio, "open"], "gio") if gio else (["xdg-open"], "xdg-open")
 
 
-def open_desktop(target, agent_cwd=None, project_cwd=None, workspace=None, spawn=subprocess.Popen):
-    """Open an http(s) URL in the owner's browser, a local folder in the file manager, or a local file via gio/xdg-open."""
+def open_desktop(target, agent_cwd=None, project_cwd=None, workspace=None, spawn=subprocess.Popen, reveal=False):
+    """Open an http(s) URL in the owner's browser, a local folder in the file manager, or a local file via gio/xdg-open.
+    When reveal=True (Ctrl+Click), opens the item's containing folder instead of the file itself."""
     workspace = workspace or config.workspace()
     raw = (target or "").strip()
     if not raw or any(c in raw for c in "\x00\n\r"):
@@ -199,11 +200,15 @@ def open_desktop(target, agent_cwd=None, project_cwd=None, workspace=None, spawn
     resolved = resolve_local_path(raw, agent_cwd=agent_cwd, project_cwd=project_cwd, workspace=workspace)
     if not resolved:
         raise LookupError(raw)
-    if os.path.isdir(resolved):
+    if reveal or os.path.isdir(resolved):
+        folder = resolved if os.path.isdir(resolved) else (os.path.dirname(resolved) or "/")
         opener = shutil.which("thunar") or "xdg-open"
-        spawn([opener, resolved], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        spawn([opener, folder], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
               start_new_session=True, env=env)
-        return {"ok": True, "kind": "dir", "path": resolved, "opener": os.path.basename(opener)}
+        res = {"ok": True, "kind": "dir", "path": folder, "opener": os.path.basename(opener)}
+        if reveal and folder != resolved:
+            res["item"] = resolved
+        return res
     cmd, opener = _desktop_open_cmd()
     spawn([*cmd, resolved], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
           start_new_session=True, env=env)
@@ -238,8 +243,10 @@ GATHER_NUDGE = ("[Switchboard: the owner moved every agent of your type to accou
 class Hub:
     def __init__(self, store=None):
         self.s = store or Store()
+        self.s._lead_of = self.lead_of
         shared.read_grants = self.s.read_grants
         shared.outside = self.s.outside
+        shared.lead_of = self.lead_of
         self.r = Runner(self.s)
         self.r.hub = self
         self.t = Terminals(self.s)
@@ -248,6 +255,8 @@ class Hub:
         self.sweeps = spawner.SWEEPS
         from . import antigravity
         antigravity.NO_XHIGH.update(self.s.setting("agy_no_xhigh", []) or [])  # models the API refused XHigh for
+        if not os.environ.get("SB_STATE"):  # only wire live global hooks for the real hub, never unit tests
+            antigravity.ensure_box_guard()
         self.source_cache = {}
         self._model_checked = {}  # agent id -> (transcript, size) last read for its model
         self._reply_checked = {}  # agent id -> (path, size, mtime_ns) last read for last_reply
@@ -277,6 +286,8 @@ class Hub:
         chains.init(self.s)
         autopilot.init(self.s)
         queues.init(self.s)
+        oofda.init(self.s)
+        oodpfa.init(self.s)
         self.vast = vast.VastManager(self)
         try:
             queues.tick(self)
@@ -302,9 +313,10 @@ class Hub:
         self.convert_managed()
 
     def router_account(self):
-        """The account the Switchboard chat runs on: your choice in settings, else the first one that can run
-        headless turns (Claude Code, Codex or an API account)."""
-        accts = [a for a in discovery.accounts() if a["kind"] in ("claude", "codex", "api")]
+        """The account the Switchboard chat runs on: your choice in settings, else the first non-banned one that can run
+        headless turns (Codex, an API account, or Claude Code when unbanned)."""
+        accts = [a for a in discovery.accounts()
+                 if a["kind"] in ("claude", "codex", "api") and not provider_ban.is_banned(a["kind"], self)]
         want = self.s.setting("router_account")
         return next((a for a in accts if a["name"] == want), None) or (accts[0] if accts else None)
 
@@ -346,7 +358,8 @@ class Hub:
 
     def seed(self):
         try:
-            seed = json.load(open(SEED))
+            with open(SEED) as _seed_f:
+                seed = json.load(_seed_f)
         except (OSError, ValueError):
             seed = []
         dead = set(kill.killed(self))
@@ -495,7 +508,7 @@ class Hub:
                     accts = {x["name"]: x.get("config_dir") for x in discovery.accounts() if x["kind"] == "antigravity"}
                 sid = antigravity.follow_session(a["cwd"], a.get("session_id"), t.text(),
                                                  since=t.state.get("started_at") or 0, taken=taken,
-                                                 d=accts.get(a.get("account")))
+                                                 d=accts.get(a.get("account")), agent_id=a["id"])
             if not sid or sid == a["session_id"]:
                 continue
             other = self.s.one("SELECT id FROM agents WHERE session_id=? AND id<>?", (sid, a["id"]))
@@ -567,6 +580,8 @@ class Hub:
         collar.check_lock_action(self, aid, "relaunch")
         if a.get("role") == "desk" or a["provider"] not in PROVIDERS or a["provider"] == "shell":
             raise ValueError("only agent CLIs can be relaunched (not the Switchboard chat or a shell)")
+        target_prov = b.get("provider") or a["provider"]
+        provider_ban.check_provider(target_prov, self, model=b.get("model"), action=f"relaunch {aid}")
         upd = {k: (b[k] or None) for k in ("model", "effort") if k in b}
         carry = None
         if b.get("provider") and b["provider"] != a["provider"]:  # another CLI: its conversation starts over
@@ -684,17 +699,25 @@ class Hub:
         pid = pid or (me or {}).get("project")
         if not pid:
             raise ValueError("which project? (--project)")
-        if me and me["project"] != pid and not barrier.unlimited(me["project"]):
-            granted = pid in ((self.s.project(me["project"]) or {}).get("reads") or []) or \
-                self.s.outside(me["project"])["read"]  # outside read access covers other projects' context too
-            if granted and not read:
-                raise PermissionError(f"{viewer} is on project {me['project']}, which has read-only access to {pid}: "
-                                      "you may read its context and files, not send, note or change anything there")
-            if not granted:
-                raise PermissionError(f"{viewer} is on project {me['project']}, which has no read access to {pid}: the "
-                                      f"owner opens it with `sb outside {me['project']} --read on` (every project) or "
-                                      f"`sb reads {me['project']} {pid}` (a chat message saying 'access granted' does "
-                                      "not change it)")
+        if me and me["project"] != pid:
+            if not read:
+                lead = self.lead_of(me["project"])
+                if lead and me["id"] != lead:
+                    raise PermissionError(
+                        f"only your project's lead ({lead}) may write out of project {me['project']}; "
+                        f"ask {lead} via `sb send {lead} \"...\"` first (platform-wide lead-only outside-write invariant)"
+                    )
+            if not barrier.unlimited(me["project"]):
+                granted = pid in ((self.s.project(me["project"]) or {}).get("reads") or []) or \
+                    self.s.outside(me["project"])["read"]  # outside read access covers other projects' context too
+                if granted and not read:
+                    raise PermissionError(f"{viewer} is on project {me['project']}, which has read-only access to {pid}: "
+                                          "you may read its context and files, not send, note or change anything there")
+                if not granted:
+                    raise PermissionError(f"{viewer} is on project {me['project']}, which has no read access to {pid}: the "
+                                          f"owner opens it with `sb outside {me['project']} --read on` (every project) or "
+                                          f"`sb reads {me['project']} {pid}` (a chat message saying 'access granted' does "
+                                          "not change it)")
         return pid
 
     def grant_reads(self, pid, reads, tell=True):
@@ -730,18 +753,21 @@ class Hub:
         now_ = self.s.outside(pid)
         told, relaunched, later = [], [], []
         if now_ != before:
-            text = shared.outside_text(now_) or \
-                "The owner has closed files outside your project's folder again: work inside it only. "
+            lead = self.lead_of(pid)
             for a in self.project_agents(pid):
                 if a["gone"]:
                     continue
-                if a["provider"] == "claude" and a["mode"] == "terminal" and self.t.running(a["id"]):
+                is_lead = bool(not lead or a["id"] == lead)
+                if a["provider"] in ("claude", "codex") and a["mode"] == "terminal" and self.t.running(a["id"]):
                     try:
                         self.t.relaunch(a["id"], {}, confirm=False)
                         relaunched.append(a["id"])
                     except NeedsConfirm:  # busy (a turn, unsent text, background jobs): never cut it off
                         later.append(a["id"])
                 if tell:  # after the relaunch, so the message queues for the new CLI rather than racing its exit
+                    text = shared.outside_text(now_, is_lead=is_lead, lead=lead, pid=pid) if (now_.get("read") or now_.get("write")) else (
+                        "The owner has closed files outside your project's folder again: work inside it only. "
+                    )
                     self.send({"to": a["id"], "from": "system", "body": "Change to your project's access. " + text.strip()
                                + (" It takes effect for your file tools the next time your CLI starts." if a["id"] in later else "")})
                     told.append(a["id"])
@@ -923,12 +949,12 @@ class Hub:
         """Probe every host (docs/FLEET.md); track jobs, chains, autopilot, queues; retry pending HALT."""
         hosts.tick(self)
         jobs.tick(self)
-        boardwatch.tick(self)
         chains.tick(self)
         autopilot.tick(self)
         queues.tick(self)
         seal.tick(self)
         collapse.tick(self)
+        boardwatch.tick(self)
         hosts.retry_pending_halt(self)
 
     def refresh_replies(self):
@@ -954,7 +980,15 @@ class Hub:
             if a.get("project") and not a.get("ghost") and not collar.is_redacted(self, a["id"], None):
                 try:
                     for txt in shared.capture_ethnographic_from_transcript(self.s, a["project"], path, a["provider"]):
-                        fieldnotes.maybe_append_from_owner(self, a["project"], txt, require_prefix=True)
+                        fieldnotes.maybe_append_from_owner(self, a["project"], txt, require_prefix=True, agent_id=a["id"])
+                except Exception:
+                    pass
+                try:
+                    oofda.capture_oofda_from_transcript(self.s, a["project"], path, a["provider"], agent_id=a["id"])
+                except Exception:
+                    pass
+                try:
+                    oodpfa.capture_oodpfa_from_transcript(self.s, a["project"], path, a["provider"], agent_id=a["id"])
                 except Exception:
                     pass
             # /model inside the terminal: look again whenever the transcript grows, since the switch itself
@@ -1028,12 +1062,12 @@ class Hub:
                     pass
             if os.environ.get("SB_DISCOVER") == "0":  # do not list Claude/Codex sessions started outside Switchboard
                 self.sync_observed = lambda: None
-            for fn, every in ((self.refresh_usage, 30), (self.delivery, 1.5), (self.sync_observed, 8), (self.probe_sources, 60),
+            for fn, every in ((self.refresh_usage, 30), (self.delivery, 1.5), (self.sync_observed, 30), (self.probe_sources, 180),
                               (self.terminal_tick, 1.0), (self.refresh_replies, 5), (accounts.poll, 120),
                               (lambda: credits.tick(self), credits.TTL_S),
                               (self.handoff.tick, 3), (self.gather_tick, 3), (self.quota_tick, 60),
                               (lambda: inbox.expire(self), 60), (self.omni.poll_watches, 1.5), (lambda: helpers.tick(self), 5),
-                              (self.index_sessions, 120), (self.fleet_tick, hosts.PROBE_S),
+                              (self.index_sessions, 300), (self.fleet_tick, hosts.PROBE_S),
                               (lambda: memory.tick(self), 5), (lambda: memory.idle_sweep(self), memory.IDLE_EVERY_S),
                               (lambda: retention.sweep(self), retention.EVERY_S), (lambda: fleet.work_nudge(self), 600),
                               (lambda: orphans.tick(self), orphans.TICK_EVERY_S),
@@ -1365,6 +1399,26 @@ class Hub:
         (re.compile(r"/api/summon"), "/api/summon"),
         (re.compile(r"/api/helpers"), "/api/helpers"),
         (re.compile(r"/api/attest"), "/api/attest"),
+        (re.compile(r"/api/airlock"), "/api/airlock"),
+        (re.compile(r"/api/airlock/escalate"), "/api/airlock/escalate"),
+        (re.compile(r"/api/airlock/breaks"), "/api/airlock/breaks"),
+        (re.compile(r"/api/airlock/breaks/[^/]+"), "/api/airlock/breaks/<id>"),
+        (re.compile(r"/api/airlock/breaks/[^/]+/resolve"), "/api/airlock/breaks/<id>/resolve"),
+        (re.compile(r"/api/oofda"), "/api/oofda"),
+        (re.compile(r"/api/oofda/trigger"), "/api/oofda/trigger"),
+        (re.compile(r"/api/oofda/policy"), "/api/oofda/policy"),
+        (re.compile(r"/api/oofda/[^/]+"), "/api/oofda/<id>"),
+        (re.compile(r"/api/oofda/[^/]+/advance"), "/api/oofda/<id>/advance"),
+        (re.compile(r"/api/oofda/[^/]+/override"), "/api/oofda/<id>/override"),
+        (re.compile(r"/api/oodpfa"), "/api/oodpfa"),
+        (re.compile(r"/api/oodpfa/trigger"), "/api/oodpfa/trigger"),
+        (re.compile(r"/api/oodpfa/policy"), "/api/oodpfa/policy"),
+        (re.compile(r"/api/oodpfa/[^/]+"), "/api/oodpfa/<id>"),
+        (re.compile(r"/api/oodpfa/[^/]+/advance"), "/api/oodpfa/<id>/advance"),
+        (re.compile(r"/api/oodpfa/[^/]+/override"), "/api/oodpfa/<id>/override"),
+        (re.compile(r"/api/subagent-lock"), "/api/subagent-lock"),
+        (re.compile(r"/api/subagent-lock/classify"), "/api/subagent-lock/classify"),
+        (re.compile(r"/api/provider-ban"), "/api/provider-ban"),
         (re.compile(r"/api/settings"), "/api/settings"),
         (re.compile(r"/api/restart"), "/api/restart"),
         (re.compile(r"/api/queue/lull"), "/api/queue/lull"),
@@ -1405,7 +1459,7 @@ class Hub:
         "message_retry", "queue", "project", "agent", "collar", "choose", "broadcast",
         "attest", "dispatch", "spawn", "summon", "sweeps", "collapse", "decisions",
         "inbox", "ledger", "branches", "settings", "phone", "fleet", "retention", "sessions",
-        "vast", "autopilot", "credits", "seal", "context", "decision", "omni_prompt",
+        "vast", "autopilot", "credits", "seal", "context", "decision", "omni_prompt", "oofda", "oodpfa", "subagent_lock",
         "lock:interrupt", "lock:switch_account", "lock:use_credits", "lock:relaunch",
         "lock:clear", "lock:compact", "lock:stop", "lock:choose", "lock:terminal_input",
         "lock:omni_prompt", "lock:delete",
@@ -1435,12 +1489,12 @@ class Hub:
                         "state='queued'", (a["id"], a["id"]))
         q, why = qr["n"], qr["why"] or ""
         st = self.t.status(a)
-        if a["mode"] == "managed":  # a headless turn from before v2 is still finishing
-            st["state"] = a["state"]
         if a["mode"] == "omni" or a["provider"] == ingine.PROVIDER:
             ost = self.omni.status_of(a["id"])
             st = {"running": True, "pid": None, "started_at": a.get("created_at"),
                   "state": "busy" if ost["state"] == "working" else "idle"}
+        elif a["mode"] == "managed":  # a headless turn from before v2 is still finishing
+            st["state"] = a["state"]
         block = None if (st["running"] or a["mode"] == "omni") else self.t.launch_block(a)
         term = self.t.term(a["id"]) if st["running"] else None
         asking = term.dialog() if term and a["provider"] != "shell" else None
@@ -1465,10 +1519,16 @@ class Hub:
             ex = exhausted.redact(ex)
         leads = leads if leads is not None else {a["project"]: self.lead_of(a["project"])}
         marks = marks if marks is not None else {a["project"]: nodes.marks(self, a["project"], lead=leads.get(a["project"]))}
+        is_lead = leads.get(a["project"]) == a["id"]
+        proj_out = self.s.outside(a["project"])
+        h_obj = getattr(self, "handoff", None)
+        cred_use = use if use is not None else (h_obj.cached_usage() if h_obj else None)
+        cred_eff, cred_why = handoff.extra_usage_effective(self.s, a, use=cred_use)
         return {"id": a["id"], "project": a["project"], "title": a["title"], "provider": a["provider"],
                 "account": a["account"], "model": a["model"], "is_fable": is_fable(a["model"]),
                 "session_id": a["session_id"], "cwd": a["cwd"], "mode": a["mode"],
-                "lead": leads.get(a["project"]) == a["id"], "role": a.get("role"), "ghost": bool(a.get("ghost")),
+                "lead": is_lead, "can_write_outside": bool(proj_out["write"] and is_lead),
+                "role": a.get("role"), "ghost": bool(a.get("ghost")),
                 "blind": blind,
                 "collar": col,
                 "marks": (marks.get(a["project"]) or {}).get(a["id"]) or {},  # lead/architect/illustrator: on or auto
@@ -1476,6 +1536,7 @@ class Hub:
                 "pid": st["pid"], "started_at": st["started_at"], "last_activity": a["last_activity"],
                 "last_text": "" if redacted else (a["last_text"] or ""), "launch_block": block, "queued": q, "paused": bool(a.get("paused")),
                 "exhausted": ex, "use_credits": bool(a.get("use_credits")),
+                "use_credits_effective": cred_eff, "use_credits_reason": cred_why,
                 "attest": claims.required(self.s, a),
                 "queued_since": qr["since"], "asking": asking, "dialog_choices": dialog_choices,
                 "queue_reason": queue_reason,
@@ -1582,7 +1643,10 @@ class Hub:
         code = {"running": CODE_AT_START, "disk": disk, "stale": disk != CODE_AT_START,
                 "started_at": iso_from_epoch(STARTED_AT)}
         work = fleet.work_list(self, status="all", viewer=viewer, viewer_verified=viewer_verified)["items"]
-        return {"ts": now(), "code": code, "router": None, "setup_needed": not config.configured(), "focus": self.focus, "projects": projects, "agents": agents, "accounts": accts,
+        last_fn = fieldnotes.last_capture(self.s)
+        if last_fn and last_fn.get("agent") and collar.is_redacted(self, last_fn["agent"], viewer, verified=viewer_verified):
+            last_fn = None
+        return {"ts": now(), "code": code, "router": None, "setup_needed": not config.configured(), "focus": self.focus, "last_fieldnote": last_fn, "projects": projects, "agents": agents, "accounts": accts,
                 "fleet": hosts.summary(self), "vast": self.vast.status(), "inbox": inbox.badge(self), "decisions": open_decs,
                 "work": [w for w in work if w["open"]] + [w for w in work if not w["open"]][:30]}
 
@@ -1637,10 +1701,12 @@ class Hub:
 
     def msg_view(self, m):
         read_at = m.get("read_at")
+        al_meta = airlock.parse_meta(m.get("airlock_meta"))
         view = {"id": m["id"], "to": m["to_agent"], "from": m["from_agent"], "body": m["body"], "state": m["state"],
                 "attempts": m["attempts"], "created_at": m["created_at"], "delivered_at": m["delivered_at"],
                 "read_at": read_at, "finished_at": m["finished_at"], "reply": m["reply"], "error": m["error"],
                 "hop": m["hop"], "mode": m.get("mode") or "queue", "sterile": bool(m.get("sterile")),
+                "airlock": al_meta,
                 "attachments": [{"id": u, "url": f"/api/uploads/{u}", "media_type": upload_path(u)[1]}
                                 for u in json.loads(m.get("attachments") or "[]")]}
         if m["state"] == "delivered" and read_at:
@@ -1674,6 +1740,8 @@ class Hub:
             if view.get("error"):
                 view["error"] = collar.REDACTED_MARKER
             view["attachments"] = []
+            if view.get("airlock") is not None:
+                view["airlock"] = airlock.redact_meta(view["airlock"])
             view["redacted"] = True
         return view
 
@@ -1730,6 +1798,7 @@ class Hub:
         agent = self.s.agent(to)
         frm = body.get("from")
         is_owner = frm in (None, "owner")
+        airlock.reject_agent_bypass_keys(body, is_owner=is_owner)
         sender_id = None if frm in (None, "owner", "system") else frm
         sender = self.s.agent(sender_id) if sender_id else None
         # Enforce deterministic information-control collar BEFORE claims.on_send, cross-project wrappers, or lead-wake.
@@ -1745,7 +1814,7 @@ class Hub:
         if sender and agent and agent.get("ghost") and (sender.get("ghost") or not barrier.unlimited(sender["project"])):
             # to every agent a ghost does not exist (but to the owner's own project, which manages it for the owner)
             raise LookupError(f"no agent or project called {to}")
-        if sender and (not agent or agent["gone"]) and not self.s.project(to) and self.s.outside(sender["project"])["write"]:
+        if sender and (not agent or agent["gone"]) and not self.s.project(to) and self.s.agent_outside(sender)["write"]:
             live = sorted({a["project"] for a in self.s.agents() if _talkable(a)})
             raise LookupError(f"no agent or project called {to}. Projects you can write to (their lead answers): "
                               + ", ".join(live))
@@ -1754,7 +1823,7 @@ class Hub:
             # from outside a project you talk to its lead, who manages the rest; answering an
             # agent that wrote to you first is the exception
             lead = self.lead_of(agent["project"])
-            wrote_first = self.s.one("SELECT 1 x FROM messages WHERE from_agent=? AND to_agent=? LIMIT 1",
+            wrote_first = self.s.one("SELECT 1 x FROM messages WHERE from_agent=? AND to_agent=? AND state!='held' LIMIT 1",
                                      (agent["id"], sender["id"]))
             if lead and lead != agent["id"] and not wrote_first:
                 to, agent = lead, self.s.agent(lead)
@@ -1786,6 +1855,7 @@ class Hub:
             raise LookupError(f"unknown agent {to}")
         if agent["provider"] == "shell":
             raise ValueError(f"{to} is a plain shell; messages go to agents")
+        provider_ban.check_provider(agent["provider"], self, model=agent.get("model"), action=f"send to {agent['id']}")
         # D11: always re-run full collar.check_send on the resolved sender/recipient after any redirect or wake
         # (including same-ID wakes), and re-verify atomically under _COLLAR_LOCK at enqueue time.
         collar_check = collar.check_send(
@@ -1829,6 +1899,33 @@ class Hub:
             (agent.get("default_mode") or "queue")
         if agent["mode"] == "terminal":
             mode = "queue"  # typed into the terminal once its composer is empty
+        # Compute deterministic OOFDA/OODPFA triggers OUTSIDE _COLLAR_LOCK (never on sterile/collared/ghost).
+        oofda_block = ""
+        oodpfa_block = ""
+        if (is_owner and text and not sterile_egress and not orig_text.startswith("/")
+                and not agent.get("ghost") and agent.get("project")
+                and oofda.matches_oofda_trigger(orig_text)
+                and not collar.is_redacted(self, agent["id"], None, verified=False)):
+            try:
+                ores = oofda.trigger(
+                    self.s, agent["project"], agent=agent["id"], triggered_by="owner",
+                    source="owner_send", text=orig_text, prompt_hash=oofda.prompt_digest(orig_text),
+                )
+                oofda_block = ores.get("injection_text") or ""
+            except Exception:
+                oofda_block = ""
+        if (is_owner and text and not sterile_egress and not orig_text.startswith("/")
+                and not agent.get("ghost") and agent.get("project")
+                and oodpfa.matches_oodpfa_trigger(orig_text)
+                and not collar.is_redacted(self, agent["id"], None, verified=False)):
+            try:
+                odres = oodpfa.trigger(
+                    self.s, agent["project"], agent=agent["id"], triggered_by="owner",
+                    source="owner_send", text=orig_text, prompt_hash=oodpfa.prompt_digest(orig_text),
+                )
+                oodpfa_block = odres.get("injection_text") or ""
+            except Exception:
+                oodpfa_block = ""
         with collar._COLLAR_LOCK:
             if expected_gen is not None and collar.generation(self) != expected_gen:
                 raise PermissionError("collar generation changed before message enqueue")
@@ -1888,16 +1985,23 @@ class Hub:
                         if serr:
                             raise PermissionError(serr)
                 nodes.brief_if_new(self, live_agent)  # a seat that never ran is briefed ONLY after all checks pass
-                m, dup = self.s.enqueue(to, text, frm=body.get("from") or "owner", idem=idem,
+                enqueue_text = text
+                if (not sterile_egress and not live_agent.get("ghost")
+                        and not collar.is_redacted(self, live_agent["id"], None, verified=False)):
+                    if oofda_block:
+                        enqueue_text = f"{enqueue_text}\n\n{oofda_block}"
+                    if oodpfa_block:
+                        enqueue_text = f"{enqueue_text}\n\n{oodpfa_block}"
+                m, dup = self.s.enqueue(to, enqueue_text, frm=body.get("from") or "owner", idem=idem,
                                         hop=hop, wait_reply=bool(body.get("wait")), attachments=attachments,
                                         mode=mode, sterile=sterile_egress)
                 agent = live_agent
         if not dup and (body.get("from") or "owner") == "owner" and agent.get("project") and not agent.get("ghost"):
-            if shared.detect_note_kind(text) == "ethnographic":
-                shared.record_ethnographic_note(self.s, agent["project"], text, frm="owner")
-            if fieldnotes.matches_ethnographic_prefix(text):
+            if shared.detect_note_kind(orig_text) == "ethnographic":
+                shared.record_ethnographic_note(self.s, agent["project"], orig_text, frm="owner")
+            if fieldnotes.matches_ethnographic_prefix(orig_text):
                 try:
-                    fieldnotes.maybe_append_from_owner(self, agent["project"], text, require_prefix=True)
+                    fieldnotes.maybe_append_from_owner(self, agent["project"], orig_text, require_prefix=True, agent_id=agent["id"])
                 except Exception:
                     pass
         if not dup and m["state"] == "queued":
@@ -1936,8 +2040,14 @@ class Hub:
         for x in discovery.accounts():
             kinds.setdefault(x["kind"], []).append(x["name"])
         for prov, names in kinds.items():
+            if provider_ban.is_banned(prov, self):
+                d.pop(prov, None)
+                continue
             if d.get(prov) not in names:
                 d[prov] = names[0]
+        for prov in list(d):
+            if provider_ban.is_banned(prov, self):
+                d.pop(prov, None)
         return d
 
     def switch_account(self, aid, account, confirm=False):
@@ -1960,8 +2070,9 @@ class Hub:
         return self.agent_view(self.s.agent(aid))
 
     def set_use_credits(self, aid, on, relaunch=True, confirm=False):
-        """Owner toggle: allow or forbid an Antigravity agent from spending extra G1 AI credits (useG1Credits).
-        When running and idle, relaunches on the same conversation so agy picks up the updated --settings right away."""
+        """Owner toggle: arm or disarm Antigravity extra G1 AI credits (useG1Credits).
+        Effective activation is strictly gated on 0% base tokens remaining across all non-parked accounts;
+        only relaunches a running terminal when its effective useG1Credits flag actually changes."""
         a = self.s.agent(aid)
         if not a or a.get("gone"):
             raise LookupError(aid)
@@ -1971,15 +2082,21 @@ class Hub:
         want = bool(on)
         self.s.set_agent(aid, use_credits=1 if want else 0)
         self.s.event(aid, "system", f"extra usage credits {'enabled' if want else 'disabled'} by owner")
+        updated = self.s.agent(aid)
+        use = self.handoff.cached_usage() or self.handoff.usage()
+        eff, why = handoff.extra_usage_effective(self.s, updated, use=use)
         relaunched = False
         busy_deferred = False
         if relaunch and a["mode"] == "terminal" and self.t.running(aid):
-            if confirm or not self.t.busy(aid):
-                self.t.relaunch(aid, {}, confirm=bool(confirm))
-                relaunched = True
-            else:
-                busy_deferred = True
-        return {"agent": self.agent_view(self.s.agent(aid)), "use_credits": want,
+            cur_eff = handoff.running_use_credits(self.t.term(aid))
+            if cur_eff is None or cur_eff != eff:
+                if confirm or not self.t.busy(aid):
+                    self.t.relaunch(aid, {}, confirm=bool(confirm))
+                    relaunched = True
+                else:
+                    busy_deferred = True
+        return {"agent": self.agent_view(self.s.agent(aid), use=use), "use_credits": want,
+                "use_credits_effective": eff, "use_credits_reason": why,
                 "relaunched": relaunched, "busy_deferred": busy_deferred}
 
     def gather(self, account):
@@ -2027,8 +2144,11 @@ class Hub:
             self.gather_drop(aid)
             self.s.event(aid, "system", f"moving to {account} with the other agents (owner)")
             was_running = self.t.running(aid)
+            t = self.t.term(aid) if was_running else None
+            had_bg = bool(t and t.background()) or bool(
+                self.s.one("SELECT 1 n FROM jobs WHERE agent=? AND state IN ('running','queued')", (aid,)))
             self.t.switch_account(aid, account)
-            if was_running:  # the relaunch ends its waits and background shells: without this it sits idle
+            if was_running and had_bg:  # only nudge agents that actually had background work or active jobs
                 self.s.enqueue(aid, GATHER_NUDGE.format(account=account), frm="owner", idem=f"gather:{aid}:{int(time.time())}")
             return
 
@@ -2040,9 +2160,9 @@ class Hub:
         for x in discovery.accounts():
             if x["kind"] != "antigravity":
                 continue
-            hit = antigravity.quota_hit(x.get("config_dir"))
-            if hit and now_s - hit["at"] < 1800:
-                subs, sub_at = antigravity.subscription_usage(x.get("config_dir"))
+            hit = antigravity.quota_hit(x.get("config_dir"), now=now_s)
+            if hit and hit["resets"] > now_s and now_s - hit["at"] < 1800:
+                subs, sub_at = antigravity.subscription_usage(x.get("config_dir"), now=now_s)
                 own = [l for l in (subs or []) if "gemini" in l["group"].lower()]
                 if own and sub_at and sub_at > hit["at"] and all(l["left"] > 0 for l in own):
                     continue  # live /usage after the 429 already shows quota recovered
@@ -2082,6 +2202,7 @@ class Hub:
                         project="switchboard", source=acct_name)
 
     def create_agent(self, b):
+        airlock.reject_agent_bypass_keys(b, is_owner=(b.get("from") in (None, "owner")))
         collar.check_egress(
             self, b.get("from"), "create_agent",
             byte_len=len(str(b.get("prompt") or b.get("title") or "").encode("utf-8")),
@@ -2091,6 +2212,7 @@ class Hub:
             provider = next((a["kind"] for a in discovery.accounts() if a["name"] == b["account"]), None)
         if provider not in (*PROVIDERS, ingine.PROVIDER):
             raise ValueError("provider must be one of " + ", ".join((*PROVIDERS, ingine.PROVIDER)))
+        provider_ban.check_provider(provider, self, model=b.get("model"), action="create_agent")
         if b.get("ghost") and provider not in ghost.PROVIDERS:
             raise ValueError("a ghost agent is a Claude, Codex or Antigravity agent")
         acct = None if provider == "shell" else (
@@ -2116,8 +2238,8 @@ class Hub:
         while self.s.agent(aid):
             aid, n = f"{base}-{n}", n + 1
         sid = (b.get("session_id") or "").strip() or None
-        if sid and not re.fullmatch(r"[0-9a-fA-F-]{8,64}", sid):
-            raise ValueError("session id should look like 12345678-abcd-…")
+        if sid and not re.fullmatch(r"[\w.-]{8,96}", sid):
+            raise ValueError("session id should look like 12345678-abcd-… (Hermes: local-…)")
         if sid and self.s.one("SELECT id FROM agents WHERE session_id=? AND gone=0", (sid,)):
             raise ValueError(f"session {sid} already belongs to agent "
                              f"{self.s.one('SELECT id FROM agents WHERE session_id=? AND gone=0', (sid,))['id']}")
@@ -2299,6 +2421,7 @@ class Hub:
     def dispatch(self, b):
         """Start an agent on a project with one task (`sb dispatch`, e.g. from a watchdog script or another agent).
         The same idem never starts a second agent."""
+        airlock.reject_agent_bypass_keys(b, is_owner=(b.get("from") in (None, "owner")))
         pid, task = b.get("project"), (b.get("task") or "").strip()
         p = self.s.project(pid) if pid else None
         if not p or not task:
@@ -2323,8 +2446,20 @@ class Hub:
                 prov = "codex"
             elif "claude" in low or any(k in low for k in ("opus", "sonnet", "haiku", "fable")):
                 prov = "claude"
+        if prov or model:
+            provider_ban.check_provider(prov, self, model=model, action="sb dispatch")
         if not acct and not prov:
-            acct = (self.router_account() or {}).get("name")
+            ra = self.router_account()
+            if ra and not provider_ban.is_banned(ra["kind"], self):
+                acct = ra["name"]
+                prov = ra["kind"]
+        if not prov and not model and not acct:
+            want, wmodel = nodes.seat_default(self, "lead")
+            placed = nodes.place(self, "lead", want, wmodel)
+            if placed[2]:
+                prov, model, acct = nodes.PROVIDERS[placed[0]]["cli"], placed[1], placed[2]
+        if prov:
+            provider_ban.check_provider(prov, self, model=model, action="sb dispatch")
         verified_ctx = memory.verified_state(pid, max_tokens=700, query=task)
         prompt = f"{verified_ctx}\n\n{task}" if verified_ctx else task
         create_b = {"project": pid, "cwd": b.get("cwd"), "title": b.get("title") or f"task-{pid}",
@@ -2394,11 +2529,13 @@ class Hub:
         self.wake_decisions()
         if is_orphan:
             orphans.handle_answer(self, did, answer)
+        if by == "owner":
+            airlock.resolve_by_decision(self, did, answer, by=by)
         return self.s.decision(did)
 
 
     def terminal_session(self, sock, a, start):
-        """One browser terminal: replay scrollback, stream coalesced output, forward keys and resizes."""
+        """One browser terminal: replay bounded scrollback, coalesce & stream output, resync in-band, forward keys/resizes."""
         aid = a["id"]
         init_blocked = None
         with collar._COLLAR_LOCK:
@@ -2423,31 +2560,47 @@ class Hub:
         pending_chunks = 0
         want_resync = False
         want_reset = False
+        vis_active = True       # client {t:"vis", active:false} pauses live WS frames while unfocused (zero redraws)
+        dirty_paused = False    # PTY bytes arrived while unfocused -> one atomic catch-up frame on return to focus
+        last_resync = 0.0
+        last_send = 0.0
         exit_event = None  # (True, code) when CLI exits
 
         def _curtain_reason():
-            with collar._COLLAR_LOCK:
-                if collar.is_locked(self, aid):
-                    return collar.LOCK_REFUSAL
-                if collar.is_redacted(self, aid, None, verified=False):
-                    return "agent is blinded/collared; terminal stream redacted"
-                return None
+            return collar.curtain_reason_fast(self, aid)
 
-        def send_replay(buf_bytes, max_bytes=terminals.BROWSER_REPLAY_MAX, atomic=False):
+        def _effective_bp(cur_term):
+            if cur_term is not None:
+                bp = getattr(cur_term, "bracketed_paste", None)
+                if bp is not None:
+                    return bp
+                if getattr(cur_term, "alive", False) and getattr(cur_term, "provider", None) in terminals.BRACKETED_PASTE_CLIS:
+                    return True
+            return None
+
+        def send_replay(buf_bytes, max_bytes=terminals.BROWSER_REPLAY_MAX, atomic=False, bracketed_paste=None):
             if not buf_bytes:
+                if bracketed_paste is True:
+                    with collar._COLLAR_LOCK:
+                        if _curtain_reason():
+                            return False
+                    sock.send(terminals.BRACKETED_PASTE_ON)
+                    return True
                 return False
             # V5-S2-06: check collar + build replay payload under _COLLAR_LOCK, release lock BEFORE sock.send().
             with collar._COLLAR_LOCK:
                 if _curtain_reason():
                     return False
                 if atomic:
-                    payload = terminals.atomic_replay(buf_bytes, max_bytes)
+                    payload = terminals.atomic_replay(buf_bytes, max_bytes, bracketed_paste=bracketed_paste)
                 else:
+                    bp = bracketed_paste if bracketed_paste is not None else terminals.bracketed_paste_state(buf_bytes)
                     replay = terminals.clean_tail(buf_bytes, max_bytes)
                     if len(replay) > 4096:
                         payload = terminals.SYNC_BEGIN + terminals.strip_sync(replay) + terminals.SYNC_END
                     else:
                         payload = terminals.balance_sync(replay)
+                    payload = terminals.inject_bracketed_paste(payload, bp)
             sock.send(payload)
             return True
 
@@ -2488,17 +2641,23 @@ class Hub:
         threading.Thread(target=watchdog, daemon=True).start()
 
         def listener(kind, payload):
-            nonlocal pending_chunks, want_resync, exit_event
+            nonlocal pending_chunks, want_resync, dirty_paused, exit_event
             if behind.is_set() or sock.closed:
                 return
             with cond:
                 if kind == "resync":
                     pending.clear()
                     pending_chunks = 0
+                    if not vis_active:
+                        dirty_paused = True
+                        return
                     want_resync = True
                     cond.notify()
                     return
                 if kind == "o":
+                    if not vis_active:
+                        dirty_paused = True
+                        return
                     if not want_resync:
                         pending.extend(payload)
                         pending_chunks += 1
@@ -2517,21 +2676,28 @@ class Hub:
 
         stream_filter = terminals.BrowserStreamFilter()
         RESYNC_COALESCE_S = 0.25
+        WS_BURST_PACE_S = 0.033  # coalesce rapid TUI spinner bursts to <=30 Hz (0ms delay on first byte after idle)
 
         def writer():
-            nonlocal pending_chunks, want_resync, want_reset, exit_event, t
+            nonlocal pending_chunks, want_resync, want_reset, last_resync, last_send, exit_event, t
             wait_s = None
-            last_resync = 0.0
             while not sock.closed:
                 if behind.is_set():
                     sock.abort()
                     return
                 with cond:
-                    resync_due = want_resync and (time.monotonic() - last_resync >= RESYNC_COALESCE_S)
-                    if not want_reset and not resync_due and not pending and exit_event is None and not behind.is_set() and not sock.closed:
-                        if want_resync:
-                            rem = max(0.01, RESYNC_COALESCE_S - (time.monotonic() - last_resync))
+                    now_m = time.monotonic()
+                    resync_due = vis_active and want_resync and (now_m - last_resync >= RESYNC_COALESCE_S)
+                    pace_rem = (WS_BURST_PACE_S - (now_m - last_send)) if (vis_active and pending and not want_resync and len(pending) < WS_CHUNK) else 0.0
+                    data_ready = vis_active and bool(pending) and not want_resync and pace_rem <= 0.0
+                    if not want_reset and not resync_due and not data_ready and exit_event is None and not behind.is_set() and not sock.closed:
+                        if not vis_active:
+                            timeout = 1.0
+                        elif want_resync:
+                            rem = max(0.01, RESYNC_COALESCE_S - (now_m - last_resync))
                             timeout = min(rem, wait_s) if wait_s is not None else rem
+                        elif pace_rem > 0.0:
+                            timeout = min(pace_rem, wait_s) if wait_s is not None else pace_rem
                         else:
                             timeout = wait_s if wait_s is not None else 1.0
                         cond.wait(timeout=timeout)
@@ -2543,14 +2709,14 @@ class Hub:
                     if do_reset:
                         want_reset = False
                     now_m = time.monotonic()
-                    do_resync = want_resync and (now_m - last_resync >= RESYNC_COALESCE_S)
+                    do_resync = vis_active and want_resync and (now_m - last_resync >= RESYNC_COALESCE_S)
                     if do_resync:
                         want_resync = False
                         pending.clear()
                         pending_chunks = 0
                         chunk = None
                         ex = None
-                    elif not want_resync and pending:
+                    elif vis_active and not want_resync and pending and (now_m - last_send >= WS_BURST_PACE_S or len(pending) >= WS_CHUNK):
                         n = min(len(pending), WS_CHUNK)
                         chunk = bytes(pending[:n])
                         del pending[:n]
@@ -2576,8 +2742,12 @@ class Hub:
                     if do_reset:
                         stream_filter.reset()
                         wait_s = None
+                        cur_t = self.t.term(aid) or t
+                        if _effective_bp(cur_t) is True:
+                            sock.send(terminals.BRACKETED_PASTE_ON)
                     if do_resync:
-                        last_resync = time.monotonic()
+                        with cond:
+                            last_resync = time.monotonic()
                         stream_filter.reset()
                         wait_s = None
                         cur_t = self.t.term(aid) or t
@@ -2585,11 +2755,15 @@ class Hub:
                             t = cur_t
                             with cur_t.lock:
                                 snap = bytes(cur_t.buf)
+                                bp = _effective_bp(cur_t)
                         else:
                             snap = b""
+                            bp = None
                         sock.send(json.dumps({"t": "resync_atomic"}))
-                        send_replay(snap, max_bytes=terminals.RESYNC_REPLAY_MAX, atomic=True)
+                        send_replay(snap, max_bytes=terminals.RESYNC_REPLAY_MAX, atomic=True, bracketed_paste=bp)
                         sock.send(status())
+                        with cond:
+                            last_send = time.monotonic()
                     elif chunk is not None:
                         frames, wait_s = stream_filter.feed(chunk, time.monotonic())
                         for fr in frames:
@@ -2600,6 +2774,9 @@ class Hub:
                                 sock.close()
                                 return
                             sock.send(fr)
+                        if frames:
+                            with cond:
+                                last_send = time.monotonic()
                     elif ex is not None:
                         for fr in stream_filter.flush():
                             reason = _curtain_reason()
@@ -2610,7 +2787,7 @@ class Hub:
                             sock.send(fr)
                         wait_s = None
                         sock.send(json.dumps({"t": "exit", "code": ex[1]}))
-                    elif wait_s is not None:
+                    elif wait_s is not None and vis_active:
                         frames, wait_s = stream_filter.poll(time.monotonic())
                         for fr in frames:
                             reason = _curtain_reason()
@@ -2619,6 +2796,9 @@ class Hub:
                                 sock.close()
                                 return
                             sock.send(fr)
+                        if frames:
+                            with cond:
+                                last_send = time.monotonic()
                 except (OSError, ConnectionError):
                     return
 
@@ -2626,8 +2806,9 @@ class Hub:
             if t:
                 with t.lock:
                     replay = bytes(t.buf)
+                    bp = _effective_bp(t)
                     t.listeners.add(listener)
-                send_replay(replay)
+                send_replay(replay, bracketed_paste=bp)
                 sock.send(status())
             elif not start or held or aid in self.t.switching or self.t.launch_block(self.s.agent(aid)) is None:
                 send_replay(self.t.scrollback(aid))
@@ -2652,12 +2833,39 @@ class Hub:
                         t.listeners.add(listener)
                 try:
                     if msg.get("t") == "i" and isinstance(msg.get("d"), str):
-                        with collar._COLLAR_LOCK:
-                            collar.check_lock_action(self, aid, "terminal_input")
-                            if collar.is_redacted(self, aid, None, verified=False):
-                                raise PermissionError("agent is blinded/collared; terminal input refused")
-                            cur.note_owner_input(msg["d"])
-                            cur.write(msg["d"])
+                        if _curtain_reason():
+                            with collar._COLLAR_LOCK:
+                                collar.check_lock_action(self, aid, "terminal_input")
+                                if collar.is_redacted(self, aid, None, verified=False):
+                                    raise PermissionError("agent is blinded/collared; terminal input refused")
+                        with cond:
+                            vis_active = True
+                            last_send = 0.0  # interactive keystrokes echo with 0ms pacing delay
+                            if dirty_paused:
+                                dirty_paused = False
+                                want_resync = True
+                                last_resync = 0.0
+                            cond.notify()
+                        cur.note_owner_input(msg["d"])
+                        cur.write(msg["d"])
+                    elif msg.get("t") == "vis":
+                        active = bool(msg.get("active", True))
+                        with cond:
+                            was = vis_active
+                            vis_active = active
+                            if not active:
+                                if pending:
+                                    pending.clear()
+                                    pending_chunks = 0
+                                    dirty_paused = True
+                            elif not was:
+                                if dirty_paused:
+                                    dirty_paused = False
+                                    pending.clear()
+                                    pending_chunks = 0
+                                    want_resync = True
+                                    last_resync = 0.0
+                                cond.notify()
                     elif msg.get("t") == "r":
                         if not _curtain_reason():
                             cur.resize(msg.get("cols") or 120, msg.get("rows") or 40)
@@ -2684,9 +2892,14 @@ class Hub:
         except (OSError, ConnectionError, ValueError):
             pass
         finally:
-            if t:
-                t.listeners.discard(listener)
+            cur_t = self.t.term(aid)
+            for term_obj in {t, cur_t}:
+                if term_obj:
+                    term_obj.listeners.discard(listener)
+                    term_obj.last_viewed = time.time()
             sock.closed = True
+            with cond:
+                cond.notify_all()
 
 
 # ---------------- HTTP ----------------
@@ -2825,7 +3038,10 @@ def make_handler(hub):
             viewer = me["id"]
             if barrier.unlimited(me["project"]):  # the owner's own project acts on any project's
                 return
-            read = self.command == "GET" and path.endswith(("/context", "/memory", "/wiki", "/nodes"))  # what a read grant opens
+            read = self.command == "GET" and (
+                path.endswith(("/context", "/memory", "/wiki", "/nodes", "/queue", "/queue/next"))
+                or bool(re.search(r"/queue/\d+$", path))
+            )  # what a read grant opens
             match = re.match(r"/api/agents/([\w.-]+)", path)
             if match:
                 hub.context_scope(viewer, aid=match.group(1), read=read)
@@ -2936,7 +3152,7 @@ def make_handler(hub):
             q = hub.omni.subscribe(scope, project=project)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Connection", "keep-alive")
             self.send_header("X-Accel-Buffering", "no")
             self.end_headers()
@@ -3127,6 +3343,8 @@ def make_handler(hub):
                         view["decisions"] = [d for d in view["decisions"] if d.get("project") == me["project"]
                                              and d.get("agent") not in hide]
                         view["work"] = [w for w in view["work"] if w.get("project") == me["project"]]
+                        if view.get("last_fieldnote") and view["last_fieldnote"].get("project") != me["project"]:
+                            view["last_fieldnote"] = None
                         ids = {a["id"] for a in view["agents"]}
                         view["accounts"] = [{**x, "agents": [i for i in x.get("agents", []) if i in ids]}
                                             for x in view.get("accounts", [])]
@@ -3252,8 +3470,11 @@ def make_handler(hub):
                     if not me or me.get("gone"):
                         return 200, {"agent": None, "project": None, "note": "You are not an agent on the Switchboard "
                                      "(the owner's own terminal, or a process the hub does not know)."}
+                    eff = hub.s.agent_outside(me)
                     return 200, {"agent": me["id"], "project": me.get("project"), "provider": me["provider"],
-                                 "model": me.get("model"), "note": shared.launch_note(me)}
+                                 "model": me.get("model"), "lead": eff["lead"], "is_lead": eff["is_lead"],
+                                 "outside_read": eff["read"], "can_write_outside": eff["write"],
+                                 "note": shared.launch_note(me)}
                 if path == "/api/context":  # an agent's own project: sb context without --project
                     if qs.get("q"):
                         return 200, hub.context_search(None, qs["q"], qs.get("from"), qs.get("limit", 20),
@@ -3292,6 +3513,76 @@ def make_handler(hub):
                 if path == "/api/fieldnotes":
                     pid = hub.context_scope(qs.get("from"), qs.get("project"), read=True)
                     return 200, fieldnotes.status(hub, pid)
+                if path == "/api/oofda":
+                    req_proj = qs.get("project") or None
+                    if self.viewer:
+                        me_o = hub.s.agent(self.viewer)
+                        if me_o and not barrier.unlimited(me_o["project"]):
+                            if req_proj and req_proj != me_o["project"]:
+                                allowed_reads = set((hub.s.project(me_o["project"]) or {}).get("reads") or [])
+                                if req_proj not in allowed_reads:
+                                    raise PermissionError(f"cannot read OOFDA state for project {req_proj!r}")
+                            else:
+                                req_proj = me_o["project"]
+                    return 200, oofda.list_cycles(
+                        hub.s, project=req_proj,
+                        include_all=qs.get("all") in ("1", "true"),
+                        limit=int(qs.get("limit") or 30),
+                    )
+                m = re.fullmatch(r"/api/oofda/([\w.-]+)", path)
+                if m:
+                    res = oofda.get_cycle(hub.s, m.group(1))
+                    if self.viewer:
+                        me_o = hub.s.agent(self.viewer)
+                        cproj = res["cycle"]["project"]
+                        if me_o and not barrier.unlimited(me_o["project"]) and cproj != me_o["project"]:
+                            allowed_reads = set((hub.s.project(me_o["project"]) or {}).get("reads") or [])
+                            if cproj not in allowed_reads:
+                                raise PermissionError(f"cannot read OOFDA cycle for project {cproj!r}")
+                    return 200, res
+                if path == "/api/oodpfa":
+                    req_proj = qs.get("project") or None
+                    if self.viewer:
+                        me_o = hub.s.agent(self.viewer)
+                        if me_o and not barrier.unlimited(me_o["project"]):
+                            if req_proj and req_proj != me_o["project"]:
+                                allowed_reads = set((hub.s.project(me_o["project"]) or {}).get("reads") or [])
+                                if req_proj not in allowed_reads:
+                                    raise PermissionError(f"cannot read OODPFA state for project {req_proj!r}")
+                            else:
+                                req_proj = me_o["project"]
+                    return 200, oodpfa.list_cycles(
+                        hub.s, project=req_proj,
+                        include_all=qs.get("all") in ("1", "true"),
+                        limit=int(qs.get("limit") or 30),
+                    )
+                m = re.fullmatch(r"/api/oodpfa/([\w.-]+)", path)
+                if m:
+                    res = oodpfa.get_cycle(hub.s, m.group(1))
+                    if self.viewer:
+                        me_o = hub.s.agent(self.viewer)
+                        cproj = res["cycle"]["project"]
+                        if me_o and not barrier.unlimited(me_o["project"]) and cproj != me_o["project"]:
+                            allowed_reads = set((hub.s.project(me_o["project"]) or {}).get("reads") or [])
+                            if cproj not in allowed_reads:
+                                raise PermissionError(f"cannot read OODPFA cycle for project {cproj!r}")
+                    return 200, res
+                if path == "/api/subagent-lock":
+                    return 200, {
+                        "policy": subagent_guard.get_policy(hub.s),
+                        "recent_blocks": subagent_guard.recent_blocks(
+                            limit=int(qs.get("limit") or 25),
+                            state_dir=getattr(hub.s, "state_dir", None),
+                        ),
+                    }
+                if path == "/api/provider-ban":
+                    return 200, {
+                        "policy": provider_ban.get_policy(hub.s),
+                        "recent_blocks": provider_ban.recent_blocks(
+                            limit=int(qs.get("limit") or 25),
+                            state_dir=getattr(hub.s, "state_dir", None),
+                        ),
+                    }
                 if path in ("/api/quota", "/api/accounts"):
                     return 200, quota.GOVERNOR.snapshot(
                         hub,
@@ -3574,19 +3865,6 @@ def make_handler(hub):
                     if not a:
                         raise LookupError(m.group(1))
                     return 200, hub.agent_view(a, viewer=viewer, viewer_verified=viewer_verified)
-                if path == "/api/inbox":  # the owner's inbox: open decisions and needs, per project
-                    return 200, inbox.items(hub, qs.get("project") or None)
-                if path == "/api/fleet":  # the inventory: every host, its capacity, jobs, untracked work (docs/FLEET.md)
-                    return 200, hosts.fleet_view(hub)
-                if path == "/api/fleet/guards":
-                    return 200, hosts.guards(hub, "list", qs["host"].split(",") if qs.get("host") else None)
-                if path == "/api/fleet/wsl-keepalive":
-                    return 200, {"text": hosts.wsl_keepalive(qs.get("distro") or "Ubuntu")}
-                if path == "/api/jobs":  # sb jobs
-                    return 200, jobs.list_jobs(hub, qs.get("all") == "1", qs.get("project"), qs.get("host"), qs.get("agent"))
-                m = re.fullmatch(r"/api/jobs/([\w-]+)", path)
-                if m:
-                    return 200, jobs.show(hub, m.group(1), int(qs.get("log", 40)))
                 if path == "/api/agents":
                     use = hub.handoff.cached_usage()
                     return 200, {"agents": [hub.agent_view(a, use=use, viewer=viewer, viewer_verified=viewer_verified)
@@ -3596,6 +3874,27 @@ def make_handler(hub):
                 m = re.fullmatch(r"/api/agents/([\w.-]+)/queue", path)
                 if m:
                     return 200, hub.pending_messages(m.group(1), viewer=viewer, viewer_verified=viewer_verified)
+                if path == "/api/airlock":
+                    return 200, {
+                        "policy": airlock.settings(hub.s),
+                        "open_breaks": airlock.list_breaks(hub.s, state="open"),
+                    }
+                if path == "/api/airlock/breaks":
+                    return 200, {
+                        "breaks": airlock.list_breaks(
+                            hub.s,
+                            state=qs.get("state"),
+                            src=qs.get("src"),
+                            dst=qs.get("dst"),
+                            limit=int(qs.get("limit") or 50),
+                        )
+                    }
+                m = re.fullmatch(r"/api/airlock/breaks/([\w.-]+)", path)
+                if m:
+                    brk = airlock.get_break(hub.s, m.group(1))
+                    if not brk:
+                        raise LookupError(m.group(1))
+                    return 200, brk
                 if path == "/api/messages":
                     return 200, {"messages": [hub._redact_msg_for(x, viewer, viewer_verified=viewer_verified) for x in hub.s.messages(
                         qs.get("agent"), qs.get("state"), min(int(qs.get("limit", 50)), 500))
@@ -3797,6 +4096,9 @@ def make_handler(hub):
                         me_j = hub.s.agent(self.viewer)
                         if me_j and not barrier.unlimited(me_j["project"]):
                             b["project"] = me_j["project"]
+                    proj_j = b.get("project") or (hub.s.agent(b.get("agent")) or {}).get("project")
+                    oofda.check_launch_gate(hub.s, proj_j, action="sb run (POST /api/jobs)", actor=actor or "owner")
+                    oodpfa.check_launch_gate(hub.s, proj_j, action="sb run (POST /api/jobs)", actor=actor or "owner")
                     return 200, jobs.submit(hub, b)
                 if path == "/api/jobs/adopt":
                     actor = self.viewer or b.get("from") or b.get("agent")
@@ -3815,6 +4117,9 @@ def make_handler(hub):
                         me_c = hub.s.agent(self.viewer)
                         if me_c and not barrier.unlimited(me_c["project"]):
                             b["project"] = me_c["project"]
+                    proj_c = b.get("project") or (hub.s.agent(b.get("agent")) or {}).get("project")
+                    oofda.check_launch_gate(hub.s, proj_c, action="sb chain add", actor=actor or "owner")
+                    oodpfa.check_launch_gate(hub.s, proj_c, action="sb chain add", actor=actor or "owner")
                     return 200, chains.add(hub, b)
                 if path == "/api/chains/tick":
                     return 200, chains.tick(hub)
@@ -3886,6 +4191,8 @@ def make_handler(hub):
                     actor = self.viewer or b.get("from") or b.get("requested_by") or "owner"
                     collar.check_egress(hub, self.viewer or b.get("from"), "queue",
                                         byte_len=len(json.dumps(b, default=str).encode("utf-8")))
+                    oofda.check_launch_gate(hub.s, m.group(1), action="sb queue add", actor=actor)
+                    oodpfa.check_launch_gate(hub.s, m.group(1), action="sb queue add", actor=actor)
                     if self.viewer:
                         b["requested_by"] = self.viewer
                     res = queues.enqueue(hub.s, m.group(1), b, actor=actor)
@@ -3907,6 +4214,9 @@ def make_handler(hub):
                 if m:
                     actor = self.viewer or b.get("from") or "owner"
                     collar.check_egress(hub, actor, "queue", byte_len=len(json.dumps(b, default=str).encode("utf-8")))
+                    if m.group(3) in ("start", "resume"):
+                        oofda.check_launch_gate(hub.s, m.group(1), action=f"sb queue {m.group(3)}", actor=actor)
+                        oodpfa.check_launch_gate(hub.s, m.group(1), action=f"sb queue {m.group(3)}", actor=actor)
                     res = queues.transition(hub.s, m.group(1), int(m.group(2)), m.group(3), b, actor=actor)
                     if vast.is_vast_pool(res.get("pool")):
                         hub.vast.wake()
@@ -3959,38 +4269,6 @@ def make_handler(hub):
                             viewer_verified=bool(self.viewer_verified),
                         )
                     return 200, out
-                if path == "/api/fleet/halt":  # sb halt: flag every host, stop tracked jobs, --workloads disables matches
-                    return 200, hosts.halt(hub, b.get("from") or "owner", b.get("reason") or "", b.get("hosts") or None,
-                                           bool(b.get("workloads")))
-                if path == "/api/fleet/resume":
-                    return 200, hosts.resume(hub, b.get("from") or "owner", b.get("hosts") or None)
-                if path == "/api/fleet/guards":
-                    act = b.get("action") or "install"
-                    if act not in ("install", "remove"):
-                        raise ValueError("action is install or remove")
-                    return 200, hosts.guards(hub, act, b.get("hosts") or None)
-                if path == "/api/fleet/probe":  # sb fleet check: probe now instead of waiting for the loop
-                    return 200, {"results": hosts.tick(hub), "fleet": hosts.fleet_view(hub)}
-                if path == "/api/fleet/hosts":  # sb fleet add-host: probe first, then write the hosts file
-                    return 200, hosts.add_host(b)
-                if path == "/api/jobs":  # sb run: the one way to launch work (docs/FLEET.md)
-                    actor = self.viewer or b.get("from") or b.get("agent")
-                    collar.check_egress(hub, actor, "jobs", byte_len=len(json.dumps(b, default=str).encode("utf-8")))
-                    if self.viewer:
-                        b["agent"] = self.viewer
-                        me_j = hub.s.agent(self.viewer)
-                        if me_j and not barrier.unlimited(me_j["project"]):
-                            b["project"] = me_j["project"]
-                    return 200, jobs.submit(hub, b)
-                if path == "/api/jobs/adopt":
-                    actor = self.viewer or b.get("from") or b.get("agent")
-                    collar.check_egress(hub, actor, "jobs", byte_len=len(json.dumps(b, default=str).encode("utf-8")))
-                    return 200, jobs.adopt(hub, b)
-                m = re.fullmatch(r"/api/jobs/([\w-]+)/stop", path)
-                if m:
-                    actor = self.viewer or b.get("from") or "owner"
-                    collar.check_egress(hub, actor, "jobs", byte_len=len(str(b.get("reason") or "").encode("utf-8")))
-                    return 200, jobs.stop(hub, m.group(1), actor, b.get("reason") or "")
                 if path == "/api/agents":
                     b.pop("brief_meta", None)  # V6-S2-02: never accept untrusted caller brief provenance metadata
                     collar.check_egress(hub, self.viewer or b.get("from"), "create_agent",
@@ -4146,16 +4424,65 @@ def make_handler(hub):
                     )
                 if path == "/api/spawn":
                     actor = self.viewer or b.get("from") or "owner"
+                    provider_ban.check_providers(
+                        b.get("providers"), hub,
+                        provider=b.get("provider"), model=b.get("model"), models=b.get("models"),
+                        action="sb spawn",
+                    )
                     collar.check_egress(
                         hub, actor, "spawn",
                         byte_len=len(str(b.get("task") or b.get("prompt") or b.get("title") or "").encode("utf-8")),
                     )
+                    proj_s = b.get("project") or (hub.s.agent(actor) or {}).get("project")
+                    if proj_s:
+                        oofda.check_launch_gate(hub.s, proj_s, action="sb spawn", actor=actor)
+                        oodpfa.check_launch_gate(hub.s, proj_s, action="sb spawn", actor=actor)
+                    nlp_res = subagent_guard.gate_hub_spawn(
+                        hub, proj_s, str(b.get("prompt") or b.get("task") or b.get("title") or ""),
+                        role=str(b.get("role") or b.get("name") or "spawn"),
+                        actor=actor,
+                        is_owner=bool(self.owner_at_keys and not self.viewer),
+                        provider=b.get("provider"),
+                        blind=b.get("blind"),
+                        timeout_s=b.get("timeout_s") or b.get("timeout"),
+                        kind="spawn",
+                    )
+                    if not (self.owner_at_keys and not self.viewer):
+                        b = dict(b)
+                        b["timeout_s"] = nlp_res["capped_timeout_s"]
                     res = spawner.spawn_agent(hub, b, actor=actor)
+                    if isinstance(res, dict):
+                        res["nlp_route"] = nlp_res
                     return (200 if res.get("ok") else 429), res
                 if path == "/api/sweeps":
                     actor = self.viewer or b.get("from") or "owner"
+                    provider_ban.check_providers(
+                        b.get("providers"), hub,
+                        provider=b.get("provider"), model=b.get("model"), models=b.get("models"),
+                        action="sb sweep",
+                    )
                     collar.check_egress(hub, actor, "sweep", byte_len=len(json.dumps(b, default=str).encode("utf-8")))
-                    return 200, getattr(hub, "sweeps", spawner.SWEEPS).start(hub, b, actor=actor)
+                    proj_sw = b.get("project") or (hub.s.agent(actor) or {}).get("project")
+                    if proj_sw:
+                        oofda.check_launch_gate(hub.s, proj_sw, action="sb sweep", actor=actor)
+                        oodpfa.check_launch_gate(hub.s, proj_sw, action="sb sweep", actor=actor)
+                    tasks_txt = " ".join(
+                        str((t.get("prompt") if isinstance(t, dict) else t) or "")
+                        for t in (b.get("tasks") or [])[:4]
+                    )
+                    nlp_res = subagent_guard.gate_hub_spawn(
+                        hub, proj_sw, f"{b.get('name') or ''}\n{tasks_txt}".strip(),
+                        role="sweep",
+                        actor=actor,
+                        is_owner=bool(self.owner_at_keys and not self.viewer),
+                        provider=b.get("provider"),
+                        timeout_s=b.get("timeout_s") or b.get("task_timeout_s"),
+                        kind="sweep",
+                    )
+                    out_sw = getattr(hub, "sweeps", spawner.SWEEPS).start(hub, b, actor=actor)
+                    if isinstance(out_sw, dict):
+                        out_sw["nlp_route"] = nlp_res
+                    return 200, out_sw
                 m = re.fullmatch(r"/api/sweeps/([\w.-]+)/cancel", path)
                 if m:
                     collar.check_egress(hub, self.viewer or b.get("from"), "sweep")
@@ -4327,7 +4654,165 @@ def make_handler(hub):
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/nodes/(\w+)/pickup", path)  # owner picks a seat back up
                 if m:
                     return 200, nodes.pickup(hub, m.group(1), m.group(2), self.viewer or "owner")
+                if path == "/api/airlock":  # strictly owner-only: never callable by any agent (incl. MAINTAINERS)
+                    if self.viewer or not self.owner_at_keys:
+                        raise PermissionError("airlock policy overrides are strictly owner-only")
+                    return 200, {"policy": airlock.set_settings(hub.s, b)}
+                if path == "/api/airlock/escalate":
+                    collar.check_egress(
+                        hub, self.viewer or b.get("from") or "owner", "airlock_escalate",
+                        byte_len=len(json.dumps(b, default=str).encode("utf-8")),
+                    )
+                    return 200, airlock.escalate_break(
+                        hub, b,
+                        actor=self.viewer or "owner",
+                        is_owner=bool(self.owner_at_keys and not self.viewer),
+                    )
+                m = re.fullmatch(r"/api/airlock/breaks/([\w.-]+)/resolve", path)
+                if m:
+                    return 200, airlock.resolve_break(
+                        hub, m.group(1), b,
+                        actor=self.viewer or "owner",
+                        is_owner=bool(self.owner_at_keys and not self.viewer),
+                        viewer=self.viewer,
+                        viewer_verified=bool(self.viewer_verified),
+                    )
+                if path == "/api/oofda/trigger":
+                    actor = self.viewer or b.get("triggered_by") or b.get("from") or "owner"
+                    collar.check_egress(hub, self.viewer or b.get("from") or "owner", "oofda",
+                                        byte_len=len(json.dumps(b, default=str).encode("utf-8")))
+                    proj = b.get("project")
+                    ag_id = self.viewer or b.get("agent") or ""
+                    if self.viewer:
+                        me_o = hub.s.agent(self.viewer)
+                        if me_o and not barrier.unlimited(me_o["project"]):
+                            if proj and proj != me_o["project"]:
+                                raise PermissionError(f"cannot trigger OOFDA on outside project {proj!r}")
+                            proj = me_o["project"]
+                        elif not proj and me_o:
+                            proj = me_o["project"]
+                    elif not proj and ag_id:
+                        proj = (hub.s.agent(ag_id) or {}).get("project")
+                    return 200, oofda.trigger(
+                        hub.s, proj, agent=ag_id, triggered_by=actor,
+                        source=b.get("source") or "api",
+                        text=b.get("text") or "",
+                        prompt_hash=b.get("prompt_hash") or "",
+                        force_new=bool(b.get("force_new")),
+                    )
+                m = re.fullmatch(r"/api/oofda/([\w.-]+)/advance", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    collar.check_egress(hub, actor, "oofda",
+                                        byte_len=len(json.dumps(b, default=str).encode("utf-8")))
+                    pscope = None
+                    if self.viewer:
+                        me_o = hub.s.agent(self.viewer)
+                        if me_o and not barrier.unlimited(me_o["project"]):
+                            pscope = me_o["project"]
+                    return 200, oofda.advance(
+                        hub.s, m.group(1), b.get("phase"),
+                        summary=b.get("summary") or "",
+                        actor=actor,
+                        verdict=b.get("verdict") or "",
+                        evidence=b.get("evidence") or {},
+                        close=bool(b.get("close")),
+                        project_scope=pscope,
+                    )
+                m = re.fullmatch(r"/api/oofda/([\w.-]+)/override", path)
+                if m:
+                    if self.viewer or not self.owner_at_keys:
+                        raise PermissionError("OOFDA override is strictly owner-only")
+                    return 200, oofda.override_cycle(hub.s, m.group(1), b.get("reason") or "", actor="owner")
+                if path == "/api/oofda/policy":
+                    if self.viewer or not self.owner_at_keys:
+                        raise PermissionError("OOFDA project policy changes are strictly owner-only")
+                    return 200, oofda.set_project_policy(
+                        hub.s, b.get("project"), require_oofda=bool(b.get("require_oofda")), actor="owner",
+                    )
+                if path == "/api/oodpfa/trigger":
+                    actor = self.viewer or b.get("triggered_by") or b.get("from") or "owner"
+                    collar.check_egress(hub, self.viewer or b.get("from") or "owner", "oodpfa",
+                                        byte_len=len(json.dumps(b, default=str).encode("utf-8")))
+                    proj = b.get("project")
+                    ag_id = self.viewer or b.get("agent") or ""
+                    if self.viewer:
+                        me_o = hub.s.agent(self.viewer)
+                        if me_o and not barrier.unlimited(me_o["project"]):
+                            if proj and proj != me_o["project"]:
+                                raise PermissionError(f"cannot trigger OODPFA on outside project {proj!r}")
+                            proj = me_o["project"]
+                        elif not proj and me_o:
+                            proj = me_o["project"]
+                    elif not proj and ag_id:
+                        proj = (hub.s.agent(ag_id) or {}).get("project")
+                    return 200, oodpfa.trigger(
+                        hub.s, proj, agent=ag_id, triggered_by=actor,
+                        source=b.get("source") or "api",
+                        text=b.get("text") or "",
+                        prompt_hash=b.get("prompt_hash") or "",
+                        force_new=bool(b.get("force_new")),
+                    )
+                m = re.fullmatch(r"/api/oodpfa/([\w.-]+)/advance", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    collar.check_egress(hub, actor, "oodpfa",
+                                        byte_len=len(json.dumps(b, default=str).encode("utf-8")))
+                    pscope = None
+                    if self.viewer:
+                        me_o = hub.s.agent(self.viewer)
+                        if me_o and not barrier.unlimited(me_o["project"]):
+                            pscope = me_o["project"]
+                    return 200, oodpfa.advance(
+                        hub.s, m.group(1), b.get("phase"),
+                        summary=b.get("summary") or "",
+                        actor=actor,
+                        verdict=b.get("verdict") or "",
+                        evidence=b.get("evidence") or {},
+                        close=bool(b.get("close")),
+                        project_scope=pscope,
+                    )
+                m = re.fullmatch(r"/api/oodpfa/([\w.-]+)/override", path)
+                if m:
+                    if self.viewer or not self.owner_at_keys:
+                        raise PermissionError("OODPFA override is strictly owner-only")
+                    return 200, oodpfa.override_cycle(hub.s, m.group(1), b.get("reason") or "", actor="owner")
+                if path == "/api/oodpfa/policy":
+                    if self.viewer or not self.owner_at_keys:
+                        raise PermissionError("OODPFA project policy changes are strictly owner-only")
+                    return 200, oodpfa.set_project_policy(
+                        hub.s, b.get("project"), require_oodpfa=bool(b.get("require_oodpfa")), actor="owner",
+                    )
+                if path == "/api/subagent-lock":
+                    if self.viewer or not self.owner_at_keys:
+                        raise PermissionError("subagent-lock policy changes are strictly owner-only")
+                    return 200, {"policy": subagent_guard.set_policy(hub.s, b, actor="owner")}
+                if path == "/api/provider-ban":
+                    if self.viewer or not self.owner_at_keys:
+                        raise PermissionError("provider-ban policy changes are strictly owner-only")
+                    return 200, {"policy": provider_ban.set_policy(hub.s, b, actor="owner")}
+                if path == "/api/subagent-lock/classify":
+                    actor = self.viewer or b.get("from") or "owner"
+                    proj_cl = b.get("project") or (hub.s.agent(actor) or {}).get("project") or ""
+                    pol = subagent_guard.get_policy(hub.s)
+                    active_w = subagent_guard.active_worker_count(hub, proj_cl) if proj_cl else 0
+                    return 200, nlp_router.classify_spawn(
+                        str(b.get("prompt") or b.get("text") or ""),
+                        role=str(b.get("role") or ""),
+                        project=proj_cl,
+                        provider=b.get("provider"),
+                        blind=b.get("blind"),
+                        timeout_s=b.get("timeout_s"),
+                        active_workers=active_w,
+                        max_active_workers=pol.get("max_active_workers", 4),
+                        max_timeout_s=pol.get("max_timeout_s", 1800),
+                        hub=hub,
+                    )
                 if path == "/api/settings":
+                    if "airlock" in b:
+                        if self.viewer or not self.owner_at_keys:
+                            raise PermissionError("airlock policy overrides are strictly owner-only")
+                        airlock.set_settings(hub.s, b["airlock"])
                     if "default_account" in b:
                         kinds = {x["name"]: x["kind"] for x in discovery.accounts()}
                         cur = hub.default_accounts()
@@ -4344,6 +4829,8 @@ def make_handler(hub):
                         hub.s.set_setting("handoff", cfg)
                     if "memory" in b:  # {enabled, model, daily_cap, idle_hours, versions}: project memory
                         memory.set_settings(hub.s, b["memory"])
+                        if "daily_cap" in (b["memory"] or {}):
+                            memory.requeue_capped(hub.s)
                     if "retention" in b:  # days and row counts, see switchboard/retention.py
                         retention.set_settings(hub.s, b["retention"])
                     if "claims" in b:  # claim verification / attest defaults (switchboard/claims.py)
@@ -4357,9 +4844,13 @@ def make_handler(hub):
                             raise ValueError("delivery.push_only and delivery.push_off must be lists of agent ids")
                         cfg["push"] = bool(cfg["push"])
                         hub.s.set_setting("delivery", cfg)
+                    if "fleet_directive" in b:  # {id, text} or null: zero-wakeup one-time directive on each agent's next turn
+                        shared.set_fleet_directive(hub.s, b["fleet_directive"])
                     return 200, {"default_account": hub.default_accounts(), "handoff": handoff.settings(hub.s),
                                  "memory": memory.settings(hub.s), "retention": retention.settings(hub.s),
-                                 "claims": claims.settings(hub.s), "delivery": terminals.delivery_settings(hub.s)}
+                                 "claims": claims.settings(hub.s), "delivery": terminals.delivery_settings(hub.s),
+                                 "fleet_directive": shared.fleet_directive(hub.s),
+                                 "airlock": airlock.settings(hub.s)}
                 if path == "/api/retention/run":  # owner only: not in barrier.AGENT_ROUTES
                     return 200, retention.sweep(hub)
                 if path == "/api/open":  # owner at this machine only: open a web URL, folder or local file
@@ -4383,14 +4874,30 @@ def make_handler(hub):
                             proj_cwds.extend(d for d in cwds if isinstance(d, str) and d)
                         proj_cwds.append(os.path.join(config.workspace(), a["project"]))
                     return 200, open_desktop(b.get("target"), agent_cwd=(a or {}).get("cwd") or b.get("cwd"),
-                                             project_cwd=proj_cwds or None)
+                                             project_cwd=proj_cwds or None, reveal=bool(b.get("reveal")))
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/memory", path)  # owner only: correct it or take a rewrite back
                 if m:
                     return 200, memory.set_text(hub, m.group(1), b.get("text"), b.get("restore"))
                 if path == "/api/helpers":
-                    collar.check_egress(hub, self.viewer or b.get("from"), "helpers",
+                    actor = self.viewer or b.get("from") or "owner"
+                    collar.check_egress(hub, actor, "helpers",
                                         byte_len=len(str(b.get("task") or b.get("prompt") or "").encode("utf-8")))
-                    return 200, helpers.start(hub, b)
+                    proj_h = (hub.s.agent(actor) or {}).get("project")
+                    if proj_h:
+                        oofda.check_launch_gate(hub.s, proj_h, action="sb helper", actor=actor)
+                        oodpfa.check_launch_gate(hub.s, proj_h, action="sb helper", actor=actor)
+                    nlp_h = subagent_guard.gate_hub_spawn(
+                        hub, proj_h, str(b.get("task") or b.get("prompt") or ""),
+                        role="helper",
+                        actor=actor,
+                        is_owner=bool(self.owner_at_keys and not self.viewer),
+                        timeout_s=int(b.get("minutes") or 10) * 60,
+                        kind="helper",
+                    )
+                    res_h = helpers.start(hub, b)
+                    if isinstance(res_h, dict):
+                        res_h["nlp_route"] = nlp_h
+                    return 200, res_h
                 if path == "/api/phone/pair":  # a one-time code for the QR (from this computer only)
                     if b.get("origin"):
                         phone.set_origin(b["origin"])
@@ -4425,6 +4932,7 @@ def make_handler(hub):
                     if act in ("stop", "account"):
                         collar.check_lock_action(hub, aid, act)
                     if act == "start":
+                        provider_ban.check_provider(a["provider"], hub, model=a.get("model"), action=f"start {aid}")
                         hub.t.launch(a)
                     elif act == "stop":
                         if a["mode"] == "managed":
@@ -4650,9 +5158,7 @@ def make_handler(hub):
                             hub.switch_account(aid, b["account"])
                         upd = {}
                         if "project" in b:
-                            if b["project"] and b["project"] != "unsorted" and not hub.s.project(b["project"]):
-                                raise ValueError(f"unknown project {b['project']}")
-                            upd.update(project=b["project"] or "unsorted", project_pinned=1)
+                            hub.assign_project(aid, b["project"])
                         if "title" in b:
                             upd["title"] = b["title"]
                         if "paused" in b:
@@ -4678,7 +5184,7 @@ def make_handler(hub):
             self.send_response(200)
             self.send_header("Content-Type", mimetypes.guess_type(full)[0] or "application/octet-stream")
             self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(data)
 

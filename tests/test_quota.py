@@ -45,26 +45,37 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(by_name["agy-a"]["max_concurrency"], 4)
         self.assertEqual(by_name["agy-b"]["status"], "THROTTLE")
         self.assertEqual(by_name["agy-b"]["max_concurrency"], 2)
-        self.assertEqual(by_name["agy-c"]["status"], "PAUSE_AND_CHECKPOINT")
-        self.assertEqual(by_name["agy-c"]["max_concurrency"], 0)
+        # Graceful drain-to-zero: 88% 5h tapers to 1 slot instead of hard-cutting at 85%
+        self.assertEqual(by_name["agy-c"]["status"], "THROTTLE")
+        self.assertEqual(by_name["agy-c"]["max_concurrency"], 1)
         self.assertEqual(snap["recommendation"]["best_account"], "agy-a")
         self.assertEqual(snap["recommendation"]["action"], "SPILL_ACROSS_ACCOUNTS")
 
-        # Planning 12 tasks spills across agy-a (cap 4) and agy-b (cap 2), skipping agy-c (88% >= 85% floor)
-        plan = self.gov.plan(self.hub, tasks=12, provider="antigravity", now_s=self.now_s,
-                             usage_override=use, accounts_override=self.accts)
+        # Weekly 95% (e.g. 5% left) also drains gracefully at 1 slot; only 100% is EXHAUSTED (0 slots)
+        use_drain = self._usage(a_5h=0, a_wk=10, b_5h=14, b_wk=95, c_5h=100, c_wk=70)
+        snap_d = self.gov.snapshot(self.hub, provider="antigravity", now_s=self.now_s,
+                                   usage_override=use_drain, accounts_override=self.accts)
+        by_d = {a["name"]: a for a in snap_d["accounts"]}
+        self.assertEqual(by_d["agy-b"]["status"], "THROTTLE")
+        self.assertEqual(by_d["agy-b"]["max_concurrency"], 1)
+        self.assertEqual(by_d["agy-c"]["status"], "EXHAUSTED")
+        self.assertEqual(by_d["agy-c"]["max_concurrency"], 0)
+
+        # Planning 10 tasks spills across agy-a (cap 4) and agy-b (cap 1 drain), skipping agy-c (100% exhausted)
+        plan = self.gov.plan(self.hub, tasks=10, provider="antigravity", now_s=self.now_s,
+                             usage_override=use_drain, accounts_override=self.accts)
         self.assertTrue(plan["ok"])
-        self.assertEqual(plan["wave_concurrency"], 6)
+        self.assertEqual(plan["wave_concurrency"], 5)
         self.assertEqual(plan["waves"], 2)
         alloc = {a["account"]: a["assigned_tasks"] for a in plan["allocations"]}
         self.assertEqual(alloc["agy-a"], 8)
-        self.assertEqual(alloc["agy-b"], 4)
+        self.assertEqual(alloc["agy-b"], 2)
         self.assertNotIn("agy-c", alloc)
         self.assertEqual([s["account"] for s in plan["skipped_accounts"]], ["agy-c"])
 
     def test_lease_spill_release_ttl_and_429_backoff(self):
-        use = self._usage(a_5h=0, a_wk=10, b_5h=10, b_wk=40, c_5h=90, c_wk=50)
-        # Request 4 leases with max_per_account=2 -> spreads 2 on agy-a and 2 on agy-b (never touches agy-c)
+        use = self._usage(a_5h=0, a_wk=10, b_5h=10, b_wk=40, c_5h=100, c_wk=50)
+        # Request 4 leases with max_per_account=2 -> spreads 2 on agy-a and 2 on agy-b (never touches exhausted agy-c)
         l1 = self.gov.lease(self.hub, provider="antigravity", count=4, max_per_account=2, ttl_s=120,
                             holder="wf-1", now_s=self.now_s, usage_override=use, accounts_override=self.accts)
         self.assertTrue(l1["ok"])

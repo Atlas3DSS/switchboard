@@ -29,6 +29,10 @@ KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,119}$")
 STATES = ("queued", "claimed", "running", "paused", "done", "failed", "cancelled")
 ACTIVE_STATES = frozenset({"queued", "claimed", "running", "paused"})
 TERMINAL_STATES = frozenset({"done", "failed", "cancelled"})
+COMPUTE_KINDS = frozenset({"eval", "train", "training", "bench", "benchmark", "build", "soak"})
+COMPUTE_KIND_TOKENS = ("eval", "train", "bench", "build")
+MANUAL_POOLS = frozenset({"manual", "owner", "human", "review", "docs", "doc"})
+ATTEST_ID_RX = re.compile(r"\Aatt-[0-9a-f]{8}\Z")
 DEFAULT_LEASE_S = 1800  # 30m lease for a claimed item before auto-release if no live job_id is linked
 MAX_LEASE_S = 24 * 3600
 
@@ -617,6 +621,120 @@ def update_item(store, project, item_id, b, actor="owner"):
     return _item_view(store, store.one("SELECT * FROM project_queue WHERE id=?", (int(item_id),)))
 
 
+def _is_compute_item(cur):
+    """True when `cur` is a compute queue item (eval/train/bench/build on a non-manual pool) subject to the done gate."""
+    pool = (cur.get("pool") or "").strip().lower()
+    if pool in MANUAL_POOLS:
+        return False
+    kind = (cur.get("kind") or "").strip().lower()
+    return (kind in COMPUTE_KINDS) or any(tok in kind for tok in COMPUTE_KIND_TOKENS)
+
+
+def _latest_retry_epoch(store, item_id):
+    row = store.one(
+        "SELECT created_at FROM project_queue_events WHERE item_id=? AND action='retried' ORDER BY id DESC LIMIT 1",
+        (int(item_id),),
+    )
+    return epoch(row["created_at"]) if row and row.get("created_at") else 0.0
+
+
+def _verify_passing_job(store, project, cur, b, retry_ep):
+    """Path (a) for closing compute queue items: verify a linked sb job finished with exit_code == 0 (post-retry)."""
+    jid = (str(b.get("job_id") or "").strip() or (cur.get("job_id") or "").strip())
+    if not jid:
+        return None, "no linked sb job_id"
+    try:
+        j = store.one("SELECT id, project, state, exit_code, finished_at FROM jobs WHERE id=?", (jid,))
+    except Exception:
+        j = None
+    if not j:
+        return None, f"linked job {jid!r} not found in hub jobs table"
+    jproj = (j.get("project") or "").strip()
+    if jproj and project and jproj != project and jproj != "switchboard":
+        return None, f"linked job {jid!r} belongs to project {jproj!r}, not {project!r}"
+    if j.get("state") not in ("finished", "done"):
+        return None, f"linked job {jid!r} is in state {j.get('state')!r}, not finished"
+    if j.get("exit_code") != 0:
+        return None, f"linked job {jid!r} exit_code={j.get('exit_code')!r} (must be 0)"
+    if retry_ep > 0:
+        fin_ep = epoch(j.get("finished_at"))
+        if not fin_ep or fin_ep < retry_ep:
+            return None, f"linked job {jid!r} finished before retry (stale pre-retry job cannot close retried item)"
+    return j, None
+
+
+def _verify_manual_reconcile(store, project, b, cur):
+    """Path (b) for closing compute queue items: explicit --force-manual-reconcile + valid attest + existing result path."""
+    from . import claims, spawner
+
+    att_id = str(b.get("attest") or b.get("attest_id") or "").strip()
+    if not att_id or not ATTEST_ID_RX.match(att_id):
+        raise PermissionError(
+            "manual reconcile refused (fail-closed): --force-manual-reconcile requires a valid --attest att-xxxxxxxx receipt"
+        )
+    try:
+        arow = store.one("SELECT id, agent, project, at, claim, ok, checks, failed FROM attests WHERE id=?", (att_id,))
+    except Exception:
+        arow = None
+    if not arow:
+        raise PermissionError(f"manual reconcile refused: attest receipt {att_id!r} not found in hub ledger")
+    if not arow["ok"] or int(arow["failed"] or 0) > 0:
+        raise PermissionError(
+            f"manual reconcile refused: attest receipt {att_id!r} did not pass (ok={arow['ok']}, failed={arow['failed']})"
+        )
+    aproj = (arow.get("project") or "").strip()
+    if aproj and project and aproj != project and aproj != "switchboard":
+        raise PermissionError(
+            f"manual reconcile refused: attest receipt {att_id!r} belongs to project {aproj!r}, not {project!r}"
+        )
+    age = epoch(now()) - epoch(arow.get("at"))
+    if age > claims.RECEIPT_S:
+        raise PermissionError(
+            f"manual reconcile refused: attest receipt {att_id!r} expired ({int(age)}s > {claims.RECEIPT_S}s)"
+        )
+
+    rpath = (b.get("result_path") or cur.get("result_path") or "").strip()
+    if not rpath:
+        raise PermissionError(
+            "manual reconcile refused (fail-closed): --force-manual-reconcile requires an existing --result / --result-path artifact"
+        )
+    full = os.path.abspath(os.path.expanduser(rpath))
+    if os.path.isfile(full):
+        if os.path.getsize(full) <= 0:
+            raise PermissionError(f"manual reconcile refused: result file is empty ({full})")
+        if full.lower().endswith(".json"):
+            try:
+                with open(full, "r", encoding="utf-8", errors="replace") as f:
+                    raw_txt = f.read(1024 * 1024)
+                sem = spawner.inspect_semantic_output(raw_txt)
+                if not sem["ok"]:
+                    raise PermissionError(
+                        f"manual reconcile refused: result artifact {full} reports semantic failure "
+                        f"status={sem['semantic_status']!r}: {sem['error']}"
+                    )
+            except PermissionError:
+                raise
+            except OSError as e:
+                raise PermissionError(f"manual reconcile refused: cannot read result file {full}: {e}") from e
+    elif os.path.isdir(full):
+        has_nonempty = False
+        for root_d, _dirs, files in os.walk(full):
+            for fn in files:
+                try:
+                    if os.path.getsize(os.path.join(root_d, fn)) > 0:
+                        has_nonempty = True
+                        break
+                except OSError:
+                    pass
+            if has_nonempty:
+                break
+        if not has_nonempty:
+            raise PermissionError(f"manual reconcile refused: result directory has no non-empty files ({full})")
+    else:
+        raise PermissionError(f"manual reconcile refused: result path does not exist on disk ({rpath!r})")
+    return {"attest_id": att_id, "result_path": full}
+
+
 def transition(store, project, item_id, action, b=None, actor="owner"):
     """Deterministic state transitions: start | heartbeat | done | fail | cancel | pause | resume | release | retry."""
     blen = len(json.dumps(b or {}, default=str).encode("utf-8"))
@@ -665,8 +783,35 @@ def transition(store, project, item_id, action, b=None, actor="owner"):
             elif action == "done":
                 if st not in ("claimed", "running", "queued"):
                     raise ValueError(f"cannot mark item #{item_id} done from state {st!r}")
-                runs = int(cur["runs_done"] or 0) + 1
+                retry_ep = _latest_retry_epoch(store, item_id)
+                pool_low = (cur.get("pool") or "").strip().lower()
+                compute_gated = _is_compute_item(cur)
+                retry_bypass_gated = (
+                    retry_ep > 0 and st == "queued" and int(cur["attempts"] or 0) == 0 and pool_low not in MANUAL_POOLS
+                )
+                verified_jid = cur["job_id"]
+                reconcile_tag = ""
                 rpath = (b.get("result_path") or cur["result_path"] or "").strip()[:500]
+                if compute_gated or retry_bypass_gated:
+                    job_ok, job_err = _verify_passing_job(store, project, cur, b, retry_ep)
+                    if job_ok is not None:
+                        verified_jid = job_ok["id"]
+                    elif bool(b.get("force_manual_reconcile")):
+                        man = _verify_manual_reconcile(store, project, b, cur)
+                        rpath = man["result_path"][:500]
+                        reconcile_tag = f"[manual-reconcile {man['attest_id']}] "
+                    else:
+                        why_gate = (
+                            "retried item has 0 new runs (retry->done bypass refused)"
+                            if (retry_bypass_gated and not compute_gated)
+                            else f"compute item kind={cur['kind']!r} on pool={cur['pool']!r} (state={st}, attempts={cur['attempts']}, {job_err})"
+                        )
+                        raise PermissionError(
+                            f"queue done refused for #{item_id}: {why_gate}. "
+                            "Require either (a) a linked sb job finished with exit_code==0, or "
+                            "(b) --force-manual-reconcile with valid --attest att-xxxxxxxx and existing --result PATH."
+                        )
+                runs = int(cur["runs_done"] or 0) + 1
                 rsumm = (b.get("summary") or b.get("result_summary") or note or cur["result_summary"] or "").strip()[:1000]
                 if cur["soak"] and (cur["max_runs"] is None or runs < int(cur["max_runs"])):
                     store.x(
@@ -675,14 +820,14 @@ def transition(store, project, item_id, action, b=None, actor="owner"):
                            started_at=NULL, finished_at=?, updated_at=? WHERE id=?""",
                         (runs, rpath, rsumm, ts, ts, int(item_id)),
                     )
-                    _log_event(store, project, item_id, actor, "soak_requeued", f"run {runs} done; {rsumm}"[:400])
+                    _log_event(store, project, item_id, actor, "soak_requeued", f"{reconcile_tag}run {runs} done; {rsumm}"[:400])
                 else:
                     store.x(
-                        """UPDATE project_queue SET state='done', runs_done=?, lease_until=NULL, result_path=?,
+                        """UPDATE project_queue SET state='done', runs_done=?, lease_until=NULL, job_id=?, result_path=?,
                            result_summary=?, last_error='', finished_at=?, updated_at=? WHERE id=?""",
-                        (runs, rpath, rsumm, ts, ts, int(item_id)),
+                        (runs, verified_jid, rpath, rsumm, ts, ts, int(item_id)),
                     )
-                    _log_event(store, project, item_id, actor, "done", rsumm or rpath)
+                    _log_event(store, project, item_id, actor, "done", (reconcile_tag + (rsumm or rpath))[:500])
 
             elif action == "fail":
                 if st not in ("claimed", "running", "queued"):
@@ -966,14 +1111,19 @@ def tick(hub):
                         "note": f"synced from sb job ({jst})"}, actor="hub")
             touched.add(row["project"])
         elif jst in ("finished", "done"):
-            try:
-                arch = hub.s.one("SELECT log_path, summary FROM job_results WHERE job_id=?", (j["id"],))
-            except Exception:
-                arch = None
-            rpath = (arch["log_path"] if arch else "") or row["result_path"] or ""
-            rsumm = (arch["summary"] if arch else "") or f"sb job {j['id']} exit 0"
-            transition(hub.s, row["project"], row["id"], "done",
-                       {"result_path": rpath, "summary": rsumm}, actor="hub")
+            if j.get("exit_code") != 0:
+                reason = j.get("reason") or f"sb job {j['id']} {jst} with exit_code={j.get('exit_code')}"
+                transition(hub.s, row["project"], row["id"], "fail",
+                           {"error": reason, "requeue": False}, actor="hub")
+            else:
+                try:
+                    arch = hub.s.one("SELECT log_path, summary FROM job_results WHERE job_id=?", (j["id"],))
+                except Exception:
+                    arch = None
+                rpath = (arch["log_path"] if arch else "") or row["result_path"] or ""
+                rsumm = (arch["summary"] if arch else "") or f"sb job {j['id']} exit 0"
+                transition(hub.s, row["project"], row["id"], "done",
+                           {"job_id": j["id"], "result_path": rpath, "summary": rsumm}, actor="hub")
             touched.add(row["project"])
         elif jst in ("failed", "stopped", "lost", "refused", "preempted"):
             reason = j.get("reason") or f"sb job {j['id']} {jst} (exit={j.get('exit_code')})"

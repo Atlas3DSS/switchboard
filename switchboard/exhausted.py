@@ -271,8 +271,9 @@ def account_exhaustion(store, agent, use=None, now=None):
 
     cred = acct.get("credits") if agent.get("provider") == "antigravity" else None
     rem_credits = int(cred.get("remaining") or 0) if isinstance(cred, dict) else 0
-    # Extra usage credits only apply when the owner enabled the agent's Extra Usage button (use_credits=True)
-    has_credits = bool(agent.get("use_credits")) and rem_credits > 0
+    # Extra usage credits activate ONLY when toggled ON AND zero non-parked accounts have >0% base tokens left
+    cred_eff, cred_why = handoff.extra_usage_effective(store, agent, use=use, now=now_s)
+    has_credits = cred_eff and rem_credits > 0
 
     hit_lim = None
     for l in acct.get("limits") or []:
@@ -305,8 +306,11 @@ def account_exhaustion(store, agent, use=None, now=None):
     reason = f"{agent['provider']}/{acct_name} {label} at 100%"
     if resets:
         reason += f", resets {resets[:16].replace('T', ' ')}Z"
-    if agent.get("provider") == "antigravity" and rem_credits > 0 and not agent.get("use_credits"):
-        reason += f" (extra usage off; {rem_credits:,} credits available)"
+    if agent.get("provider") == "antigravity" and rem_credits > 0:
+        if not agent.get("use_credits"):
+            reason += f" (extra usage off; {rem_credits:,} credits available)"
+        elif cred_why.startswith("base_tokens_remaining:"):
+            reason += f" (extra usage gated: base tokens remain on {cred_why.split(':', 1)[1]})"
     return {
         "kind": "out_of_tokens",
         "source": "account_quota",
@@ -396,7 +400,9 @@ def status(hub_or_terms, agent, use=None, now=None):
                         return None
                     acct = (use or {}).get(agent.get("account")) or {}
                     cred = acct.get("credits") if agent["provider"] == "antigravity" else None
-                    if bool(agent.get("use_credits")) and isinstance(cred, dict) and (cred.get("remaining") or 0) > 0:
+                    from . import handoff
+                    cred_eff, _ = handoff.extra_usage_effective(store, agent, use=use, now=now_s)
+                    if cred_eff and isinstance(cred, dict) and (cred.get("remaining") or 0) > 0:
                         cred_at = cred.get("read_at_epoch") or epoch(cred.get("read_at"))
                         if cred_at and (t.last_output or 0) < cred_at:
                             sc = None  # older pre-credits screen error superseded by fresh remaining > 0
@@ -410,9 +416,10 @@ def status(hub_or_terms, agent, use=None, now=None):
         if tx:
             if tx["kind"] == "out_of_context":
                 return tx
-            # out_of_tokens from transcript: clears if CLI relaunched after it, account recovered, or handoff has room
+            # out_of_tokens from transcript: clears if CLI relaunched after it (including fast <2s account switches),
+            # account recovered, or handoff has room
             err_t = epoch(tx.get("since"))
-            if started_at and err_t and err_t < started_at - 2:
+            if started_at and err_t and err_t < started_at:
                 tx = None
             elif _quota_recovered_since(use, agent, tx.get("since"), now_s):
                 tx = None

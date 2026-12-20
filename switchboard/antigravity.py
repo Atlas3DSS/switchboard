@@ -1,5 +1,5 @@
 """Google Antigravity CLI (`agy`) as a Switchboard terminal agent: runs on the owner's Google AI subscription
-(Pro or Ultra), not the Gemini API.
+(Pro or Ultra), not the Gemini API (owner, 2026-11-13).
 
 What agy keeps, under ~/.gemini/antigravity-cli (ANTIGRAVITY_HOME overrides, for a second account):
   history.jsonl            one line per prompt typed: {"display", "timestamp" (ms), "workspace", "conversationId"}
@@ -39,8 +39,35 @@ def session_settings(outside_access=False, use_credits=False):
     return s
 
 
+DEFAULT_HOME = os.path.realpath(os.path.expanduser("~/.gemini/antigravity-cli"))
+
+
 def home(d=None):
     return os.path.expanduser(d or os.environ.get("ANTIGRAVITY_HOME") or "~/.gemini/antigravity-cli")
+
+
+def account_home(d=None):
+    """For a secondary Antigravity account (<alt-home>/.gemini/antigravity-cli), return <alt-home> so agy
+    runs with HOME=<alt-home> + AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1, keeping its OAuth token isolated from
+    the default account's system keyring. Returns None for the default ~/.gemini/antigravity-cli account."""
+    if not d:
+        return None
+    h = os.path.realpath(os.path.expanduser(d))
+    if h == DEFAULT_HOME:
+        return None
+    parent, leaf = os.path.split(h)
+    grand, mid = os.path.split(parent)
+    if leaf == "antigravity-cli" and mid == ".gemini" and grand:
+        return grand
+    return h
+
+
+def account_env_vars(d=None):
+    """Extra environment variables needed for agy to authenticate as an isolated secondary account."""
+    alt = account_home(d)
+    if not alt:
+        return {}
+    return {"HOME": alt, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1"}
 
 
 _labels = {}  # agy binary -> (read at, {slug: label})
@@ -54,6 +81,7 @@ def _headless_env(d=None):
     env["BROWSER"] = "/bin/false"
     if d:
         env["ANTIGRAVITY_HOME"] = home(d)
+        env.update(account_env_vars(d))
     return env
 
 
@@ -61,7 +89,7 @@ def model_arg(model, exe="agy", now=None):
     """What to pass as --model. agy lists each model as a slug and a label ("gemini-pro-orchestrator",
     "Orchestrator (Carbon)") and accepts either, but the two are not the same request: given the slug of a model
     with no reasoning level in its name, agy 1.x asks the API for THINKING_LEVEL_XHIGH, which the API refuses
-    ("Thinking level is unsupported"), and every turn of that terminal dies on a 400. The label, which
+    ("Thinking level is unsupported", 2026-11-17), and every turn of that terminal dies on a 400. The label, which
     is what agy's own /model picker and settings.json store, works. So a known slug is passed as its label; anything
     else goes through as given. The list is read from `agy models` and kept for a day."""
     import subprocess
@@ -165,8 +193,119 @@ def trust(cwd, d=None):
     return True
 
 
+PRETOOL_GUARD_BIN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "sb-pretool-guard")
+BOX_GUARD_BIN = PRETOOL_GUARD_BIN
+AGY_HOOKS_FILE = os.path.expanduser("~/.gemini/config/hooks.json")
+CLAUDE_SETTINGS_FILE = os.path.expanduser("~/.claude/settings.json")
+
+
+def ensure_box_guard(agy_hooks_path=None, claude_settings_path=None, guard_bin=None):
+    """Ensure Switchboard's PreToolUse guard is registered for both Antigravity (~/.gemini/config/hooks.json,
+    shared via symlink with secondary accounts) and Claude Code (~/.claude/settings.json, shared across accounts).
+    Non-destructive: merges with any existing hooks without overwriting other entries."""
+    guard_bin = guard_bin or BOX_GUARD_BIN
+    agy_hooks_path = agy_hooks_path or AGY_HOOKS_FILE
+    claude_settings_path = claude_settings_path or CLAUDE_SETTINGS_FILE
+    changed = []
+    # 1. Antigravity global hooks.json
+    try:
+        try:
+            with open(agy_hooks_path) as f:
+                hooks = json.load(f)
+            if not isinstance(hooks, dict):
+                hooks = {}
+        except (OSError, ValueError):
+            hooks = {}
+        want_agy = {
+            "enabled": True,
+            "PreToolUse": [{
+                "matcher": "run_command|read_file|write_file|edit_file|view_file|list_dir|find_by_name|grep_search|replace_file_content|multi_replace_file_content|invoke_subagent|define_subagent|run_workflow|swarm",
+                "hooks": [{"type": "command", "command": guard_bin, "timeout": 5}],
+            }],
+        }
+        if hooks.get("switchboard-pretool-guard") != want_agy:
+            hooks["switchboard-pretool-guard"] = want_agy
+            os.makedirs(os.path.dirname(agy_hooks_path), exist_ok=True)
+            tmp = agy_hooks_path + ".sb-tmp"
+            with open(tmp, "w") as f:
+                json.dump(hooks, f, indent=2)
+            os.replace(tmp, agy_hooks_path)
+            changed.append("antigravity")
+    except OSError:
+        pass
+    # 2. Claude Code global settings.json (only if settings file already exists)
+    try:
+        if os.path.isfile(claude_settings_path):
+            with open(claude_settings_path) as f:
+                cfg = json.load(f)
+            if isinstance(cfg, dict):
+                pre = cfg.setdefault("hooks", {}).setdefault("PreToolUse", [])
+                want_cl = {
+                    "matcher": "Bash|Read|Write|Edit|MultiEdit|Glob|Grep|LS|Agent|Task|Subagent|dispatch_agent|TeamCreate",
+                    "hooks": [{"type": "command", "command": guard_bin, "timeout": 5}],
+                }
+                existing = None
+                for g in pre:
+                    if isinstance(g, dict) and any(
+                        isinstance(h, dict) and h.get("command") == guard_bin
+                        for h in (g.get("hooks") or [])
+                    ):
+                        existing = g
+                        break
+                cl_changed = False
+                if existing is None:
+                    pre.append(want_cl)
+                    cl_changed = True
+                elif existing.get("matcher") != want_cl["matcher"]:
+                    existing["matcher"] = want_cl["matcher"]
+                    cl_changed = True
+                if cl_changed:
+                    tmp = claude_settings_path + ".sb-tmp"
+                    with open(tmp, "w") as f:
+                        json.dump(cfg, f, indent=2)
+                    os.replace(tmp, claude_settings_path)
+                    changed.append("claude")
+    except (OSError, ValueError):
+        pass
+    return changed
+
+
 _hist_cache = {}  # path -> (mtime_ns, size, parsed_rows_newest_first)
 _HIST_TAIL_BYTES = 512 << 10  # last 512 KB of history.jsonl easily holds >500 recent prompts
+_OWNER_RE = re.compile(r"You are agent '([^']+)'")
+_owner_cache = {}  # (home, cid) -> owner agent_id or None
+
+
+def session_owner(cid, d=None):
+    """Agent id named by Switchboard's launch note ('You are agent ...') in cid's transcript, or None."""
+    if not cid:
+        return None
+    key = (home(d), cid)
+    if key in _owner_cache and _owner_cache[key] is not None:
+        return _owner_cache[key]
+    p = path_for(cid, d)
+    if not p:
+        return None
+    try:
+        with open(p, "r", errors="replace") as f:
+            for i, line in enumerate(f):
+                if i >= 25:
+                    break
+                m = _OWNER_RE.search(line)
+                if m:
+                    _owner_cache[key] = m.group(1)
+                    return m.group(1)
+    except OSError:
+        return None
+    return None
+
+
+def _row_owner(r, d=None):
+    """Owner agent id for a history.jsonl row: from its launch prompt display if present, else transcript header."""
+    m = _OWNER_RE.search(r.get("display") or "")
+    if m:
+        return m.group(1)
+    return session_owner(r.get("conversationId"), d)
 
 
 def _history_rows(d=None, limit=500):
@@ -204,19 +343,38 @@ def _history_rows(d=None, limit=500):
     return rows[:limit]
 
 
-def new_session(cwd, since, taken=(), d=None):
-    """The newest unclaimed conversation whose prompt was typed in cwd since launch (history.jsonl)."""
+def new_session(cwd, since, taken=(), d=None, agent_id=None, screen_text=""):
+    """The newest unclaimed conversation whose prompt was typed in cwd since launch (history.jsonl).
+    When agent_id is given, never claims a conversation owned by a different agent (prevents seat swaps when
+    multiple agents share one workspace folder)."""
     real, taken = os.path.realpath(cwd), set(taken or ())
-    for r in _history_rows(d, 500):
+    norm_screen = " ".join((screen_text or "").split())
+    rows = _history_rows(d, 500)
+    fallback = None
+    for r in rows:
         cid, ws = r.get("conversationId"), r.get("workspace") or ""
         if not cid or cid in taken or (r.get("timestamp") or 0) / 1000 < (since or 0) - 5:
             continue
-        if ws in (cwd, real) or os.path.realpath(ws) == real:
+        if ws not in (cwd, real) and os.path.realpath(ws) != real:
+            continue
+        owner = _row_owner(r, d)
+        if agent_id:
+            if owner == agent_id:
+                return cid
+            if owner and owner != agent_id:
+                continue  # belongs to a different Switchboard agent
+            # Unowned conversation (e.g. manual /clear): require screen match when screen text is available
+            disp = " ".join((r.get("display") or "").split())
+            if norm_screen and len(disp) >= 8 and disp[:160] in norm_screen:
+                fallback = fallback or cid
+            elif not norm_screen and fallback is None:
+                fallback = cid
+        else:
             return cid
-    return None
+    return fallback
 
 
-def follow_session(cwd, current_sid, screen_text="", since=0, taken=(), d=None):
+def follow_session(cwd, current_sid, screen_text="", since=0, taken=(), d=None, agent_id=None):
     """After /clear inside a running agy terminal: the newest unclaimed conversation in cwd whose prompt text
     appears on this terminal's screen, so two agents in the same folder never steal each other's session."""
     if not cwd or not screen_text:
@@ -240,8 +398,14 @@ def follow_session(cwd, current_sid, screen_text="", since=0, taken=(), d=None):
             continue
         if ws not in (cwd, real) and os.path.realpath(ws) != real:
             continue
+        if agent_id:
+            owner = _row_owner(r, d)
+            if owner and owner != agent_id:
+                continue  # never steal another Switchboard agent's conversation
         disp = " ".join((r.get("display") or "").split())
-        if len(disp) < 8 or disp[:40] not in norm_screen:
+        # Match up to 160 chars (not just 40) so shared Switchboard prefixes ('[Switchboard:', '[from X via sb]')
+        # on two agents in the same workspace never cross-match.
+        if len(disp) < 8 or disp[:160] not in norm_screen:
             continue
         if cid == current_sid:
             return None  # the newest matching conversation on screen is already the current one (never bounce back)
@@ -286,6 +450,134 @@ def _tools(raw):
                 return v
         brief = arg("CommandLine") or arg("toolSummary") or arg("AbsolutePath") or arg("TargetFile") or ""
         out.append(" ".join(f"{c.get('name') or 'tool'}: {brief}".split())[:240])
+    return out
+
+
+def _tool_detail(call):
+    """(tool_name, concise_detail) for one PLANNER_RESPONSE tool_call dict."""
+    name = call.get("name") or "tool"
+    args = call.get("args") or {}
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return name, args[:300]
+
+    def arg(k):
+        v = args.get(k)
+        if isinstance(v, str):
+            try:
+                v = json.loads(v)
+            except ValueError:
+                pass
+        return v
+
+    cmd = arg("CommandLine")
+    if cmd:
+        return name, " ".join(str(cmd).split())[:360]
+    path = arg("Path") or arg("AbsolutePath") or arg("TargetFile") or arg("DirectoryPath")
+    if path:
+        summary = arg("toolSummary") or arg("Query") or ""
+        return name, (f"{path} ({summary})" if summary else str(path))[:320]
+    if name == "send_message":
+        rec = arg("Recipient") or ""
+        msg = " ".join(str(arg("Message") or "").split())[:220]
+        return name, f"to {rec}: {msg}"
+    if name == "invoke_subagent":
+        role = arg("Role") or arg("TypeName") or ""
+        prompt = " ".join(str(arg("Prompt") or "").split())[:220]
+        return name, f"{role}: {prompt}"
+    brief = arg("toolSummary") or arg("Description") or arg("Prompt") or arg("query") or arg("Action") or ""
+    if not brief and isinstance(args, dict):
+        brief = ", ".join(f"{k}={str(v)[:60]}" for k, v in list(args.items())[:3])
+    return name, " ".join(str(brief).split())[:320]
+
+
+def _clean_generic_result(content, limit=260):
+    """Strip timestamp boilerplate from a GENERIC tool result and keep exit status + short output."""
+    if not content:
+        return ""
+    lines = []
+    for raw in str(content).splitlines():
+        s = raw.strip()
+        if not s or s.startswith(("Created At:", "Completed At:")):
+            continue
+        lines.append(s)
+    if not lines:
+        return ""
+    # Prefer exit code line + tail of output so failures and receipts survive truncation
+    joined = " | ".join(lines)
+    if len(joined) <= limit:
+        return joined
+    head = lines[0][:120]
+    tail = " | ".join(lines[-3:])
+    out = f"{head} … {tail}" if tail and tail != lines[0] else joined
+    return out[:limit]
+
+
+def handoff_tail(path, max_actions=10, max_prior=4):
+    """Structured tail of an Antigravity transcript.jsonl for seamless cross-account handoff:
+    {last_user, last_assistant, actions: [{tool, detail, result}], prior: [{role, text}]}."""
+    out = {"last_user": "", "last_assistant": "", "actions": [], "prior": []}
+    if not path or not os.path.isfile(path):
+        return out
+    raw_lines = list(reversed(lines_newest_first(path, 160)))
+    steps = []
+    for raw in raw_lines:
+        try:
+            d = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(d, dict):
+            steps.append(d)
+    if not steps:
+        return out
+
+    exchanges = []
+    actions = []
+    i = 0
+    while i < len(steps):
+        st = steps[i]
+        kind = st.get("type")
+        if kind == "USER_INPUT":
+            txt = _user_text(st.get("content"))
+            if txt:
+                exchanges.append({"role": "user", "text": txt})
+        elif kind == "PLANNER_RESPONSE":
+            txt = (st.get("content") or "").strip()
+            if txt:
+                exchanges.append({"role": "assistant", "text": txt})
+            calls = st.get("tool_calls") or []
+            if isinstance(calls, str):
+                try:
+                    calls = json.loads(calls)
+                except ValueError:
+                    calls = []
+            if isinstance(calls, list) and calls:
+                # Immediately following GENERIC steps correspond 1:1 with tool_calls in this planner turn
+                results = []
+                j = i + 1
+                while j < len(steps) and steps[j].get("type") == "GENERIC" and len(results) < len(calls):
+                    results.append(_clean_generic_result(steps[j].get("content")))
+                    j += 1
+                for idx, call in enumerate(calls):
+                    if not isinstance(call, dict):
+                        continue
+                    tname, detail = _tool_detail(call)
+                    res = results[idx] if idx < len(results) else ""
+                    actions.append({"tool": tname, "detail": detail, "result": res})
+        i += 1
+
+    last_user_idx = next((idx for idx in range(len(exchanges) - 1, -1, -1) if exchanges[idx]["role"] == "user"), None)
+    last_asst_idx = next((idx for idx in range(len(exchanges) - 1, -1, -1) if exchanges[idx]["role"] == "assistant"), None)
+    if last_user_idx is not None:
+        out["last_user"] = exchanges[last_user_idx]["text"][:2400]
+    if last_asst_idx is not None:
+        out["last_assistant"] = exchanges[last_asst_idx]["text"][:3200]
+    skip = {idx for idx in (last_user_idx, last_asst_idx) if idx is not None}
+    prior = [e for idx, e in enumerate(exchanges) if idx not in skip]
+    out["prior"] = [{"role": e["role"], "text": " ".join(e["text"].split())[:360]} for e in prior[-max_prior:]]
+    out["actions"] = actions[-max_actions:]
     return out
 
 
@@ -361,6 +653,9 @@ def read_chat(path, limit=40, before=None, after=None):
     limit = max(1, min(int(limit), 400))
     before, after = (int(before) if before is not None else None), (int(after) if after is not None else None)
     if before is None and after is None:
+        # Fast tail path: read backwards from EOF until we have limit + 1 entries (avoids parsing 30+ MB files).
+        # Still count line numbers only if needed, using byte offset * 8 + k when reading from tail is not compatible
+        # with line-number paging, so fall back to full scan only for small files (<1 MB) or paged requests.
         try:
             size = os.path.getsize(path) if path else 0
         except OSError:
@@ -493,7 +788,7 @@ _usage_ttl = {}  # agy home -> ttl seconds for current cache entry
 _usage_lock = threading.Lock()
 _usage_inflight = set()  # agy homes currently being polled
 USAGE_TTL_S = 300
-USAGE_AUTH_TTL_S = 300  # headless check exits quickly with zero browser popups; recover promptly once keyring/auth is back
+USAGE_AUTH_TTL_S = 300  # headless check exits in ~0.25s with zero browser popups; recover promptly once keyring/auth is back
 USAGE_LAST_GOOD_S = 6 * 3600  # keep showing last known limits across brief agy/keyring hiccups
 
 
@@ -917,8 +1212,6 @@ def edit_step(cid, step, changes, d=None):
                 f.writelines(rows)
             os.replace(tmp, p)
     return done
-
-
 
 API_KEYS = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_APPLICATION_CREDENTIALS")
 TEXT_ONLY = ("This is a text-only consultation. Everything you need is in this conversation. Do not call any tool "

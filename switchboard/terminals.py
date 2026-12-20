@@ -17,7 +17,7 @@ import threading
 import time
 import uuid
 
-from . import autoclear, claims, collar, discovery, shared, stuck
+from . import airlock, autoclear, claims, collar, discovery, provider_ban, shared, stuck
 from .ptyholder import KEEP, FrameReader, frame
 from .store import INBOX, STATE, epoch, iso_from_epoch, new_id, now
 from .vtscreen import Screen
@@ -66,6 +66,9 @@ SYNC_HOLD_MAX_S = 0.45           # never hold an unclosed DEC 2026 frame longer 
 CLEAR_COALESCE_S = 0.05          # hold bare \x1b[2J up to 50ms so immediate redraws coalesce atomically
 SYNC_BEGIN = b"\x1b[?2026h"
 SYNC_END = b"\x1b[?2026l"
+BRACKETED_PASTE_ON = b"\x1b[?2004h"
+BRACKETED_PASTE_OFF = b"\x1b[?2004l"
+BRACKETED_PASTE_CLIS = ("antigravity", "claude", "codex", "hermes")
 CURSOR_HIDE = b"\x1b[?25l"
 CURSOR_SHOW = b"\x1b[?25h"
 CLEAR_SCREEN = b"\x1b[2J"
@@ -143,10 +146,36 @@ def strip_sync(data):
     return data.replace(SYNC_BEGIN, b"").replace(SYNC_END, b"")
 
 
-def atomic_replay(data, max_bytes=RESYNC_REPLAY_MAX):
+def bracketed_paste_state(data, default=None):
+    """Last DEC 2004 bracketed paste mode state in data (True/False), or default if absent."""
+    if not data:
+        return default
+    last_on = data.rfind(BRACKETED_PASTE_ON)
+    last_off = data.rfind(BRACKETED_PASTE_OFF)
+    if last_on > last_off:
+        return True
+    if last_off > last_on:
+        return False
+    return default
+
+
+def inject_bracketed_paste(payload, enabled):
+    """Ensure payload leaves xterm.js with DEC 2004 matching enabled, keeping trailing SYNC_END intact."""
+    if enabled is None:
+        return payload
+    want = BRACKETED_PASTE_ON if enabled else BRACKETED_PASTE_OFF
+    if bracketed_paste_state(payload) is enabled:
+        return payload
+    if payload.endswith(SYNC_END):
+        return payload[:-len(SYNC_END)] + want + SYNC_END
+    return payload + want
+
+
+def atomic_replay(data, max_bytes=RESYNC_REPLAY_MAX, bracketed_paste=None):
     """Wrap a bounded screen replay in one DEC 2026 synchronized reset+paint frame (zero flash in xterm.js)."""
+    bp = bracketed_paste if bracketed_paste is not None else bracketed_paste_state(data)
     tail = strip_sync(clean_tail(data, max_bytes))
-    return SYNC_BEGIN + CLEAR_FULL + tail + SYNC_END
+    return inject_bracketed_paste(SYNC_BEGIN + CLEAR_FULL + tail + SYNC_END, bp)
 
 
 class BrowserStreamFilter:
@@ -166,6 +195,8 @@ class BrowserStreamFilter:
         self.in_clear_hide = False
         self.trimmed = False
         self.hold_since = 0.0
+        self.bp_state = None
+        self._bp_carry = b""
 
     def reset(self):
         self.buf.clear()
@@ -176,12 +207,15 @@ class BrowserStreamFilter:
         self.in_clear_hide = False
         self.trimmed = False
         self.hold_since = 0.0
+        self.bp_state = None
+        self._bp_carry = b""
 
-    def _format_frame(self, raw, trimmed=False, has_clear=False):
+    def _format_frame(self, raw, trimmed=False, has_clear=False, bp_state=None):
         if not raw:
             return []
         if trimmed or len(raw) > self.trim_max:
-            return [atomic_replay(raw, self.trim_max)]
+            bp = bp_state if bp_state is not None else bracketed_paste_state(raw)
+            return [atomic_replay(raw, self.trim_max, bracketed_paste=bp)]
         if has_clear and len(raw) > 256:
             return [SYNC_BEGIN + strip_sync(raw) + SYNC_END]
         return [balance_sync(raw)]
@@ -190,6 +224,7 @@ class BrowserStreamFilter:
         raw = bytes(self.buf)
         trimmed = self.trimmed
         has_clear = self.has_clear
+        bp_state = self.bp_state
         carry = self.esc_carry if include_carry else b""
         self.buf.clear()
         self.in_sync = False
@@ -197,12 +232,14 @@ class BrowserStreamFilter:
         self.in_clear_hide = False
         self.trimmed = False
         self.hold_since = 0.0
+        self.bp_state = None
         if include_carry:
             self.esc_carry = b""
             self.carry_since = 0.0
+            self._bp_carry = b""
         if carry:
             raw += carry
-        return self._format_frame(raw, trimmed=trimmed, has_clear=has_clear)
+        return self._format_frame(raw, trimmed=trimmed, has_clear=has_clear, bp_state=bp_state)
 
     def flush(self):
         return self._emit(include_carry=True)
@@ -233,6 +270,11 @@ class BrowserStreamFilter:
             self.hold_since = now
         if CLEAR_SCREEN in chunk:
             self.has_clear = True
+        bp_win = self._bp_carry + chunk
+        bp = bracketed_paste_state(bp_win)
+        if bp is not None:
+            self.bp_state = bp
+        self._bp_carry = bytes(bp_win[-7:])
         self.buf += chunk
         # Update frame-boundary state BEFORE trimming so markers near the front are never lost mid-burst.
         last_h = self.buf.rfind(SYNC_BEGIN)
@@ -404,9 +446,8 @@ def memory_dir(agent):
 
 def outside_rules(agent):
     """Allow rules for files outside the agent's folder, when the owner opened its project (sb outside): Read(//**)
-    covers Read/Grep/Glob anywhere, Edit(//**) every file-writing tool. Claude Code still asks for .claude* folders
-    and for shell commands; Codex and Hermes are not held to their folder in the first place."""
-    o = shared.outside(agent.get("project") or "unsorted")
+    covers Read/Grep/Glob anywhere, Edit(//**) every file-writing tool (restricted to project lead only)."""
+    o = shared.agent_outside(agent)
     return (["Read(//**)"] if o.get("read") else []) + (["Edit(//**)"] if o.get("write") else [])
 
 
@@ -478,7 +519,7 @@ def seed_trust(agent):
     return donor
 
 
-def launch_argv(agent):
+def launch_argv(agent, *, store=None, use=None):
     """The interactive command line for an agent: resume its session if it has one on disk, else start it."""
     if agent["provider"] == "shell":
         return [os.environ.get("SB_SHELL_BIN") or os.environ.get("SHELL") or "/bin/bash", "-l"]
@@ -525,12 +566,12 @@ def launch_argv(agent):
             argv += ["--effort", agent["effort"]]
         return argv + file_flags(agent) + ["--append-system-prompt", note]
     if agent["provider"] == "antigravity":  # no system-prompt flag: a new conversation opens with the note (-i)
-        from . import antigravity, barrier
+        from . import antigravity, barrier, handoff
         antigravity.trust(agent["cwd"])  # else the CLI opens on a trust question
         pid = agent.get("project") or "unsorted"
-        out = shared.outside(pid)
-        allow_out = bool(barrier.unlimited(pid) or out.get("read") or out.get("write") or shared.read_grants(pid))
-        use_cred = bool(agent.get("use_credits"))
+        out = shared.agent_outside(agent)
+        allow_out = bool((barrier.unlimited(pid) and out["is_lead"]) or out.get("read") or out.get("write") or shared.read_grants(pid))
+        use_cred, _ = handoff.extra_usage_effective(store, agent, use=use)
         argv = [exe, "--dangerously-skip-permissions",
                 "--settings", json.dumps(antigravity.session_settings(allow_out, use_credits=use_cred), separators=(",", ":"))]
         argv += ["--conversation", agent["session_id"]] if has_history(agent) else ["-i", note]
@@ -547,8 +588,13 @@ def launch_argv(agent):
         argv += ["--model", agent["model"]]
     # inline, not full screen: in its alternate screen Codex keeps no scrollback, so its tab could not scroll
     argv.append("--no-alt-screen")
-    if agent.get("permission_mode") in ("auto", "bypassPermissions"):  # an approval prompt holds its queue
+    # Lead-only outside-write invariant: non-lead Codex agents run under Linux kernel workspace-write sandbox.
+    out = shared.agent_outside(agent)
+    if out["is_lead"]:
         argv.append("--dangerously-bypass-approvals-and-sandbox")
+    else:
+        argv += ["--sandbox", "workspace-write", "--ask-for-approval", "never",
+                 "-c", "sandbox_workspace_write.network_access=true"]
     # suppress startup version-update menu (Update now / Skip) so fresh Codex sessions & blind helpers never block
     return argv + ["-c", "developer_instructions=" + json.dumps(note), "-c", "check_for_update_on_startup=false"]
 
@@ -566,6 +612,19 @@ def hub_url():
     return f"http://127.0.0.1:{os.environ.get('SB_PORT', '8802')}"
 
 
+AGENT_THREAD_DEFAULTS = {
+    "OMP_NUM_THREADS": "2",
+    "OPENBLAS_NUM_THREADS": "2",
+    "MKL_NUM_THREADS": "2",
+    "NUMEXPR_NUM_THREADS": "2",
+    "BLIS_NUM_THREADS": "2",
+    "VECLIB_MAXIMUM_THREADS": "2",
+    "TORCH_NUM_THREADS": "2",
+    "RAYON_NUM_THREADS": "2",
+    "CMAKE_BUILD_PARALLEL_LEVEL": "2",
+}
+
+
 def launch_env(agent):
     env = discovery.account_env(agent["account"], agent["provider"]) if agent["provider"] != "shell" else dict(os.environ)
     for k in list(env):  # markers from a parent Claude session would turn off transcript saving
@@ -574,6 +633,8 @@ def launch_env(agent):
             env.pop(k, None)
     env.update(SB_AGENT=agent["id"] if agent["provider"] != "shell" else "owner", TERM="xterm-256color",
                COLORTERM="truecolor", SB_HUB=hub_url(), PATH=SB_BIN + os.pathsep + env.get("PATH", ""))
+    if agent["provider"] != "shell":
+        env.update(AGENT_THREAD_DEFAULTS)
     if agent["provider"] == "api":  # the built-in agent writes its transcript under the hub's state dir
         env["PYTHONPATH"] = ROOT + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
         env["SB_STATE"] = STATE
@@ -643,6 +704,7 @@ class Term:
         self.screen = Screen(120, 40)
         self.buf = bytearray()
         self.listeners = set()
+        self.last_viewed = 0.0
         self.last_output = 0.0
         self.last_owner_input = 0.0
         self.alive = True
@@ -650,11 +712,24 @@ class Term:
         self.size = (120, 40)
         self._size_known = False
         self._redraw_gen = 0
+        self.bracketed_paste = None
+        self._bp_carry = b""
         self._screen_pending = bytearray()
         self._screen_reset = False
         self._text_cache = None
         self._view_cache = None
         self._dialog_cache = None
+
+    def update_bracketed_paste(self, data, is_initial=False):
+        """Track DEC 2004 bracketed paste mode across live PTY chunks and initial scrollback."""
+        if data:
+            win = self._bp_carry + data
+            st = bracketed_paste_state(win)
+            if st is not None:
+                self.bracketed_paste = st
+            self._bp_carry = bytes(win[-7:])
+        if is_initial and self.bracketed_paste is None and self.provider in BRACKETED_PASTE_CLIS:
+            self.bracketed_paste = True
 
     def _queue_screen(self, payload):
         """Buffer raw PTY bytes for lazy vtscreen parsing so _reader never stalls on multi-MB redraws."""
@@ -1003,9 +1078,13 @@ class Terminals:
         t.sock = sock
         t.quiet = quiet  # a reattach: the scrollback rebuilds our screen; listeners with overlap only get the delta
         t.provider = (self.s.agent(aid) or {}).get("provider")
+        if isinstance(st.get("bracketed_paste"), bool):
+            t.bracketed_paste = st["bracketed_paste"]
         # mirror at the CLI's real size: a relaunch keeps the old size and a reattached CLI has whatever the browser
         # set; a 120x40 mirror of a 227x71 screen wraps every line and hides both the footer and the composer
         old = self.terms.get(aid)
+        if t.bracketed_paste is None and old and old.bracketed_paste is not None:
+            t.bracketed_paste = old.bracketed_paste
         size = cli_size(st.get("pid")) or (old.size if old else None)
         if size:
             t.size, t.screen = size, Screen(*size)
@@ -1026,17 +1105,28 @@ class Terminals:
 
     def _reader(self, t):
         fr = FrameReader()
+        seen_output = False
         try:
             while True:
                 data = t.sock.recv(262144)
                 if not data:
                     break
                 for kind, payload in fr.feed(data):
-                    if kind == b"o":
+                    if kind == b"h":
+                        try:
+                            hst = json.loads(payload)
+                            if isinstance(hst.get("bracketed_paste"), bool):
+                                with t.lock:
+                                    t.bracketed_paste = hst["bracketed_paste"]
+                        except (ValueError, TypeError):
+                            pass
+                    elif kind == b"o":
                         with t.lock:
                             t.buf += payload
                             if len(t.buf) > KEEP:
                                 del t.buf[:len(t.buf) - KEEP]
+                            t.update_bracketed_paste(payload, is_initial=not seen_output)
+                            seen_output = True
                             t._queue_screen(payload)
                             t.last_output = time.time()
                             if getattr(t, "quiet", False):
@@ -1119,6 +1209,10 @@ class Terminals:
             return "the Switchboard chat runs headless; it has no terminal"
         if agent["provider"] not in PROVIDERS:
             return f"unknown provider {agent['provider']}"
+        if provider_ban.is_banned(agent["provider"], self.s):
+            return provider_ban.ban_message(agent["provider"], action="terminal launch", model=agent.get("model"))
+        if agent.get("model") and provider_ban.is_banned_model(agent.get("model"), self.s):
+            return provider_ban.ban_message(agent["provider"], action="terminal launch", model=agent.get("model"))
         from . import autopilot
         if autopilot.credit_blocked(self.s, agent):
             return "Credit Guard active: usage credits reserved for allowed agents"
@@ -1185,10 +1279,14 @@ class Terminals:
             p = self.paths(aid)
             old = self.terms.get(aid)
             cols, rows = old.size if old else (120, 40)
-            argv = launch_argv(agent)
+            use = None
+            if agent["provider"] == "antigravity" and self.hub and getattr(self.hub, "handoff", None):
+                use = self.hub.handoff.usage()
+            argv = launch_argv(agent, store=self.s, use=use)
             spec = {"argv": argv, "cwd": launch_cwd(agent), "env": launch_env(agent),
                     "sock": p["sock"], "log": p["log"], "state": p["state"], "cols": cols, "rows": rows,
-                    "agent": aid, "account": agent["account"], "session_id": agent.get("session_id")}
+                    "agent": aid, "account": agent["account"], "session_id": agent.get("session_id"),
+                    "nice": 5 if agent["provider"] != "shell" else 0}
             fd = os.open(p["spec"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w") as f:
                 json.dump(spec, f)
@@ -1785,7 +1883,13 @@ class Terminals:
                 bid = new_id("batch") if len(ms) > 1 else None
                 # V6-S2-05: fresh unique turn_id per single-message attempt so retries never reuse an earlier turn_id.
                 turn = f"pty-{bid}" if bid else f"pty-single-{uuid.uuid4().hex[:12]}"
-                text = self._batch(agent, bid, ms, pushed=pushing) if bid else None  # the file exists before anything is claimed
+                al_by_id = {}
+                for m in ms:
+                    al_env, al_meta = airlock.prepare_delivery(
+                        self.s, m, recipient=agent, sterile=sterile_solo, persist=True,
+                    )
+                    al_by_id[m["id"]] = (al_env, al_meta)
+                text = self._batch(agent, bid, ms, pushed=pushing, al_by_id=al_by_id) if bid else None  # the file exists before anything is claimed
                 for m in ms:
                     self.s.db.execute("UPDATE messages SET state='delivering', turn_id=?, attempts=attempts+1, "
                                       "delivered_at=?, error=NULL WHERE id=? AND state='queued'", (turn, now(), m["id"]))
@@ -1800,14 +1904,23 @@ class Terminals:
                     text = m["body"] + "".join(" " + p for p in self._attachments(m, aid=aid))
                     if m["from_agent"] and m["from_agent"] != "owner":
                         text = f"[from {m['from_agent']} via sb] {text}"
+                    al_env = (al_by_id.get(m["id"]) or ("", None))[0]
+                    if al_env:
+                        text = airlock.wrap_text(al_env, text)
                     if pushing:
                         text = f"{text}\n{PUSH_NOTE}"
             if not sterile_solo:
-                text = autoclear.reminder(self.s, agent) + text  # once, after an auto-clear: where the old conversation went
+                from . import handoff
+                text = (autoclear.reminder(self.s, agent) + handoff.take_carry(self.s, aid)
+                        + shared.take_fleet_directive(self.s, agent) + text)  # one-time prefixes after clear/switch/directive
             t.write("\x1b[200~" + text + "\x1b[201~")
-            time.sleep(0.5)
-            t.write("\r")
             self.s.event(aid, "user", text, turn)
+        # Release _COLLAR_LOCK across the 0.5 s paste-settle sleep so keystrokes/DB work never stall.
+        time.sleep(0.5)
+        with collar._COLLAR_LOCK:
+            if not self._batch_retry_allowed(aid, turn, ms[0]["id"], fallback_sterile=sterile_solo):
+                return
+            t.write("\r")
         time.sleep(1.5)
         # an Enter swallowed by a paste preview leaves our text in the composer: one more Enter submits it
         # F10b + F08-F09a: recheck ALL originally typed rows + sterile consistency under _COLLAR_LOCK.
@@ -1850,15 +1963,18 @@ class Terminals:
             out.append(p)
         return out
 
-    def _batch(self, agent, bid, ms, pushed=False):
+    def _batch(self, agent, bid, ms, pushed=False, al_by_id=None):
         """Several waiting messages as one: a short attributed list to type, every message in full in an
         owner-only Markdown file. The reply to the batch answers each message once."""
         os.makedirs(BATCHES, exist_ok=True)
         path = os.path.join(BATCHES, f"{bid}.md")
         who = lambda m: "the owner" if m["from_agent"] in (None, "owner") else m["from_agent"]
+        al_by_id = al_by_id or {}
         full = [f"# {len(ms)} messages for {agent['id']} ({bid}), oldest first\n"]
         for i, m in enumerate(ms, 1):
-            full.append(f"## {i}. from {who(m)} · {m['id']} · {m['created_at']}\n\n{m['body']}\n")
+            al_env, _ = al_by_id.get(m["id"], ("", None))
+            body_full = airlock.wrap_text(al_env, m["body"]) if al_env else m["body"]
+            full.append(f"## {i}. from {who(m)} · {m['id']} · {m['created_at']}\n\n{body_full}\n")
             full += [f"Attached: {p}\n" for p in self._attachments(m)]
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
@@ -1869,8 +1985,11 @@ class Terminals:
         elif pushed:
             lines.append(PUSH_NOTE)
         for m in ms:
+            _, al_meta = al_by_id.get(m["id"], ("", None))
+            tag = airlock.batch_tag(al_meta)
+            tag_prefix = f"{tag} " if tag else ""
             body = " ".join(m["body"].split())
-            lines.append(f"- from {who(m)} ({m['id']}): {body[:300]}{' …' if len(body) > 300 else ''}")
+            lines.append(f"- from {who(m)} ({m['id']}): {tag_prefix}{body[:300]}{' …' if len(body) > 300 else ''}")
         lines.append("Work through them in order; one reply covering each goes back to every sender. An independent "
                      "item can go to a temporary helper: sb helper \"task\" (10 min, at most two).")
         return "\n".join(lines)
@@ -2204,7 +2323,10 @@ class Terminals:
                 taken.add(st["from_session"])  # after auto-clear: never re-claim the cleared conversation
             since = max(since, st.get("ts") or 0)
         home = next((a["config_dir"] for a in discovery.accounts() if a["name"] == agent["account"]), None)
-        sid = hermes.new_session(agent["cwd"], since, taken, home)
+        if agent["provider"] == "antigravity":
+            sid = hermes.new_session(agent["cwd"], since, taken, home, agent_id=agent["id"], screen_text=t.text())
+        else:
+            sid = hermes.new_session(agent["cwd"], since, taken, home)
         if sid:
             if agent["provider"] == "antigravity" and st.get("antigravity") and st.get("phase") == "moved":
                 self.s.set_setting(autoclear._key(agent["id"]), None)

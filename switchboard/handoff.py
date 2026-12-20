@@ -2,7 +2,7 @@
 anything when a limit hits mid-step anyway.
 
 - Ahead of the limit: once any limit that applies to the agent's model (session, weekly, and Fable weekly for Fable)
-  is at `at`% (default 95) on its account, the agent moves at its next turn boundary: as soon as it is idle, before
+  is at `at`% (default 100, draining every account gracefully to 0% left) on its account, the agent moves at its next turn boundary: as soon as it is idle, before
   Switchboard types the next message into it, and before a stopped agent is launched. The move is the account
   toggle: /exit, then `--resume` of the same session under the other account (both accounts share one transcript).
 - At the limit: when the CLI stops on its usage-limit notice, the agent moves at once and is told to continue, so
@@ -14,6 +14,7 @@ with the windows' resets applied is the truth; the move itself wakes the token a
 Accounts in `parked` are never picked automatically (handoff, seats, memory calls); the owner can still put an
 agent on one by hand.
 """
+import json
 import os
 import time
 
@@ -22,7 +23,7 @@ from .store import epoch, iso_from_epoch
 from .terminals import is_fable
 
 PROVIDERS = ("claude", "antigravity")
-DEFAULTS = {"enabled": True, "at": 95, "compact_at": 80_000, "reserve": [], "parked": []}
+DEFAULTS = {"enabled": True, "at": 100, "compact_at": 80_000, "reserve": [], "parked": []}
 PROACTIVE_PER_TICK = 2  # stagger idle-boundary moves so a rollover doesn't relaunch 20 CLIs at once
 COOLDOWN_S = 120  # an agent that just moved is left alone for this long
 CARRY_EXCHANGES = 6  # last user/assistant messages kept in a compact account-switch carry-over
@@ -218,8 +219,108 @@ def used(acct, model):
                default=0)
 
 
+def active_used(acct, model=None, now=None):
+    """Highest % used among currently active (unexpired) applicable limits on one account."""
+    now_s = time.time() if now is None else now
+    best = 0.0
+    for l in (acct or {}).get("limits") or []:
+        k = l.get("key") or ""
+        if k.startswith("other_"):
+            continue
+        if k == "fable" and not is_fable(model):
+            continue
+        resets = l.get("resets")
+        if resets and epoch(resets) <= now_s:
+            continue
+        val = l.get("used")
+        if val is not None and float(val) > best:
+            best = float(val)
+    return best
+
+
 def trusted(acct, reserve=False):
     return bool(acct) and bool(acct.get("read_at")) and (reserve or not acct.get("stale")) and not acct.get("error")
+
+
+def all_base_exhausted(store, provider, use=None, *, model=None, now=None):
+    """Return (True, []) iff every non-parked trusted account of `provider` has 0% base tokens left (>=100% used).
+    Fails closed (False, ...) if ANY non-parked account has >0% (even 0.1%) base tokens left or if no trusted usage exists."""
+    cfg = settings(store) if store is not None else dict(DEFAULTS)
+    parked = set(cfg.get("parked") or ())
+    reserve = set(cfg.get("reserve") or ())
+    now_s = time.time() if now is None else now
+    with_room = []
+    trusted_count = 0
+    for a in discovery.accounts():
+        if a["kind"] != provider:
+            continue
+        n = a["name"]
+        if n in parked:
+            continue
+        u = (use or {}).get(n)
+        res = n in reserve
+        if trusted(u, res):
+            trusted_count += 1
+            if active_used(u, model=model, now=now_s) < 100.0:
+                with_room.append(n)
+    if with_room:
+        return False, with_room
+    if trusted_count == 0:
+        return False, []
+    return True, []
+
+
+def extra_usage_effective(store, agent, use=None, *, now=None):
+    """Single source of truth for Antigravity extra usage (useG1Credits):
+    Active iff lightning-bolt toggle is ON, Credit Guard does not block this agent, AND zero non-parked
+    Antigravity accounts have even >0% (0.1%) base tokens remaining (failover first, credits strictly last)."""
+    if not agent or agent.get("provider") != "antigravity":
+        return False, "not_antigravity"
+    if not bool(agent.get("use_credits")):
+        return False, "toggle_off"
+    if store is not None:
+        from . import autopilot
+        if autopilot.credit_blocked(store, agent):
+            return False, "credit_guard"
+    if use is None:
+        return False, "usage_unknown"
+    all_out, with_room = all_base_exhausted(store, "antigravity", use=use, model=agent.get("model"), now=now)
+    if not all_out:
+        if with_room:
+            return False, "base_tokens_remaining:" + ",".join(with_room)
+        return False, "usage_unknown"
+    return True, "all_base_exhausted"
+
+
+def running_use_credits(term):
+    """Inspect a live Antigravity terminal's argv --settings to see if useG1Credits is enabled on the running CLI."""
+    if not term or not term.alive or not isinstance(getattr(term, "state", None), dict):
+        return None
+    argv = term.state.get("argv") or []
+    try:
+        idx = argv.index("--settings")
+        return bool(json.loads(argv[idx + 1]).get("useG1Credits"))
+    except (ValueError, IndexError, TypeError):
+        return None
+
+
+def best_credit_account(store, agent, use, cfg):
+    """When all non-parked accounts have 0% base tokens left, pick a non-parked same-provider account with
+    credits.remaining > 0 (preferring non-reserve before reserve, highest credit balance first)."""
+    parked = set(cfg.get("parked") or ())
+    reserve = set(cfg.get("reserve") or ())
+    room, last = [], []
+    for a in discovery.accounts():
+        n = a["name"]
+        if a["kind"] != agent["provider"] or n in parked:
+            continue
+        u = (use or {}).get(n) or {}
+        cred = u.get("credits") if isinstance(u, dict) else None
+        rem = int(cred.get("remaining") or 0) if isinstance(cred, dict) else 0
+        if rem > 0:
+            (last if n in reserve else room).append((-rem, n))
+    pick = room or last
+    return min(pick)[1] if pick else None
 
 
 def best_account(store, agent, use, cfg):
@@ -231,8 +332,8 @@ def best_account(store, agent, use, cfg):
         if a["kind"] != agent["provider"] or n == agent["account"] or n in cfg.get("parked", ()):
             continue
         u, res = use.get(n), n in cfg["reserve"]
-        if trusted(u, res) and used(u, agent.get("model")) < cfg["at"]:
-            (last if res else room).append((used(u, agent.get("model")), n))
+        if trusted(u, res) and active_used(u, agent.get("model")) < cfg["at"]:
+            (last if res else room).append((active_used(u, agent.get("model")), n))
     pick = room or last
     return min(pick)[1] if pick else None
 
@@ -244,11 +345,11 @@ def why_move(store, agent, use, cfg):
     u = use.get(agent["account"])
     if not trusted(u):
         return None
-    pct = used(u, agent.get("model"))
+    pct = active_used(u, agent.get("model"))
     if pct < cfg["at"]:
         return None
     to = best_account(store, agent, use, cfg)
-    return (f"{agent['account']} at {pct}%", to) if to else None
+    return (f"{agent['account']} at {int(pct) if pct == int(pct) else pct}%", to) if to else None
 
 
 class Handoff:
@@ -286,14 +387,29 @@ class Handoff:
 
     # ---------- hooks called by Terminals ----------
     def before_launch(self, agent):
-        """The account a stopped agent should start on: its own unless that one is out."""
+        """The account a stopped agent should start on: failover to any base-token account first; only when all
+        non-parked accounts are at 0% base and extra usage is armed, pick an account with credits if current has 0."""
         cfg = settings(self.hub.s)
-        r = why_move(self.hub.s, agent, self.usage(), cfg)
-        if not r:
-            return agent["account"]
-        self.hub.s.event(agent["id"], "system", f"handoff: {r[0]}; starting on {r[1]} instead")
-        prepare_compact_switch(self.hub, agent, agent["account"], r[1])
-        return r[1]
+        use = self.usage()
+        r = why_move(self.hub.s, agent, use, cfg)
+        if r:
+            self.hub.s.event(agent["id"], "system", f"handoff: {r[0]}; starting on {r[1]} instead")
+            prepare_compact_switch(self.hub, agent, agent["account"], r[1])
+            return r[1]
+        if agent.get("provider") == "antigravity" and cfg.get("enabled"):
+            cred_eff, _ = extra_usage_effective(self.hub.s, agent, use=use)
+            if cred_eff:
+                cur_u = (use or {}).get(agent["account"]) or {}
+                cur_rem = int((cur_u.get("credits") or {}).get("remaining") or 0)
+                if cur_rem <= 0:
+                    cred_to = best_credit_account(self.hub.s, agent, use, cfg)
+                    if cred_to and cred_to != agent["account"]:
+                        self.hub.s.event(agent["id"], "system",
+                                         f"handoff: all base quota at 0% and {agent['account']} has 0 credits; "
+                                         f"starting on {cred_to} for extra usage credits")
+                        prepare_compact_switch(self.hub, agent, agent["account"], cred_to)
+                        return cred_to
+        return agent["account"]
 
     def before_deliver(self, agent):
         """True when the agent is moving to another account first (the message waits for the relaunch)."""
@@ -336,11 +452,52 @@ class Handoff:
                 to = best_account(self.hub.s, a, use, cfg)
                 if to:
                     self.move(a, to, f"{a['account']} hit its limit: {hit['text'][:80]}", hit)
+                elif a["provider"] == "antigravity":
+                    cred_eff, _ = extra_usage_effective(self.hub.s, a, use=use)
+                    cur_u = (use or {}).get(a["account"]) or {}
+                    cur_rem = int((cur_u.get("credits") or {}).get("remaining") or 0)
+                    if cred_eff and cur_rem > 0 and running_use_credits(t) is False:
+                        self.moved_at[aid] = time.time()
+                        self.hub.s.event(aid, "system",
+                                         f"handoff: all non-parked accounts at 0% base; relaunching on {a['account']} "
+                                         f"with extra usage credits active")
+                        self.hub.t.relaunch(aid, {}, confirm=True)
+                        self.after_switch(aid, a["account"], a["account"], hit, compacted=False)
+                        self.hub.notify(aid, f"all base quota at 0%: activated extra usage credits on {a['account']}",
+                                        kind="handoff", level="info", idem=f"handoff-cred:{aid}:{hit['uuid']}")
+                    elif cred_eff and cur_rem <= 0:
+                        cred_to = best_credit_account(self.hub.s, a, use, cfg)
+                        if cred_to and cred_to != a["account"]:
+                            self.move(a, cred_to, f"all base quota at 0% & {a['account']} has 0 credits", hit)
+                        else:
+                            self.hub.notify(aid, f"stopped on {a['account']}'s limit and no other account has room "
+                                            f"(reserve {', '.join(cfg['reserve']) or 'none'} included): switch by hand",
+                                            kind="handoff", idem=f"handoff-none:{aid}:{hit['uuid']}")
+                    else:
+                        self.hub.notify(aid, f"stopped on {a['account']}'s limit and no other account has room "
+                                        f"(reserve {', '.join(cfg['reserve']) or 'none'} included): switch by hand",
+                                        kind="handoff", idem=f"handoff-none:{aid}:{hit['uuid']}")
                 else:
                     self.hub.notify(aid, f"stopped on {a['account']}'s limit and no other account has room "
                                     f"(reserve {', '.join(cfg['reserve']) or 'none'} included): switch by hand",
                                     kind="handoff", idem=f"handoff-none:{aid}:{hit['uuid']}")
                 continue
+            # If an Antigravity CLI is running with useG1Credits=true but base quota is now available on ANY
+            # non-parked account, disarm extra usage immediately at idle (failover first, credits strictly last).
+            if a["provider"] == "antigravity" and proactive < PROACTIVE_PER_TICK and running_use_credits(t) is True \
+                    and not self.hub.t.busy(aid) and self.hub.t.status(a)["state"] == "idle":
+                cred_eff, cred_why = extra_usage_effective(self.hub.s, a, use=use)
+                if not cred_eff and cred_why.startswith("base_tokens_remaining:"):
+                    to = best_account(self.hub.s, a, use, cfg)
+                    if to and active_used((use or {}).get(a["account"]), a.get("model")) >= cfg["at"]:
+                        self.move(a, to, f"base tokens available on {to}; leaving extra usage credits")
+                    else:
+                        self.moved_at[aid] = time.time()
+                        self.hub.s.event(aid, "system",
+                                         f"handoff: {cred_why}; relaunching with useG1Credits=false")
+                        self.hub.t.relaunch(aid, {}, confirm=True)
+                    proactive += 1
+                    continue
             # Lazy handoff: never tear down & cold-cache dormant idle agents with no queued work;
             # before_deliver/before_launch/limit_hit move agents only when they actually need to run.
             if proactive < PROACTIVE_PER_TICK and not self.hub.t.busy(aid) and self.hub.t.status(a)["state"] == "idle" \

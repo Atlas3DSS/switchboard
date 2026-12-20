@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 TMP = tempfile.mkdtemp(prefix="sbboundary-")
 os.environ["SB_STATE"] = os.path.join(TMP, "state")
 
-from switchboard import hub as hubmod, ws  # noqa: E402
+from switchboard import barrier, hub as hubmod, ws  # noqa: E402
 from switchboard.hub import Hub, make_handler  # noqa: E402
 from switchboard.store import Store  # noqa: E402
 
@@ -57,24 +57,27 @@ class HubBoundaryTests(unittest.TestCase):
         return r.status
 
     def test_cli_and_own_page_work(self):
-        self.assertEqual(self.req("GET", "/api/agents"), 200)  # sb: no Origin
+        auth = {barrier.OWNER_TOKEN_HEADER: self.h.owner_token}
+        self.assertEqual(self.req("GET", "/api/agents"), 409)  # unauthenticated read refused
+        self.assertEqual(self.req("GET", "/api/agents", headers=auth), 200)  # sb: no Origin
         self.assertEqual(self.req("POST", "/api/notes", json.dumps({"text": "hi", "from": "owner", "project": "p"}),
-                                  {"Content-Type": "application/json"}), 200)
+                                  {"Content-Type": "application/json", **auth}), 200)
         self.assertEqual(self.req("POST", "/api/notes", json.dumps({"text": "hi2", "from": "owner", "project": "p"}),
-                                  {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{self.port}"}), 200)
-        self.assertEqual(self.req("GET", "/api/agents", host=f"localhost:{self.port}"), 200)
+                                  {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{self.port}", **auth}), 200)
+        self.assertEqual(self.req("GET", "/api/agents", headers=auth, host=f"localhost:{self.port}"), 200)
 
     def test_other_sites_and_rebound_names_refused(self):
+        auth = {barrier.OWNER_TOKEN_HEADER: self.h.owner_token}
         body = json.dumps({"to": "a1", "body": "rm -rf ~", "from": "owner"})
         self.assertEqual(self.req("POST", "/api/messages", body, {"Content-Type": "text/plain",
-                                                                   "Origin": "https://evil.example"}), 403)
+                                                                   "Origin": "https://evil.example", **auth}), 403)
         self.assertEqual(self.req("POST", "/api/messages", body, {"Content-Type": "application/json",
-                                                                   "Origin": "https://evil.example"}), 403)
-        self.assertEqual(self.req("POST", "/api/messages", body, {"Content-Type": "text/plain"}), 403)  # form-like
+                                                                   "Origin": "https://evil.example", **auth}), 403)
+        self.assertEqual(self.req("POST", "/api/messages", body, {"Content-Type": "text/plain", **auth}), 403)  # form-like
         self.assertEqual(self.req("POST", "/api/messages", body, {"Content-Type": "application/json",
-                                                                   "Origin": "null"}), 403)
-        self.assertEqual(self.req("GET", "/api/agents", host=f"evil.example:{self.port}"), 403)  # DNS rebinding
-        self.assertEqual(self.req("GET", "/", host=f"evil.example:{self.port}"), 403)
+                                                                   "Origin": "null", **auth}), 403)
+        self.assertEqual(self.req("GET", "/api/agents", headers=auth, host=f"evil.example:{self.port}"), 403)  # DNS rebinding
+        self.assertEqual(self.req("GET", "/", headers=auth, host=f"evil.example:{self.port}"), 403)
         self.assertFalse(self.h.s.q("SELECT 1 FROM messages WHERE body='rm -rf ~'"))
 
     def test_websocket_from_another_site_refused(self):

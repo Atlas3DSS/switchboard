@@ -365,6 +365,61 @@ def is_redacted(hub, aid, viewer=None, *, verified=True):
         return True
 
 
+def _curtain_sets(store):
+    """Build immutable `(setting_ver, locked_ids, redacted_ids)` under `_COLLAR_LOCK`."""
+    with _COLLAR_LOCK:
+        has_ver = hasattr(store, "_setting_ver")
+        ver = store._setting_ver if has_ver else None
+        cached = getattr(store, "_collar_curtain_cache", None) if has_ver else None
+        if cached is not None and cached[0] == ver:
+            return cached
+        blind = _blind_set(store)
+        all_c = _all_collars(store)
+        locked = set()
+        redacted = set(blind)
+        for aid, raw in all_c.items():
+            if not isinstance(raw, dict):
+                continue
+            try:
+                mode = _norm_mode(raw.get("mode") or "OPEN")
+            except ValueError:
+                mode = "AIRLOCK_1BIT"
+            is_lock = bool(raw.get("logic_only_lock"))
+            if is_lock:
+                locked.add(aid)
+                redacted.add(aid)
+            elif mode != "OPEN":
+                redacted.add(aid)
+        snap = (ver, frozenset(locked), frozenset(redacted))
+        if has_ver:
+            with store.lock:
+                if not getattr(store.db, "in_transaction", False) and store._setting_ver == ver:
+                    store._collar_curtain_cache = snap
+        return snap
+
+
+def curtain_reason_fast(hub, aid):
+    """Return curtain block reason for unverified owner terminal stream/input, or None if OPEN.
+
+    Uses the per-store version-stamped snapshot so uncollared keystrokes and output frames avoid
+    SQLite queries and `_COLLAR_LOCK` contention while staying strictly linearizable with mutations.
+    """
+    if not aid:
+        return None
+    store = _store(hub)
+    ver = getattr(store, "_setting_ver", None)
+    cached = getattr(store, "_collar_curtain_cache", None)
+    if cached is not None and ver is not None and cached[0] == ver:
+        _, locked, redacted = cached
+    else:
+        _, locked, redacted = _curtain_sets(store)
+    if aid in locked:
+        return LOCK_REFUSAL
+    if aid in redacted:
+        return "agent is blinded/collared; terminal stream redacted"
+    return None
+
+
 def is_sterile_egress_text(text, mode="TRIGGER_ONLY", trigger_spec=None):
     """True iff `text` strictly conforms to the hub-validated wire grammar for `mode`."""
     if not isinstance(text, str) or not text:

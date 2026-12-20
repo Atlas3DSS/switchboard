@@ -16,7 +16,7 @@ import shutil
 import threading
 import time
 
-from . import branches, claims, discovery, hosts, inbox, ingine, ledger, shared, transcript
+from . import airlock, branches, claims, discovery, hosts, inbox, ingine, ledger, shared, transcript
 from .store import epoch, new_id, now, upload_path
 
 GLOBAL_SCOPE = "omni"
@@ -743,14 +743,22 @@ class OmniBus:
                     reserved = {"item_id": item_id, "cancel": cancel_ev}
                     claim_gen = collar.generation(self.hub)
                     claimed = dict(m, sterile=1 if is_sterile else 0)
+                    al_env, al_meta = airlock.prepare_delivery(
+                        self.hub.s, claimed, recipient=a, sterile=is_sterile, persist=True,
+                    )
+                    claimed["airlock_meta"] = json.dumps(al_meta, sort_keys=True)
+                    claimed["_airlock_envelope"] = al_env
             if not claimed:
                 continue
             body = claimed["body"] or ""
             if is_sterile:
                 # F08-F09a: preserve sterile trigger bytes verbatim (zero peer prefix, zero attachments).
                 atts = []
-            elif claimed.get("from_agent") and claimed["from_agent"] != "owner":
-                body = f"[from {claimed['from_agent']} via sb] {body}"
+            else:
+                if claimed.get("from_agent") and claimed["from_agent"] != "owner":
+                    body = f"[from {claimed['from_agent']} via sb] {body}"
+                if claimed.get("_airlock_envelope"):
+                    body = airlock.wrap_text(claimed["_airlock_envelope"], body)
 
             mid_claimed = claimed["id"]
 
@@ -790,6 +798,7 @@ class OmniBus:
                     expected_gen=claim_gen,
                     pre_reserved=reserved,
                     on_complete=_on_complete,
+                    airlock_applied=True,
                 )
             except PermissionError:
                 with self.lock:
@@ -973,19 +982,20 @@ class OmniBus:
 
     def submit(self, body, *, actor=None, viewer_verified=False, recipient_viewer=None,
                sterile=False, expected_gen=None, pre_reserved=None, on_complete=None,
-               check_sender_egress=False):
+               check_sender_egress=False, airlock_applied=False):
         """Accept a prompt from Prompt Mode or an atlas-ingine pane.
 
         Enforces recipient inbound collar/lock admission (`V6-S2-10`), sterile bypass (`F08-F09a`),
         generation freshness (`F13b`), atomic canvas reservation & finish callback (`V6-S2-08`),
         and blinded-panel output redaction (`F04-OMNI-REPLY-REDACTION` / `V6-S2-01`).
         """
-        from . import collar
+        from . import airlock, collar
         scope = (body.get("agent") or body.get("scope") or GLOBAL_SCOPE).strip() or GLOBAL_SCOPE
         text = (body.get("text") or "").strip()
         channel = (body.get("channel") or "text").strip().lower()
         sender = actor or body.get("from") or "owner"
         is_owner = sender in (None, "owner")
+        airlock.reject_agent_bypass_keys(body, is_owner=is_owner)
         sender_id = None if sender in (None, "owner", "system") else sender
         raw_att_ids = body.get("attachments") or []
         req_persona = (body.get("persona") or "").strip() or None
@@ -1068,6 +1078,15 @@ class OmniBus:
                 )
 
         # Check local ingine-serve health
+        if not airlock_applied and not eff_sterile and sender_id:
+            text, al_spoof = airlock.sanitize_body(text)
+            al_meta = airlock.evaluate(
+                self.hub.s, sender_id, scope, text,
+                recipient_agent=(agent_row or {"id": scope, "project": project}),
+                spoof_stripped=al_spoof,
+            )
+            if al_meta.get("active") and al_meta.get("envelope"):
+                text = airlock.wrap_text(al_meta["envelope"], text)
         h = ingine.health(self.hub.s)
         if not h["ok"]:
             if scope == GLOBAL_SCOPE:

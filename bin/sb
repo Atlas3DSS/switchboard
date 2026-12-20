@@ -47,11 +47,21 @@
                                     replaces the old one, --none takes it back, PROJECT alone shows it
   sb note "text" [--ethnographic]   leave a short note for the other agents on your project
   sb fieldnote [--project P] "text" atomically append a verbatim, unclamped `## Entry N` block to ETHNOGRAPHIC_FIELDNOTES.md
+  sb airlock [status|escalate|breaks|resolve|policy] ...
+                                    Cross-Project Airlock status, break escalation, and owner-only policy
+  sb oofda [status|show|verify|trigger|observe|orient|falsify|decide|act|done|override|policy] ...
+                                    deterministic fail-closed OOFDA (Observe->Orient->Falsify->Decide->Act) phase gate & receipts
+  sb oodpfa [status|show|verify|trigger|start|observe|orient|decide|plan|falsify|act|done|override|policy] ...
+                                    deterministic fail-closed 6-phase OODPFA (Observe->Orient->Decide->Plan->Falsify->Act) phase gate & receipts
+  sb subagent-lock [status|classify|enable|disable|policy] ...
+                                    PreToolUse subagent hard lock + Pre-LLM NLP spawn router (agents spawn strictly BY Switchboard)
+  sb provider-ban [status|ban|unban] ...
+                                    categorical network-wide provider hard-block status (claude banned by default); ban/unban owner-only
   sb memory [--n 8] [--project P]   your project's running memory, each line citing its source, and the conversations
                                     on record (written by a small model when one is cleared, goes quiet or is removed)
   sb memory <n>                     the outline of conversation n: each point cites message numbers and quotes them
   sb memory <n> --at M [--around 2] message M and its neighbours in full, from the transcript on disk (--tail 20: its end)
-  sb memory --usage | --on | --off | --cap N | --idle HOURS | --model M   owner: cost and settings (--idle 0: no idle trigger)
+  sb memory --usage | --on | --off | --cap N|none | --idle HOURS | --model M  owner: cost and settings (--cap none: unlimited)
   sb memory --project P --versions | --restore [N] | --set FILE          owner: earlier versions, go back, correct by hand
   sb retention [--run] [--set key=N ...]   owner: what the hub keeps and for how long, sizes, the last clean-up
   sb summon <agent> "task" [--fork] side agent beside <agent> (--fork: a copy of its whole conversation)
@@ -207,15 +217,19 @@ def call(method, path, body=None, retries=0, soft=False, timeout=30):
 def memory_cmd(args):
     """sb memory: a project's running memory, the outlines it cites, and the transcript under them."""
     q = urllib.parse.urlencode({"from": me(), "n": args.n, "tail": args.tail, "at": args.at, "around": args.around})
-    upd = {k: v for k, v in (("enabled", True if args.on else False if args.off else None), ("daily_cap", args.cap),
+    upd = {k: v for k, v in (("enabled", True if args.on else False if args.off else None),
                              ("model", args.model), ("idle_hours", args.idle)) if v is not None}
+    if args.cap is not None:
+        raw = str(args.cap).strip().lower()
+        upd["daily_cap"] = None if raw in ("none", "off", "unlimited", "inf", "") else int(raw)
     if upd:
         call("POST", "/api/settings", {"memory": upd})
     if args.usage or upd:
         u = call("GET", "/api/memory/usage")
         idle = f"after {u['idle_hours']:g} h idle" if u["idle_hours"] else "idle trigger off"
+        cap = "no daily cap" if u["daily_cap"] is None else f"at most {u['daily_cap']} conversations a day"
         print(f"project memory is {'on' if u['enabled'] else 'OFF'}: model {u['model']}; runs when a conversation is "
-              f"cleared, removed, or {idle}; at most {u['daily_cap']} conversations a day ({u['today']} today); keeps "
+              f"cleared, removed, or {idle}; {cap} ({u['today']} today); keeps "
               f"{u['versions']} earlier versions\nlast {u['days']} days: {u['calls']} conversations, "
               f"{u['in_tokens']} tokens in, {u['out_tokens']} out, ${u['cost_usd']:.4f}")
         return 0
@@ -907,6 +921,10 @@ def queue_cmd(args):
         b["note"] = args.note
     if args.review_after is not None:
         b["review_after"] = args.review_after
+    if getattr(args, "force_manual_reconcile", False):
+        b["force_manual_reconcile"] = True
+    if getattr(args, "attest", None):
+        b["attest"] = args.attest
     it = call("POST", f"/api/projects/{enc_p}/queue/{iid}/{act}", b)
     print(json.dumps(it, indent=2) if args.json else _queue_line(it))
     return 0
@@ -929,8 +947,10 @@ def quota_cmd(args):
             print(json.dumps(r, indent=2))
             return 0
         rec = r["recommendation"]
+        ban_s = f"  banned={','.join(r['banned_providers'])}" if r.get("banned_providers") else ""
         print(f"quota: action={rec['action']}  best={rec.get('best_account') or '-'}  "
               f"slots={rec['total_available_slots']}/{rec['total_capacity']}"
+              + ban_s
               + (f"  backoff={rec['backoff_seconds']}s" if rec.get("backoff_seconds") else ""))
         print(f"  {'account':<28} {'provider':<12} {'5h':>5} {'wk':>5} {'minL':>5} {'slots':>7} {'status':<20} detail")
         for a in r["accounts"]:
@@ -1006,6 +1026,7 @@ def spawn_cmd(args):
         "task": args.task, "prompt_file": args.prompt_file, "out": args.out,
         "timeout_s": args.timeout, "max_per_account": args.max_per_account,
         "exclude": [x.strip() for x in (args.exclude or "").split(",") if x.strip()],
+        "allow_headless_sb_commands": bool(getattr(args, "allow_headless_sb_commands", False)),
         "from": me(),
     }
     if args.models:
@@ -1039,8 +1060,13 @@ def sweep_cmd(args):
             return 0
         for s in r.get("sweeps") or []:
             c = s["counts"]
+            extra_st = " ".join(
+                f"{k}={v}" for k, v in sorted(c.items())
+                if v and k not in ("pending", "running", "done", "skipped_checkpoint", "failed", "cancelled")
+            )
             print(f"{s['id']:<24} {s['state']:<22} {s['project']:<14} total={s['total']} "
-                  f"done={c.get('done',0)} skip={c.get('skipped_checkpoint',0)} run={c.get('running',0)} fail={c.get('failed',0)}")
+                  f"done={c.get('done',0)} skip={c.get('skipped_checkpoint',0)} run={c.get('running',0)} fail={c.get('failed',0)}"
+                  + (f" {extra_st}" if extra_st else ""))
         if not r.get("sweeps"):
             print("no sweeps")
         return 0
@@ -1052,9 +1078,14 @@ def sweep_cmd(args):
             print(json.dumps(r, indent=2))
             return 0
         c = r["counts"]
+        extra_st = " ".join(
+            f"{k}={v}" for k, v in sorted(c.items())
+            if v and k not in ("pending", "running", "done", "skipped_checkpoint", "failed", "cancelled")
+        )
         print(f"{r['id']}  state={r['state']}  project={r['project']}  total={r['total']}  "
               f"done={c.get('done',0)} skip={c.get('skipped_checkpoint',0)} run={c.get('running',0)} "
-              f"pend={c.get('pending',0)} fail={c.get('failed',0)}")
+              f"pend={c.get('pending',0)} fail={c.get('failed',0)}"
+              + (f" {extra_st}" if extra_st else ""))
         if r.get("by_account"):
             print("  by_account: " + ", ".join(f"{k}={v}" for k, v in sorted(r["by_account"].items())))
         return 0
@@ -1074,6 +1105,7 @@ def sweep_cmd(args):
             "cwd": args.cwd, "out_dir": args.out_dir, "timeout_s": args.timeout,
             "max_per_account": args.max_per_account, "max_concurrency": args.max_concurrency,
             "retries": args.retries, "blind": bool(args.blind), "from": me(),
+            "allow_headless_sb_commands": bool(getattr(args, "allow_headless_sb_commands", False)),
             "exclude": [x.strip() for x in (args.exclude or "").split(",") if x.strip()],
         }
         if args.models:
@@ -1093,8 +1125,13 @@ def sweep_cmd(args):
             print(json.dumps(r, indent=2))
         else:
             c = r["counts"]
-            print(f"{r['id']} {r['state']}: done={c.get('done',0)} skip={c.get('skipped_checkpoint',0)} fail={c.get('failed',0)} "
-                  f"accounts={r.get('by_account')}")
+            extra_st = " ".join(
+                f"{k}={v}" for k, v in sorted(c.items())
+                if v and k not in ("pending", "running", "done", "skipped_checkpoint", "failed", "cancelled")
+            )
+            print(f"{r['id']} {r['state']}: done={c.get('done',0)} skip={c.get('skipped_checkpoint',0)} fail={c.get('failed',0)}"
+                  + (f" {extra_st}" if extra_st else "")
+                  + f" accounts={r.get('by_account')}")
         return 0 if r["state"] == "done" else 1
     sys.exit("sb sweep [run|status|list|cancel]")
 
@@ -1173,7 +1210,8 @@ def collapse_cmd(args):
     sc = r.get("stale_queue") or {}
     print(f"idle-collapse: {'ON' if c['enabled'] else 'OFF'}  idle>={c['idle_minutes']:g}m  "
           f"lead_idle>={c['lead_idle_minutes']:g}m  pinned={','.join(c['pinned']) or 'none'}")
-    print(f"  candidates now: {len(r['candidates'])}  archived/wakeable: {len(r['collapsed'])}")
+    rp = r.get("role_pinned") or []
+    print(f"  candidates now: {len(r['candidates'])}  role-pinned (exempt): {len(rp)}  archived/wakeable: {len(r['collapsed'])}")
     if sc:
         print(f"stale-queue auto-collapse: {'ON' if sc.get('enabled') else 'OFF'}  threshold>{sc.get('stale_days', 7):g}d (preserves --all history & running jobs)")
     return 0
@@ -1846,7 +1884,7 @@ def main():
     mm.add_argument("--usage", action="store_true")
     mm.add_argument("--on", action="store_true")
     mm.add_argument("--off", action="store_true")
-    mm.add_argument("--cap", type=int)
+    mm.add_argument("--cap")
     mm.add_argument("--model")
     mm.add_argument("--set", dest="set_file")
     mm.add_argument("--restore", nargs="?", type=int, const=0)
@@ -1950,7 +1988,11 @@ def main():
     qu.add_argument("--lease-min", type=float, default=None, help="claim lease duration in minutes (default 30)")
     qu.add_argument("--job", help="linked sb run job id (hub auto-syncs completion)")
     qu.add_argument("--summary", help="result summary")
-    qu.add_argument("--result", help="result artifact/log path")
+    qu.add_argument("--result", "--result-path", dest="result", help="result artifact/log path")
+    qu.add_argument("--force-manual-reconcile", action="store_true",
+                    help="for done: manually reconcile a compute queue item without a linked passing sb job (requires --attest and existing --result)")
+    qu.add_argument("--attest", default=None, metavar="ATT_ID",
+                    help="for done with --force-manual-reconcile: verified sb attest receipt id (att-xxxxxxxx)")
     qu.add_argument("--error", help="failure reason")
     qu.add_argument("--requeue", action="store_true", help="on fail, return to queued if attempts < max_attempts")
     qu.add_argument("--note")
@@ -2079,6 +2121,8 @@ def main():
     sp.add_argument("--timeout", type=int, default=600)
     sp.add_argument("--max-per-account", type=int, default=4)
     sp.add_argument("--exclude", help="comma-separated accounts to exclude")
+    sp.add_argument("--allow-headless-sb-commands", action="store_true",
+                    help="allow headless prompts that mention sb queue/sb run (read-only/doc tasks only; headless workers have no SB_AGENT)")
     sp.add_argument("--json", action="store_true")
     sw = sub.add_parser("sweep", help="quota-governed N-task fan-out across all healthy accounts with checkpoint resume & 429 spill")
     sw.add_argument("action", nargs="?", default="list", choices=["run", "status", "list", "cancel"])
@@ -2096,6 +2140,8 @@ def main():
     sw.add_argument("--retries", type=int, default=4)
     sw.add_argument("--exclude", help="comma-separated accounts to exclude")
     sw.add_argument("--blind", action="store_true")
+    sw.add_argument("--allow-headless-sb-commands", action="store_true",
+                    help="allow headless sweep prompts that mention sb queue/sb run (read-only/doc tasks only; headless workers have no SB_AGENT)")
     sw.add_argument("--wait", action="store_true", help="block until sweep finishes")
     sw.add_argument("--json", action="store_true")
     co = sub.add_parser("collapse", help="lossless idle-agent auto-collapse & >7d stale work/queue auto-collapse")
@@ -2255,6 +2301,125 @@ def main():
     ck.add_argument("--lane", default="default")
     ck.add_argument("--target-seq", type=int, default=None)
     ck.add_argument("--json", action="store_true")
+    al = sub.add_parser("airlock", help="Cross-Project Airlock status, break escalation, and owner-only policy")
+    al.add_argument("action", choices=("status", "escalate", "breaks", "resolve", "policy"), default="status", nargs="?")
+    al.add_argument("break_id", nargs="?", default=None, help="for resolve: airlock break id (abrk-...)")
+    al.add_argument("--src", default=None, help="source project id")
+    al.add_argument("--dst", default=None, help="destination project id")
+    al.add_argument("--msg", default=None, help="message id (m-...) triggering the break")
+    al.add_argument("--invariant", default=None, help="broken invariant")
+    al.add_argument("--why", default=None, help="why logic stopped under S=0 / active bound")
+    al.add_argument("--state", choices=("open", "resolved", "all"), default="open")
+    al.add_argument("--resolution", default=None, help="resolution note")
+    al.add_argument("--decision", choices=("approve_rescope", "reject_hold", "tighten_max"), default="approve_rescope")
+    al.add_argument("--member", default=None, help="human committee member id")
+    al.add_argument("--intra-add", action="append", default=[], metavar="PROJECT", help="owner: enable intra-project airlock")
+    al.add_argument("--intra-rm", action="append", default=[], metavar="PROJECT", help="owner: disable intra-project airlock")
+    al.add_argument("--intra-all", choices=("on", "off"), default=None, help="owner: toggle intra-project airlock globally")
+    al.add_argument("--exempt-add", action="append", default=[], metavar="SRC->DST", help="owner: exempt a cross-project pair")
+    al.add_argument("--exempt-rm", action="append", default=[], metavar="SRC->DST", help="owner: remove a cross-project exemption")
+    al.add_argument("--bound", action="append", default=[], metavar="SRC->DST=BOUND", help="owner: set relational pair bound")
+    al.add_argument("--bound-rm", action="append", default=[], metavar="SRC->DST", help="owner: clear relational pair bound")
+    al.add_argument("--higher-layer", action="append", default=[], metavar="KEY=AGENT", help="owner: set higher-layer evaluator")
+    al.add_argument("--higher-layer-rm", action="append", default=[], metavar="KEY", help="owner: remove higher-layer evaluator")
+    al.add_argument("--committee-members", default=None, help="owner: comma-separated human committee member ids")
+    al.add_argument("--committee-quorum", type=int, default=None, help="owner: human committee quorum")
+    al.add_argument("--json", action="store_true")
+    oo = sub.add_parser("oofda", help="Deterministic OOFDA (Observe->Orient->Falsify->Decide->Act) phase gate & receipts")
+    oo.add_argument(
+        "action",
+        choices=("status", "show", "verify", "trigger", "start", "observe", "orient", "falsify", "decide", "act", "done", "override", "policy"),
+        default="status",
+        nargs="?",
+    )
+    oo.add_argument("cycle_id", nargs="?", default=None, help="OOFDA cycle id (oofda-...)")
+    oo.add_argument("--project", default=None, help="project id")
+    oo.add_argument("--text", default="", help="for trigger: triggering text / scope")
+    oo.add_argument("--force-new", action="store_true", help="for trigger: force a new cycle even if one is armed in TRIGGERED")
+    oo.add_argument("--summary", default="", help="concrete summary for phase transition")
+    oo.add_argument("--notes", default="", help="for observe: optional extra observation notes")
+    oo.add_argument("--hypothesis", default="", help="for orient: hypothesis under test")
+    oo.add_argument("--candidate-action", default="", help="for orient: candidate action gated on falsification")
+    oo.add_argument("--verdict", choices=("survived", "falsified", "monkey_bound_cap"), default=None,
+                    help="for falsify: explicit S=0 falsification verdict")
+    oo.add_argument("--attest", action="append", default=[], metavar="ATT_ID",
+                    help="for falsify: verified sb attest receipt id (att-xxxxxxxx)")
+    oo.add_argument("--nogood-check", action="append", default=[], metavar="PATH",
+                    help="for falsify: real nogood-bank file path checked on disk")
+    oo.add_argument("--file", action="append", default=[], metavar="PATH[:SHA256]",
+                    help="for falsify: verified non-empty evidence file (optional :sha256 pin)")
+    oo.add_argument("--stopcap-receipt", default="", metavar="PATH",
+                    help="for falsify: verified monkey_bound_audit_stopcap_receipt_v1 JSON file")
+    oo.add_argument("--residual", action="append", default=[], metavar="TEXT",
+                    help="for falsify monkey_bound_cap: residual surface line(s) to inspect first at airlock")
+    oo.add_argument("--close", action="store_true", help="for act: immediately close cycle as DONE")
+    oo.add_argument("--reason", default="", help="for override: owner break-glass reason")
+    oo.add_argument("--strict", choices=("on", "off"), default=None, help="owner policy: require OOFDA for all launches")
+    oo.add_argument("--all", action="store_true", help="for status: include closed cycles")
+    oo.add_argument("--limit", type=int, default=20)
+    oo.add_argument("--json", action="store_true")
+    od = sub.add_parser("oodpfa", help="Deterministic 6-phase OODPFA (Observe->Orient->Decide->Plan->Falsify->Act) phase gate & receipts")
+    od.add_argument(
+        "action",
+        choices=("status", "show", "verify", "trigger", "start", "observe", "orient", "decide", "plan", "falsify", "act", "done", "override", "policy"),
+        default="status",
+        nargs="?",
+    )
+    od.add_argument("cycle_id", nargs="?", default=None, help="OODPFA cycle id (oodpfa-...)")
+    od.add_argument("--project", default=None, help="project id")
+    od.add_argument("--text", default="", help="for trigger: triggering text / scope")
+    od.add_argument("--force-new", action="store_true", help="for trigger: force a new cycle even if one is armed in TRIGGERED")
+    od.add_argument("--summary", default="", help="concrete summary for phase transition")
+    od.add_argument("--notes", default="", help="for observe: optional extra observation notes")
+    od.add_argument("--hypothesis", default="", help="for orient: hypothesis / framing under test")
+    od.add_argument("--candidate-action", default="", help="for orient: candidate direction")
+    od.add_argument("--decision-scope", default="", help="for decide: bounded scope of chosen direction")
+    od.add_argument("--alternative", action="append", default=[], metavar="TEXT", help="for decide: rejected alternative(s)")
+    od.add_argument("--kill-gate", action="append", default=[], metavar="TEXT",
+                    help="for plan: concrete falsifiable abort/kill-gate criterion (required unless --plan-file is provided)")
+    od.add_argument("--plan-file", action="append", default=[], metavar="PATH[:SHA256]",
+                    help="for plan: host-verified non-empty plan file on disk (optional :sha256 pin)")
+    od.add_argument("--step", action="append", default=[], metavar="TEXT", help="for plan: concrete execution step(s)")
+    od.add_argument("--verdict", choices=("survived", "falsified", "monkey_bound_cap"), default=None,
+                    help="for falsify: explicit S=0 falsification verdict")
+    od.add_argument("--attest", action="append", default=[], metavar="ATT_ID",
+                    help="for falsify: verified sb attest receipt id (att-xxxxxxxx)")
+    od.add_argument("--nogood-check", action="append", default=[], metavar="PATH",
+                    help="for falsify: real nogood-bank file path checked on disk")
+    od.add_argument("--file", action="append", default=[], metavar="PATH[:SHA256]",
+                    help="for falsify: verified non-empty evidence file (optional :sha256 pin)")
+    od.add_argument("--stopcap-receipt", default="", metavar="PATH",
+                    help="for falsify: verified monkey_bound_audit_stopcap_receipt_v1 JSON file")
+    od.add_argument("--residual", action="append", default=[], metavar="TEXT",
+                    help="for falsify monkey_bound_cap: residual surface line(s) to inspect first at airlock")
+    od.add_argument("--close", action="store_true", help="for act: immediately close cycle as DONE")
+    od.add_argument("--reason", default="", help="for override: owner break-glass reason")
+    od.add_argument("--strict", choices=("on", "off"), default=None, help="owner policy: require OODPFA for all launches")
+    od.add_argument("--all", action="store_true", help="for status: include closed cycles")
+    od.add_argument("--limit", type=int, default=20)
+    od.add_argument("--json", action="store_true")
+    slk = sub.add_parser("subagent-lock", help="PreToolUse subagent hard lock + Pre-LLM NLP spawn classifier/router")
+    slk.add_argument("action", choices=("status", "classify", "enable", "disable", "policy"), default="status", nargs="?")
+    slk.add_argument("text", nargs="?", default="", help="for classify: candidate spawn prompt to classify")
+    slk.add_argument("--role", default="", help="for classify: candidate worker role")
+    slk.add_argument("--project", default=None, help="for classify: project scope")
+    slk.add_argument("--provider", default=None, help="for classify: target provider")
+    slk.add_argument("--timeout", type=int, default=None, help="for classify/policy: timeout seconds")
+    slk.add_argument("--max-workers", type=int, default=None, help="owner policy: max active workers per project")
+    slk.add_argument("--nlp-gate", choices=("on", "off"), default=None, help="owner policy: toggle Pre-LLM NLP spawn gate")
+    slk.add_argument("--shell-lock", choices=("on", "off"), default=None, help="owner policy: toggle shell CLI spawn lock")
+    slk.add_argument("--exempt-agent-add", action="append", default=[], help="owner policy: exempt agent id")
+    slk.add_argument("--exempt-agent-rm", action="append", default=[], help="owner policy: remove agent exemption")
+    slk.add_argument("--exempt-project-add", action="append", default=[], help="owner policy: exempt project id")
+    slk.add_argument("--exempt-project-rm", action="append", default=[], help="owner policy: remove project exemption")
+    slk.add_argument("--limit", type=int, default=15)
+    slk.add_argument("--json", action="store_true")
+    pbn = sub.add_parser("provider-ban", help="categorical network-wide provider hard-block status (ban/unban owner-only)")
+    pbn.add_argument("action", choices=("status", "ban", "unban"), default="status", nargs="?")
+    pbn.add_argument("provider", nargs="?", default="", help="provider name (for ban/unban, owner-only)")
+    pbn.add_argument("--reason", default=None, help="owner policy: reason text")
+    pbn.add_argument("--limit", type=int, default=15)
+    pbn.add_argument("--json", action="store_true")
     raw_argv = sys.argv[1:]
     queue_cmd_tail = []
     if raw_argv and raw_argv[0] in ("queue", "chain") and "--" in raw_argv[1:]:
@@ -2633,7 +2798,10 @@ def main():
         n = call("POST", "/api/notifications", {"agent": me(), "text": args.text, "project": args.project,
                  "unit": unit, "paths": paths,
                  "level": "info" if args.info else "need", "idem": args.idem or 'notify:' + uuid.uuid4().hex}, retries=4)
-        print(f"{n['id']} saved for the owner; inbox: {HUB}/#/inbox")
+        if n.get("routed_to"):
+            print(f"{n['id']} routed to project lead {n['routed_to']} (only the lead escalates to the owner)")
+        else:
+            print(f"{n['id']} saved for the owner; inbox: {HUB}/#/inbox")
     elif args.cmd == "inbox":
         return inbox_cmd(args)
     elif args.cmd == "ask":
@@ -2908,6 +3076,459 @@ def main():
             return 0
         finally:
             store.close()
+    elif args.cmd == "airlock":
+        if args.action == "status":
+            res = call("GET", "/api/airlock")
+            if args.json:
+                print(json.dumps(res, indent=1))
+            else:
+                pol = res.get("policy") or {}
+                brks = res.get("open_breaks") or []
+                print(f"airlock: default=CROSS-PROJECT S=0 | intra_all={pol.get('intra_all')} "
+                      f"intra_projects={pol.get('intra_projects') or []} exempt_pairs={pol.get('exempt_pairs') or []} "
+                      f"pair_bounds={pol.get('pair_bounds') or {}} open_breaks={len(brks)}")
+                for b in brks:
+                    print(f"  {b['id']} {b['src_project']}->{b['dst_project']} bound={b['active_bound']} "
+                          f"target={b['escalation_target']} inv={b['broken_invariant'][:80]}")
+        elif args.action == "breaks":
+            q = urllib.parse.urlencode({k: v for k, v in (
+                ("state", args.state), ("src", args.src), ("dst", args.dst)
+            ) if v})
+            res = call("GET", "/api/airlock/breaks" + (f"?{q}" if q else ""))
+            if args.json:
+                print(json.dumps(res, indent=1))
+            else:
+                for b in res.get("breaks") or []:
+                    print(f"{b['id']} [{b['state']}] {b['src_project']}->{b['dst_project']} t={b['t']} "
+                          f"regime={b['sender_regime']} bound={b['active_bound']} target={b['escalation_target']} "
+                          f"inv={b['broken_invariant'][:80]}")
+        elif args.action == "escalate":
+            if not args.invariant or not args.why:
+                sys.exit("sb airlock escalate --src PROJ --invariant '...' --why '...' [--dst PROJ] [--msg MSG_ID]")
+            payload = {
+                "src_project": args.src,
+                "dst_project": args.dst,
+                "message_id": args.msg,
+                "broken_invariant": args.invariant,
+                "why_logic_stopped": args.why,
+                "from": me(),
+            }
+            res = call("POST", "/api/airlock/escalate", {k: v for k, v in payload.items() if v is not None})
+            if args.json:
+                print(json.dumps(res, indent=1))
+            else:
+                print(f"{res['id']} [{res['state']}] {res['src_project']}->{res['dst_project']} "
+                      f"bound={res['active_bound']} target={res['escalation_target']}"
+                      + (f" decision={res['decision_id']}" if res.get("decision_id") else ""))
+        elif args.action == "resolve":
+            if not args.break_id or not args.resolution:
+                sys.exit("sb airlock resolve BREAK_ID --resolution '...' [--decision approve_rescope|reject_hold|tighten_max] [--member NAME]")
+            payload = {"resolution": args.resolution, "decision": args.decision}
+            if args.member:
+                payload["member"] = args.member
+            res = call("POST", f"/api/airlock/breaks/{args.break_id}/resolve", payload)
+            if args.json:
+                print(json.dumps(res, indent=1))
+            else:
+                print(f"{res['id']} [{res['state']}] resolved_by={res.get('resolved_by') or '-'} "
+                      f"votes={len(res.get('votes') or [])}/{res.get('quorum') or 1}")
+        elif args.action == "policy":
+            patch = {}
+            if args.intra_add:
+                patch["intra_add"] = args.intra_add
+            if args.intra_rm:
+                patch["intra_remove"] = args.intra_rm
+            if args.intra_all is not None:
+                patch["intra_all"] = (args.intra_all == "on")
+            if args.exempt_add:
+                patch["exempt_add"] = args.exempt_add
+            if args.exempt_rm:
+                patch["exempt_remove"] = args.exempt_rm
+            if args.bound:
+                pb = {}
+                for item in args.bound:
+                    if "=" not in item:
+                        sys.exit(f"invalid --bound {item!r}; expected SRC->DST=BOUND")
+                    k, v = item.split("=", 1)
+                    pb[k.strip()] = v.strip()
+                patch["pair_bounds_set"] = pb
+            if args.bound_rm:
+                patch["pair_bounds_remove"] = args.bound_rm
+            if args.higher_layer:
+                hl = {}
+                for item in args.higher_layer:
+                    if "=" not in item:
+                        sys.exit(f"invalid --higher-layer {item!r}; expected KEY=AGENT")
+                    k, v = item.split("=", 1)
+                    hl[k.strip()] = v.strip()
+                patch["higher_layers_set"] = hl
+            if args.higher_layer_rm:
+                patch["higher_layers_remove"] = args.higher_layer_rm
+            if args.committee_members is not None or args.committee_quorum is not None:
+                cur_pol = (call("GET", "/api/airlock") or {}).get("policy") or {}
+                cur_c = cur_pol.get("committee") or {"members": ["owner"], "quorum": 1}
+                members = ([x.strip() for x in args.committee_members.split(",") if x.strip()]
+                           if args.committee_members is not None else list(cur_c.get("members") or ["owner"]))
+                quorum = args.committee_quorum if args.committee_quorum is not None else int(cur_c.get("quorum") or 1)
+                patch["committee"] = {"members": members, "quorum": quorum}
+            if not patch:
+                sys.exit("sb airlock policy: pass at least one owner override flag (see `sb airlock --help`)")
+            res = call("POST", "/api/airlock", patch)
+            print(json.dumps(res, indent=1))
+    elif args.cmd == "oofda":
+        act = args.action
+        if act == "status":
+            q = urllib.parse.urlencode({k: v for k, v in (
+                ("project", args.project),
+                ("all", "1" if args.all else None),
+                ("limit", str(args.limit) if args.limit else None),
+            ) if v})
+            res = call("GET", "/api/oofda" + (f"?{q}" if q else ""))
+            if args.json:
+                print(json.dumps(res, indent=1))
+            else:
+                gate = res.get("gate")
+                if gate is not None:
+                    st_lbl = "BLOCKED" if gate.get("blocked") else "OPEN"
+                    print(f"oofda gate [{res.get('project') or 'all'}]: {st_lbl} "
+                          f"(strict={gate.get('require_oofda')})"
+                          + (f" — {gate.get('reason')}" if gate.get("reason") else ""))
+                cycs = res.get("cycles") or []
+                if not cycs:
+                    print("  (no OOFDA cycles)")
+                for c in cycs:
+                    print(f"  {c['id']} [{c['state']}] proj={c['project']} phase={c['phase']} "
+                          f"next={c.get('next_phase') or '-'} falsify={c.get('falsify_verdict') or '-'} "
+                          f"rcpt={c.get('last_receipt_id') or '-'} blocked={c.get('launch_blocked')}")
+        elif act in ("show", "verify"):
+            if not args.cycle_id:
+                sys.exit(f"sb oofda {act} CYCLE_ID")
+            res = call("GET", f"/api/oofda/{args.cycle_id}")
+            if args.json:
+                print(json.dumps(res, indent=1))
+            else:
+                c = res["cycle"]
+                v = res["verification"]
+                print(f"{c['id']} [{c['state']}] project={c['project']} phase={c['phase']} "
+                      f"next={c.get('next_phase') or '-'} falsify_ok={c['falsify_ok']} "
+                      f"verdict={c.get('falsify_verdict') or '-'} chain_valid={v['valid']} ({v['checked_receipts']} receipts)")
+                if v.get("errors"):
+                    for err in v["errors"]:
+                        print(f"  ERROR: {err}")
+                for r in c.get("receipts") or []:
+                    print(f"  #{r['seq']} {r['id']} {r['phase']}"
+                          + (f" ({r['verdict']})" if r.get("verdict") else "")
+                          + f" by={r['actor']} sha={r['receipt_hash'][:12]} | {r['summary'][:120]}")
+        elif act in ("trigger", "start"):
+            payload = {
+                "project": args.project,
+                "text": args.text,
+                "source": "cli",
+                "from": me(),
+                "force_new": bool(args.force_new),
+            }
+            res = call("POST", "/api/oofda/trigger", {k: v for k, v in payload.items() if v is not None})
+            if args.json:
+                print(json.dumps(res, indent=1))
+            else:
+                c = res["cycle"]
+                print(f"{c['id']} [{c['state']}] project={c['project']} phase={c['phase']} "
+                      f"next={c.get('next_phase')} receipt={c['last_receipt_id']} blocked={c['launch_blocked']}")
+        elif act in ("observe", "orient", "falsify", "decide", "act", "done"):
+            if not args.cycle_id:
+                sys.exit(f"sb oofda {act} CYCLE_ID --summary '...'")
+            if not args.summary:
+                sys.exit(f"sb oofda {act}: --summary is required")
+            ev = {}
+            if act == "observe" and args.notes:
+                ev["notes"] = args.notes
+            elif act == "orient":
+                if args.hypothesis:
+                    ev["hypothesis"] = args.hypothesis
+                if args.candidate_action:
+                    ev["candidate_action"] = args.candidate_action
+            elif act == "falsify":
+                if not args.verdict:
+                    sys.exit("sb oofda falsify requires --verdict survived|falsified|monkey_bound_cap")
+                if args.attest:
+                    ev["attest_ids"] = args.attest
+                if args.nogood_check:
+                    ev["nogood_paths"] = args.nogood_check
+                if args.file:
+                    flist = []
+                    for spec in args.file:
+                        if ":" in spec and not os.path.exists(spec):
+                            pth, pin = spec.rsplit(":", 1)
+                            flist.append({"path": pth, "sha256": pin})
+                        else:
+                            flist.append({"path": spec})
+                    ev["files"] = flist
+                if args.stopcap_receipt:
+                    ev["stopcap_receipt"] = args.stopcap_receipt
+                if args.residual:
+                    ev["residual_check_surface"] = args.residual
+            payload = {
+                "phase": act.upper(),
+                "summary": args.summary,
+                "from": me(),
+                "evidence": ev,
+                "close": bool(args.close),
+            }
+            if args.verdict:
+                payload["verdict"] = args.verdict.upper()
+            res = call("POST", f"/api/oofda/{args.cycle_id}/advance", payload)
+            if args.json:
+                print(json.dumps(res, indent=1))
+            else:
+                c = res["cycle"]
+                r = res["receipt"]
+                print(f"{c['id']} -> {r['phase']} [{c['state']}] receipt={r['id']} sha={r['receipt_hash'][:12]} "
+                      f"next={c.get('next_phase') or '-'} blocked={c['launch_blocked']}")
+        elif act == "override":
+            if not args.cycle_id or not args.reason:
+                sys.exit("sb oofda override CYCLE_ID --reason '...' (owner-only)")
+            res = call("POST", f"/api/oofda/{args.cycle_id}/override", {"reason": args.reason})
+            if args.json:
+                print(json.dumps(res, indent=1))
+            else:
+                c = res["cycle"]
+                r = res["receipt"]
+                print(f"{c['id']} [{c['state']}] receipt={r['id']} sha={r['receipt_hash'][:12]}")
+        elif act == "policy":
+            if not args.project or args.strict is None:
+                sys.exit("sb oofda policy --project PROJ --strict on|off (owner-only)")
+            res = call("POST", "/api/oofda/policy", {"project": args.project, "require_oofda": args.strict == "on"})
+            print(json.dumps(res, indent=1) if args.json else f"oofda policy [{res['project']}]: require_oofda={res['require_oofda']}")
+    elif args.cmd == "oodpfa":
+        act = args.action
+        if act == "status":
+            q = urllib.parse.urlencode({k: v for k, v in (
+                ("project", args.project),
+                ("all", "1" if args.all else None),
+                ("limit", str(args.limit) if args.limit else None),
+            ) if v})
+            res = call("GET", "/api/oodpfa" + (f"?{q}" if q else ""))
+            if args.json:
+                print(json.dumps(res, indent=1))
+            else:
+                gate = res.get("gate")
+                if gate is not None:
+                    st_lbl = "BLOCKED" if gate.get("blocked") else "OPEN"
+                    print(f"oodpfa gate [{res.get('project') or 'all'}]: {st_lbl} "
+                          f"(strict={gate.get('require_oodpfa')})"
+                          + (f" — {gate.get('reason')}" if gate.get("reason") else ""))
+                cycs = res.get("cycles") or []
+                if not cycs:
+                    print("  (no OODPFA cycles)")
+                for c in cycs:
+                    print(f"  {c['id']} [{c['state']}] proj={c['project']} phase={c['phase']} "
+                          f"next={c.get('next_phase') or '-'} plan={c.get('plan_ok')} "
+                          f"falsify={c.get('falsify_verdict') or '-'} "
+                          f"rcpt={c.get('last_receipt_id') or '-'} blocked={c.get('launch_blocked')}")
+        elif act in ("show", "verify"):
+            if not args.cycle_id:
+                sys.exit(f"sb oodpfa {act} CYCLE_ID")
+            res = call("GET", f"/api/oodpfa/{args.cycle_id}")
+            if args.json:
+                print(json.dumps(res, indent=1))
+            else:
+                c = res["cycle"]
+                v = res["verification"]
+                print(f"{c['id']} [{c['state']}] project={c['project']} phase={c['phase']} "
+                      f"next={c.get('next_phase') or '-'} plan_ok={c['plan_ok']} falsify_ok={c['falsify_ok']} "
+                      f"verdict={c.get('falsify_verdict') or '-'} chain_valid={v['valid']} ({v['checked_receipts']} receipts)")
+                if v.get("errors"):
+                    for err in v["errors"]:
+                        print(f"  ERROR: {err}")
+                for r in c.get("receipts") or []:
+                    print(f"  #{r['seq']} {r['id']} {r['phase']}"
+                          + (f" ({r['verdict']})" if r.get("verdict") else "")
+                          + f" by={r['actor']} sha={r['receipt_hash'][:12]} | {r['summary'][:120]}")
+        elif act in ("trigger", "start"):
+            payload = {
+                "project": args.project,
+                "text": args.text,
+                "source": "cli",
+                "from": me(),
+                "force_new": bool(args.force_new),
+            }
+            res = call("POST", "/api/oodpfa/trigger", {k: v for k, v in payload.items() if v is not None})
+            if args.json:
+                print(json.dumps(res, indent=1))
+            else:
+                c = res["cycle"]
+                print(f"{c['id']} [{c['state']}] project={c['project']} phase={c['phase']} "
+                      f"next={c.get('next_phase')} receipt={c['last_receipt_id']} blocked={c['launch_blocked']}")
+        elif act in ("observe", "orient", "decide", "plan", "falsify", "act", "done"):
+            if not args.cycle_id:
+                sys.exit(f"sb oodpfa {act} CYCLE_ID --summary '...'")
+            if not args.summary:
+                sys.exit(f"sb oodpfa {act}: --summary is required")
+            ev = {}
+            if act == "observe" and args.notes:
+                ev["notes"] = args.notes
+            elif act == "orient":
+                if args.hypothesis:
+                    ev["hypothesis"] = args.hypothesis
+                if args.candidate_action:
+                    ev["candidate_action"] = args.candidate_action
+            elif act == "decide":
+                if args.decision_scope:
+                    ev["decision_scope"] = args.decision_scope
+                if args.alternative:
+                    ev["alternatives"] = args.alternative
+            elif act == "plan":
+                if args.kill_gate:
+                    ev["kill_gates"] = args.kill_gate
+                if args.plan_file:
+                    pflist = []
+                    for spec in args.plan_file:
+                        if ":" in spec and not os.path.exists(spec):
+                            pth, pin = spec.rsplit(":", 1)
+                            pflist.append({"path": pth, "sha256": pin})
+                        else:
+                            pflist.append({"path": spec})
+                    ev["plan_files"] = pflist
+                if args.step:
+                    ev["steps"] = args.step
+            elif act == "falsify":
+                if not args.verdict:
+                    sys.exit("sb oodpfa falsify requires --verdict survived|falsified|monkey_bound_cap")
+                if args.attest:
+                    ev["attest_ids"] = args.attest
+                if args.nogood_check:
+                    ev["nogood_paths"] = args.nogood_check
+                if args.file:
+                    flist = []
+                    for spec in args.file:
+                        if ":" in spec and not os.path.exists(spec):
+                            pth, pin = spec.rsplit(":", 1)
+                            flist.append({"path": pth, "sha256": pin})
+                        else:
+                            flist.append({"path": spec})
+                    ev["files"] = flist
+                if args.stopcap_receipt:
+                    ev["stopcap_receipt"] = args.stopcap_receipt
+                if args.residual:
+                    ev["residual_check_surface"] = args.residual
+            payload = {
+                "phase": act.upper(),
+                "summary": args.summary,
+                "from": me(),
+                "evidence": ev,
+                "close": bool(args.close),
+            }
+            if args.verdict:
+                payload["verdict"] = args.verdict.upper()
+            res = call("POST", f"/api/oodpfa/{args.cycle_id}/advance", payload)
+            if args.json:
+                print(json.dumps(res, indent=1))
+            else:
+                c = res["cycle"]
+                r = res["receipt"]
+                print(f"{c['id']} -> {r['phase']} [{c['state']}] receipt={r['id']} sha={r['receipt_hash'][:12]} "
+                      f"next={c.get('next_phase') or '-'} blocked={c['launch_blocked']}")
+        elif act == "override":
+            if not args.cycle_id or not args.reason:
+                sys.exit("sb oodpfa override CYCLE_ID --reason '...' (owner-only)")
+            res = call("POST", f"/api/oodpfa/{args.cycle_id}/override", {"reason": args.reason})
+            if args.json:
+                print(json.dumps(res, indent=1))
+            else:
+                c = res["cycle"]
+                r = res["receipt"]
+                print(f"{c['id']} [{c['state']}] receipt={r['id']} sha={r['receipt_hash'][:12]}")
+        elif act == "policy":
+            if not args.project or args.strict is None:
+                sys.exit("sb oodpfa policy --project PROJ --strict on|off (owner-only)")
+            res = call("POST", "/api/oodpfa/policy", {"project": args.project, "require_oodpfa": args.strict == "on"})
+            print(json.dumps(res, indent=1) if args.json else f"oodpfa policy [{res['project']}]: require_oodpfa={res['require_oodpfa']}")
+    elif args.cmd == "subagent-lock":
+        act = args.action
+        if act == "status":
+            res = call("GET", f"/api/subagent-lock?limit={int(args.limit or 15)}")
+            if args.json:
+                print(json.dumps(res, indent=1))
+            else:
+                p = res.get("policy") or {}
+                print(
+                    f"subagent-lock: enabled={p.get('enabled')} shell_lock={p.get('block_shell_cli_spawn')} "
+                    f"nlp_gate={p.get('nlp_gate_enabled')} max_workers={p.get('max_active_workers')} "
+                    f"max_timeout_s={p.get('max_timeout_s')} exempt_agents={p.get('exempt_agents') or []} "
+                    f"exempt_projects={p.get('exempt_projects') or []}"
+                )
+                blks = res.get("recent_blocks") or []
+                for b in blks[-10:]:
+                    print(f"  [{b.get('ts')}] {b.get('agent') or '?'} ({b.get('project') or '?'}) "
+                          f"tool={b.get('tool')} dec={b.get('decision') or '-'} rcpt={b.get('nlp_receipt') or '-'} | "
+                          f"{(b.get('reason') or '')[:110]}")
+        elif act == "classify":
+            if not args.text:
+                sys.exit("sb subagent-lock classify 'candidate prompt' [--role R] [--project P]")
+            payload = {
+                "prompt": args.text, "role": args.role, "project": args.project,
+                "provider": args.provider, "timeout_s": args.timeout, "from": me(),
+            }
+            res = call("POST", "/api/subagent-lock/classify", {k: v for k, v in payload.items() if v is not None})
+            if args.json:
+                print(json.dumps(res, indent=1))
+            else:
+                print(
+                    f"{res['receipt_id']} decision={res['decision']} allow={res['allow']} "
+                    f"timeout_cap={res['capped_timeout_s']}s blind={res['recommended_blind']} "
+                    f"rules={res['matched_rules']} ({res['latency_ms']} ms)"
+                )
+                print(f"  action: {res['recommended_action']}")
+        elif act in ("enable", "disable", "policy"):
+            patch = {}
+            if act == "enable":
+                patch["enabled"] = True
+            elif act == "disable":
+                patch["enabled"] = False
+            if args.max_workers is not None:
+                patch["max_active_workers"] = args.max_workers
+            if args.timeout is not None:
+                patch["max_timeout_s"] = args.timeout
+            if args.nlp_gate is not None:
+                patch["nlp_gate_enabled"] = (args.nlp_gate == "on")
+            if args.shell_lock is not None:
+                patch["block_shell_cli_spawn"] = (args.shell_lock == "on")
+            if args.exempt_agent_add:
+                patch["exempt_agent_add"] = args.exempt_agent_add
+            if args.exempt_agent_rm:
+                patch["exempt_agent_remove"] = args.exempt_agent_rm
+            if args.exempt_project_add:
+                patch["exempt_project_add"] = args.exempt_project_add
+            if args.exempt_project_rm:
+                patch["exempt_project_remove"] = args.exempt_project_rm
+            if not patch:
+                sys.exit("sb subagent-lock policy: pass at least one flag (owner-only)")
+            res = call("POST", "/api/subagent-lock", patch)
+            print(json.dumps(res, indent=1))
+    elif args.cmd == "provider-ban":
+        act = args.action
+        if act == "status":
+            res = call("GET", f"/api/provider-ban?limit={int(args.limit or 15)}")
+            if args.json:
+                print(json.dumps(res, indent=1))
+            else:
+                p = res.get("policy") or {}
+                print(
+                    f"provider-ban: banned={p.get('banned') or []} "
+                    f"shell_cli={p.get('block_shell_cli')} api_host={p.get('block_api_host')}"
+                )
+                if p.get("reason"):
+                    print(f"  reason: {p['reason']}")
+                for b in (res.get("recent_blocks") or [])[-10:]:
+                    print(f"  [{b.get('ts')}] {b.get('agent') or '?'} tool={b.get('tool')} | {(b.get('reason') or '')[:110]}")
+        else:
+            if not args.provider:
+                sys.exit(f"sb provider-ban {act} <provider> (owner-only)")
+            patch = {act: [args.provider]}
+            if args.reason:
+                patch["reason"] = args.reason
+            res = call("POST", "/api/provider-ban", patch)
+            print(json.dumps(res, indent=1))
     elif args.cmd == "status":
         print(json.dumps(call("GET", f"/api/messages/{args.id}"), indent=1))
     return 0

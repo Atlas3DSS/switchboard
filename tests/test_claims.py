@@ -15,7 +15,7 @@ os.environ["SB_STATE"] = os.path.join(TMP, "state")
 os.environ["SB_SYSTEMD_USER_DIR"] = os.path.join(TMP, "units")
 os.environ["SB_HOSTS"] = os.path.join(TMP, "hosts.json")
 os.environ.setdefault("SB_WORKSPACE", os.path.join(TMP, "ws"))
-from switchboard import claims  # noqa: E402
+from switchboard import claims, provider_ban  # noqa: E402
 from switchboard.hub import Hub  # noqa: E402
 from switchboard.store import Store  # noqa: E402
 
@@ -28,6 +28,8 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(dir=TMP)
         self.h = Hub(Store(os.path.join(self.dir, "hub.db")))
+        assert provider_ban.is_banned("claude", self.h.s)
+        provider_ban.set_policy(self.h.s, {"banned": []}, actor="owner")
         self.h.s.upsert_project({"id": "alpha", "name": "Alpha", "match": {"cwd": [self.dir]}})
         for aid, prov in (("gem", "antigravity"), ("opus", "claude")):
             self.h.s.add_agent({"id": aid, "project": "alpha", "title": aid, "provider": prov, "account": "x",

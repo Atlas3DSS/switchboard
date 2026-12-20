@@ -1,17 +1,19 @@
 """Natural idle-agent auto-collapse & scale-to-zero wake-on-message (zero data loss).
 
-Idle agents (including project orchestrators/leads when an entire project has zero active work,
+Idle unpinned agents (and unpinned 'auto' leads when an entire project has zero active work,
 zero running jobs/sweeps, and zero queued messages) collapse cleanly out of the live roster/PTY
-while preserving 100% of on-disk transcripts, memory, notes, and `sb resume` state. When a message,
-`sb send <project>`, or explicit wake targets a collapsed project, Switchboard deterministically
-respawns/resumes the orchestrator on the highest-headroom healthy account from `quota.py`.
+while preserving 100% of on-disk transcripts, memory, notes, and `sb resume` state. Any agent
+with a role toggled ON (lead, architect, illustrator, or explicitly pinned seat) is exempt from
+idle auto-collapse and stays alive regardless of idle time. When a message, `sb send <project>`,
+or explicit wake targets a collapsed project, Switchboard deterministically respawns/resumes the
+orchestrator on the highest-headroom healthy account from `quota.py`.
 
 Default `enabled=False` until explicitly turned ON by the owner (`sb collapse on`).
 """
 import threading
 import time
 
-from . import discovery, handoff, memory, queues, quota, spawner
+from . import discovery, handoff, memory, nodes, provider_ban, queues, quota, spawner
 from .store import epoch, iso_from_epoch, now
 
 SETTING_CFG = "idle_collapse"
@@ -21,7 +23,7 @@ DEFAULTS = {
     "enabled": False,          # stays OFF until owner verifies & enables
     "idle_minutes": 30.0,
     "lead_idle_minutes": 60.0,
-    "pinned": [],              # explicit opt-out agent IDs (leads are NOT auto-exempt)
+    "pinned": [],              # explicit opt-out agent IDs (agents with any role toggled ON are always exempt)
 }
 STALE_DEFAULTS = {
     "enabled": True,           # permanent >7d stale work/queue auto-collapse into cold --all history
@@ -142,26 +144,82 @@ def _project_lead_id(hub, pid):
     return hub.lead_of(pid) if hasattr(hub, "lead_of") else None
 
 
+def pinned_roles(store, pid, aid, *, proj=None, stored_all=None):
+    """Return explicitly toggled-ON project roles for `aid` on `pid` (never 'auto' fallbacks)."""
+    if not pid or not aid:
+        return []
+    p = proj if proj is not None else (store.project(pid) if hasattr(store, "project") else None)
+    if isinstance(stored_all, dict):
+        stored = stored_all.get(pid) or {}
+    else:
+        stored = (store.setting(nodes.SETTING, {}) or {}).get(pid) or {}
+    stored = stored if isinstance(stored, dict) else {}
+    roles = []
+    # Lead toggled ON: matches projects.lead, or nodes[pid]['lead']['agent'] when projects.lead is unset/gone.
+    p_lead = p.get("lead") if p else None
+    p_lead_live = None
+    if p_lead:
+        la = store.agent(p_lead) if hasattr(store, "agent") else None
+        if la and not la.get("gone") and la.get("project") == pid:
+            p_lead_live = p_lead
+    s_lead = stored["lead"].get("agent") if isinstance(stored.get("lead"), dict) else None
+    if aid == p_lead_live or (p_lead_live is None and aid in (p_lead, s_lead)):
+        roles.append("lead")
+    for role in nodes.SEATS:
+        if role == "lead":
+            continue
+        if isinstance(stored.get(role), dict) and stored[role].get("agent") == aid:
+            roles.append(role)
+    if stored.get(nodes.ILLUSTRATOR) == aid:
+        roles.append("illustrator")
+    return roles
+
+
+def role_pinned_agents(hub, project=None):
+    """Return live CLI agents currently exempt from idle collapse because a project role is toggled ON."""
+    stored_all = hub.s.setting(nodes.SETTING, {}) or {}
+    projs = {}
+    out = []
+    for a in hub.s.agents():
+        if a.get("gone") or a.get("provider") not in discovery.AGENT_CLIS or a.get("mode") == "observed":
+            continue
+        aid, pid = a["id"], a.get("project")
+        if not pid or (project and pid != project):
+            continue
+        if pid not in projs:
+            projs[pid] = hub.s.project(pid) if hasattr(hub.s, "project") else None
+        roles = pinned_roles(hub.s, pid, aid, proj=projs[pid], stored_all=stored_all)
+        if roles:
+            out.append({"id": aid, "project": pid, "roles": roles})
+    return out
+
+
 def candidates(hub, *, project=None, now_s=None):
-    """Identify live agents eligible to collapse cleanly (non-leads after idle_minutes; leads too when project idle)."""
+    """Identify live agents eligible to collapse cleanly (role-pinned agents are exempt; unpinned/auto collapse when idle)."""
     now_s = time.time() if now_s is None else float(now_s)
     cfg = config(hub.s)
     pinned = set(cfg["pinned"])
     idle_s = cfg["idle_minutes"] * 60.0
     lead_idle_s = cfg["lead_idle_minutes"] * 60.0
+    stored_all = hub.s.setting(nodes.SETTING, {}) or {}
+    projs = {}
     live = [a for a in hub.s.agents() if not a.get("gone") and a.get("provider") in discovery.AGENT_CLIS]
     leads = {}
     for a in live:
         p = a.get("project")
         if p and p not in leads:
             leads[p] = _project_lead_id(hub, p)
+        if p and p not in projs:
+            projs[p] = hub.s.project(p) if hasattr(hub.s, "project") else None
 
     out = []
     for a in live:
         aid, pid = a["id"], a.get("project")
         if project and pid != project:
             continue
-        if aid in pinned or a.get("role") == "helper" or a.get("ghost"):
+        if aid in pinned or a.get("role") == "helper" or a.get("ghost") or a.get("mode") == "observed":
+            continue
+        if pinned_roles(hub.s, pid, aid, proj=projs.get(pid), stored_all=stored_all):
             continue
         st = hub.t.status(a)["state"] if hasattr(hub, "t") else (a.get("state") or "idle")
         if st == "busy":
@@ -412,8 +470,12 @@ def wake_project_lead(hub, pid, *, agent_id=None, providers=None, governor=None,
                 pool.sort(key=lambda v: v.get("collapsed_at") or "", reverse=True)
                 snap = pool[0]
 
-    provs = quota.parse_providers(providers=providers) or (
-        (snap["provider"],) if snap and snap.get("provider") in quota.POOL_PROVIDERS else quota.POOL_PROVIDERS
+    if providers is not None:
+        provider_ban.check_providers(providers, hub, action="sb collapse wake")
+    snap_prov = snap.get("provider") if snap else None
+    allowed_pool = provider_ban.filter_allowed(quota.POOL_PROVIDERS, hub)
+    provs = quota.parse_providers(providers=providers, hub=hub, reject_banned=True, action="sb collapse wake") or (
+        (snap_prov,) if snap_prov and snap_prov in allowed_pool else allowed_pool
     )
     lres = gov.lease(
         hub, providers=provs, count=1, ttl_s=120, holder=f"wake:{pid or agent_id}",
@@ -462,6 +524,7 @@ def status(hub, project=None):
     return {
         "config": config(hub.s),
         "stale_queue": stale_config(hub.s),
+        "role_pinned": role_pinned_agents(hub, project=project),
         "candidates": candidates(hub, project=project),
         "collapsed": [v for v in archived(hub.s).values() if not project or v.get("project") == project],
     }

@@ -1,4 +1,4 @@
-"""Temporary helpers: an agent may hand one narrow, independent task to a smaller model
+"""Temporary helpers (owner rule, 2026-11-01): an agent may hand one narrow, independent task to a smaller model
 beside it, with a deadline, and get the result back. Not a fork: the helper starts fresh on the parent's project,
 folder and account and pulls context with `sb context` if it needs it. At most two per parent; helpers cannot start
 helpers. When the helper answers, or when its deadline passes (one "time's up, report what you have" message, then a
@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 
-from . import claims, ledger
+from . import claims, ledger, provider_ban
 from .store import STATE, epoch, iso_from_epoch, now
 
 MAX_PER_PARENT = 2
@@ -74,6 +74,7 @@ def start(hub, b):
     parent = s.agent(b.get("from") or "")
     if not parent or parent["gone"]:
         raise ValueError("helpers are started by an agent (sb helper inside its terminal)")
+    provider_ban.check_provider(parent["provider"], hub, model=b.get("model"), action="sb helper")
     if parent.get("role") == "helper":
         raise PermissionError("a helper cannot start helpers")
     task = (b.get("task") or "").strip()
@@ -242,10 +243,10 @@ def finish(hub, h, how, reply):
                     f"[UNVERIFIED HELPER PROPOSAL — not committed to Verified Ledger] "
                     f"Result kept in {path}\n\n{clip or '(no reply)'}")
 
-    s.enqueue(h["parent"], body, frm=hid, idem=f"helper-result:{hid}", is_reply=True)
+    s.enqueue(h["parent"], body, frm=hid, idem=f"helper-result:{hid}", is_reply=True)  # idem: told once, even if this runs again
     s.x("UPDATE helpers SET state='retiring', result=?, outcome=?, finished_at=? WHERE id=?", (path, how, now(), hid))
     s.event(h["parent"], "system", f"helper {hid} {how}; result in {path}")
-    s.set_agent(hid, paused=1)
+    s.set_agent(hid, paused=1)  # nothing more is typed into it
     retire(hub, s.one("SELECT * FROM helpers WHERE id=?", (hid,)))
 
 

@@ -187,10 +187,9 @@ class WorkboardTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             jobs.submit(self.h, {"name": "x", "argv": ["true"], "mem_mib": 128, "hours": 1, "cwd": "/tmp",
                                  "agent": "a1", "gpu_uuid": "GPU-DOC"})
-        j = jobs.submit(self.h, {"name": "gpu-absent", "argv": ["sleep", "60"], "gpu_mib": 2048, "mem_mib": 128,
+        with self.assertRaisesRegex(ValueError, "statically infeasible.*GPU-ELSEWHERE"):
+            jobs.submit(self.h, {"name": "gpu-absent", "argv": ["sleep", "60"], "gpu_mib": 2048, "mem_mib": 128,
                                  "hours": 1, "cwd": "/tmp", "agent": "a1", "gpu_uuid": "GPU-ELSEWHERE"})
-        self.assertEqual(j["state"], "queued")
-        self.assertIn("no card GPU-ELSEWHERE", j["reason"])
 
     def test_board_refusal_queues_and_retries_without_resubmitting(self):
         os.environ["FAKE_WB_DENY"] = "card lacks room"
@@ -299,8 +298,10 @@ class CpuRunTests(unittest.TestCase):
             subprocess.run(["systemctl", "--user", "reset-failed", r["unit"]], capture_output=True)
 
     def test_advice_pins_cpus(self):
+        from unittest import mock
         os.environ["FAKE_CPU_HOST"], os.environ["FAKE_CPU_CPUS"] = "homebox", "0,1"
-        j = jobs.submit(self.h, {"name": "cpu-pin", "argv": ["sleep", "60"], "mem_mib": 128, "hours": 1, "cwd": "/tmp"})
+        with mock.patch.object(jobs, "pinned_cpus", return_value=set()):
+            j = jobs.submit(self.h, {"name": "cpu-pin", "argv": ["sleep", "60"], "mem_mib": 128, "hours": 1, "cwd": "/tmp"})
         self.assertEqual(j["state"], "running", j["reason"])
         self.assertEqual(j["placer"], "cpu-run")
         self.assertEqual(j["cpus"], [0, 1])

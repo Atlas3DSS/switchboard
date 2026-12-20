@@ -177,14 +177,18 @@ class ExhaustedUnitTests(unittest.TestCase):
             self.assertIsNotNone(c_ex)
             self.assertEqual(c_ex["kind"], "out_of_tokens")
 
-            # When ag2 is ALSO >= 95% (97%), ag1 has no fallback -> out_of_tokens, while ag2 (97% < 100%) stays healthy
+            # Under graceful drain-to-zero (default at=100), ag2 at 97% (3% left) still serves as fallback for ag1!
+            use_drain = dict(use_room, ag2={"read_at": read_at, "stale": False, "error": None,
+                                            "limits": [{"key": "weekly", "label": "Weekly", "used": 97, "resets": future}]})
+            self.assertIsNone(exhausted.account_exhaustion(self.store, ag_agent, use=use_drain, now=now_s))
+            ag2_agent = {"id": "a2", "provider": "antigravity", "account": "ag2", "model": "gemini-4-neon-high"}
+            self.assertIsNone(exhausted.account_exhaustion(self.store, ag2_agent, use=use_drain, now=now_s))
+            # Only when ag2 ALSO hits 100% does ag1 have no fallback -> out_of_tokens
             use_full = dict(use_room, ag2={"read_at": read_at, "stale": False, "error": None,
-                                           "limits": [{"key": "weekly", "label": "Weekly", "used": 97, "resets": future}]})
+                                           "limits": [{"key": "weekly", "label": "Weekly", "used": 100, "resets": future}]})
             a1_ex = exhausted.account_exhaustion(self.store, ag_agent, use=use_full, now=now_s)
             self.assertIsNotNone(a1_ex)
             self.assertEqual(a1_ex["kind"], "out_of_tokens")
-            ag2_agent = {"id": "a2", "provider": "antigravity", "account": "ag2", "model": "gemini-4-neon-high"}
-            self.assertIsNone(exhausted.account_exhaustion(self.store, ag2_agent, use=use_full, now=now_s))
 
     def test_handoff_limit_hit_catches_individual_quota_reached(self):
         h = Hub(self.store)
@@ -230,13 +234,16 @@ class ExhaustedHubFlowTests(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="sbexh-hub-")
         self.store = Store(os.path.join(self.tmp, "hub.db"))
         self.hub = Hub(self.store)
+        from switchboard import provider_ban
+        assert provider_ban.is_banned("claude", self.store)
+        provider_ban.set_policy(self.store, {"banned": []}, actor="owner")
         exhausted._tx_cache.clear()
         self.store.upsert_project({"id": "demo", "name": "Demo"})
         self.store.add_agent({"id": "sender", "project": "demo", "title": "Sender",
                               "provider": "claude", "account": "atlas", "model": "claude-opus-5-5", "mode": "terminal"})
         self.store.add_agent({"id": "healthy", "project": "demo", "title": "Healthy",
                               "provider": "claude", "account": "atlas", "model": "claude-fable-5-2", "mode": "terminal"})
-        self.store.add_agent({"id": "dead-codex", "project": "demo", "title": "Platonica",
+        self.store.add_agent({"id": "dead-codex", "project": "demo", "title": "Worker-C",
                               "provider": "codex", "account": "oai", "model": "gpt-6.2-astra", "mode": "terminal"})
         self.store.add_agent({"id": "full-claude", "project": "demo", "title": "Persona",
                               "provider": "claude", "account": "atlas", "model": "claude-fable-5-2",

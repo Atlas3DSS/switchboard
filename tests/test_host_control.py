@@ -223,7 +223,7 @@ class ZeroTrustCommitGateTests(unittest.TestCase):
         self.hub.s.x("INSERT INTO helpers(id,parent,task,model,deadline,state,created_at) VALUES(?,?,?,?,?,?,?)",
                      (hid1, "lead-a", "produce ok.txt", "claude-sonnet-5-5", now(), "running", now()))
         helpers.finish(self.hub, self.hub.s.one("SELECT * FROM helpers WHERE id=?", (hid1,)), "done", "all set!")
-        msg1 = self.hub.s.one("SELECT body FROM messages WHERE idem=?", (f"helper-result:{hid1}",))["body"]
+        msg1 = self.hub.s.one("SELECT body FROM messages WHERE client_idem=? OR idem=?", (f"helper-result:{hid1}", f"helper-result:{hid1}"))["body"]
         self.assertIn("[VERIFIED COMMIT vl-", msg1)
 
         # Case B: helper with failing verify_spec is rejected and isolated
@@ -237,7 +237,7 @@ class ZeroTrustCommitGateTests(unittest.TestCase):
         self.hub.s.x("INSERT INTO helpers(id,parent,task,model,deadline,state,created_at) VALUES(?,?,?,?,?,?,?)",
                      (hid2, "lead-a", "produce nope.txt", "claude-sonnet-5-5", now(), "running", now()))
         helpers.finish(self.hub, self.hub.s.one("SELECT * FROM helpers WHERE id=?", (hid2,)), "done", "fabricated!")
-        msg2 = self.hub.s.one("SELECT body FROM messages WHERE idem=?", (f"helper-result:{hid2}",))["body"]
+        msg2 = self.hub.s.one("SELECT body FROM messages WHERE client_idem=? OR idem=?", (f"helper-result:{hid2}", f"helper-result:{hid2}"))["body"]
         self.assertIn("[COMMIT GATE REJECTED rej-", msg2)
 
         # Case C: helper with no verify_spec and no vl-* receipt is clearly marked unverified proposal
@@ -251,7 +251,7 @@ class ZeroTrustCommitGateTests(unittest.TestCase):
         self.hub.s.x("INSERT INTO helpers(id,parent,task,model,deadline,state,created_at) VALUES(?,?,?,?,?,?,?)",
                      (hid3, "lead-a", "investigate", "claude-sonnet-5-5", now(), "running", now()))
         helpers.finish(self.hub, self.hub.s.one("SELECT * FROM helpers WHERE id=?", (hid3,)), "done", "looks good")
-        msg3 = self.hub.s.one("SELECT body FROM messages WHERE idem=?", (f"helper-result:{hid3}",))["body"]
+        msg3 = self.hub.s.one("SELECT body FROM messages WHERE client_idem=? OR idem=?", (f"helper-result:{hid3}", f"helper-result:{hid3}"))["body"]
         self.assertIn("[UNVERIFIED HELPER PROPOSAL", msg3)
 
     def test_rewind_revokes_entries_without_breaking_chain(self):
@@ -460,7 +460,11 @@ class BarrierAndHttpIntegrationTests(unittest.TestCase):
             self.base + path,
             data=data,
             method=method,
-            headers={"Content-Type": "application/json", "Host": f"127.0.0.1:{self.port}"},
+            headers={
+                "Content-Type": "application/json",
+                "Host": f"127.0.0.1:{self.port}",
+                barrier.OWNER_TOKEN_HEADER: self.hub.owner_token,
+            },
         )
         with urllib.request.urlopen(req, timeout=10) as resp:
             return resp.status, json.loads(resp.read().decode())

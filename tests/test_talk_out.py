@@ -26,6 +26,9 @@ def tearDownModule():
 class TalkOutTests(unittest.TestCase):
     def setUp(self):
         self.h = h = Hub(Store(os.path.join(tempfile.mkdtemp(dir=TMP), "hub.db")))
+        from switchboard import provider_ban
+        assert provider_ban.is_banned("claude", h.s)
+        provider_ban.set_policy(h.s, {"banned": []}, actor="owner")
         for pid in ("alpha", "beta"):
             h.s.upsert_project({"id": pid, "name": pid})
         for aid, pid, model in (("a1", "alpha", "claude-fable-5-2"), ("b-lead", "beta", "claude-opus-5-5"),

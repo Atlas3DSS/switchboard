@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Switchboard PreToolUse guard (pure stdlib, <2 ms fast path).
+
+Supports both Antigravity (`agy` hooks.json) and Claude Code (`settings.json` PreToolUse) stdin/stdout
+contracts. Enforces three fail-closed host guards before tool execution:
+1. `provider_ban`: blocks direct shell execution of banned provider CLIs (default: `claude`) and API hosts.
+2. `subagent_guard`: blocks ad-hoc internal subagent/workflow/swarm tools and direct CLI spawns (`agy -p`,
+   `claude -p`, `codex exec`), routing worker spawns strictly through Switchboard (`sb spawn`, `sb sweep`).
+3. `write_guard`: enforces the lead-only outside-write invariant (`INV-LEAD-OUTSIDE-WRITE`) so non-lead
+   agents cannot mutate files outside their project folders.
+"""
+import json
+import os
+import sys
+import time
+
+LOG_PATH = os.path.join(
+    os.path.expanduser(os.environ.get("SB_STATE", "~/.local/state/switchboard")),
+    "pretool-guard.jsonl",
+)
+
+
+def _log_block(agent, tool_name, reason, snippet):
+    try:
+        os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+        rec = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "agent": agent or os.environ.get("SB_AGENT") or None,
+            "tool": tool_name,
+            "snippet": (snippet or "")[:240],
+            "reason": reason[:220],
+        }
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+    except OSError:
+        pass
+
+
+def main():
+    raw = sys.stdin.read()
+    if not raw.strip():
+        print("{}")
+        return 0
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        print("{}")
+        return 0
+
+    is_agy = "toolCall" in payload or "hookEventName" in payload
+    if is_agy:
+        tc = payload.get("toolCall") or {}
+        tool_name = tc.get("name") or ""
+        args = tc.get("args") or {}
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                args = {}
+        cwd = payload.get("cwd") or ""
+    else:
+        tool_name = payload.get("tool_name") or ""
+        args = payload.get("tool_input") or {}
+        cwd = payload.get("cwd") or ""
+
+    repo_root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+
+    reason = None
+    for mod_name in ("provider_ban", "subagent_guard", "write_guard"):
+        try:
+            mod = __import__(f"switchboard.{mod_name}", fromlist=["check_tool"])
+            reason = mod.check_tool(tool_name, args, cwd=cwd)
+        except Exception:
+            reason = None
+        if reason:
+            break
+
+    if reason:
+        snippet = ""
+        if isinstance(args, dict):
+            snippet = str(
+                args.get("CommandLine") or args.get("command") or args.get("Path") or args.get("file_path") or ""
+            )
+        _log_block(os.environ.get("SB_AGENT"), tool_name, reason, snippet)
+        if is_agy:
+            print(json.dumps({"decision": "deny", "reason": reason}))
+        else:
+            print(json.dumps({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": reason,
+                }
+            }))
+        return 0
+
+    if is_agy:
+        print(json.dumps({"decision": "allow"}))
+    else:
+        print("{}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

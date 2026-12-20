@@ -155,6 +155,9 @@ class IngineOmniTests(unittest.TestCase):
         self.proj_dir = os.path.join(self.dir, "proj_alpha")
         os.makedirs(self.proj_dir, exist_ok=True)
         self.hub = Hub(Store(os.path.join(self.dir, "hub.db")))
+        from switchboard import provider_ban
+        assert provider_ban.is_banned("claude", self.hub.s)
+        provider_ban.set_policy(self.hub.s, {"banned": []}, actor="owner")
         self.hub.s.upsert_project({"id": "switchboard", "name": "Switchboard", "cwd": self.proj_dir, "lead": "sb-lead"})
         self.hub.s.add_agent({"id": "sb-lead", "project": "switchboard", "title": "SB Lead", "provider": "claude",
                               "account": "one", "mode": "terminal", "session_id": None, "cwd": self.proj_dir, "state": "idle"})

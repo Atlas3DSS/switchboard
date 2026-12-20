@@ -179,7 +179,11 @@ class CreditsUnitTests(unittest.TestCase):
             self.assertEqual(ex["source"], "screen_quota")
 
     def test_per_agent_use_credits_toggle_and_launch_argv(self):
-        from switchboard import barrier, hub as hubmod, terminals
+        from switchboard import barrier, handoff, hub as hubmod, terminals
+        now_s = time.time()
+        future = iso_from_epoch(now_s + 3600)
+        past = iso_from_epoch(now_s - 60)
+        read_at = iso_from_epoch(now_s)
         h = hubmod.Hub(self.store)
         self.store.upsert_project({"id": "demo", "name": "Demo"})
         self.store.add_agent({
@@ -188,25 +192,95 @@ class CreditsUnitTests(unittest.TestCase):
             "mode": "terminal", "cwd": self.tmp,
         })
         self.store.add_agent({
-            "id": "cl", "project": "demo", "title": "Cl", "provider": "claude",
-            "account": "atlas", "model": "claude-opus-5-5", "mode": "terminal", "cwd": self.tmp,
+            "id": "cl", "project": "demo", "title": "Cl", "provider": "codex",
+            "account": "chatgpt", "model": "gpt-6.3-astra", "mode": "terminal", "cwd": self.tmp,
         })
         # Route must be owner-only (not in AGENT_ROUTES)
         self.assertFalse(barrier.agent_may("POST", "/api/agents/ink/credits", "demo"))
-        # Default OFF -> launch_argv passes useG1Credits: false
-        a0 = self.store.agent("ink")
-        self.assertFalse(a0["use_credits"])
-        argv0 = terminals.launch_argv(a0)
-        s0 = json.loads(argv0[argv0.index("--settings") + 1])
-        self.assertIs(s0["useG1Credits"], False)
+        accts = [
+            {"name": "antigravity-a", "kind": "antigravity"},
+            {"name": "antigravity-b", "kind": "antigravity"},
+            {"name": "antigravity-parked", "kind": "antigravity"},
+        ]
+        use_all_out = {
+            "antigravity-a": {
+                "read_at": read_at, "stale": False, "error": None,
+                "limits": [{"key": "weekly", "label": "Weekly", "used": 100, "resets": future}],
+                "credits": {"remaining": 2500, "read_at": read_at, "read_at_epoch": now_s},
+            },
+            "antigravity-b": {
+                "read_at": read_at, "stale": False, "error": None,
+                "limits": [{"key": "weekly", "label": "Weekly", "used": 100, "resets": future}],
+                "credits": {"remaining": 0, "read_at": read_at, "read_at_epoch": now_s},
+            },
+            "antigravity-parked": {
+                "read_at": read_at, "stale": False, "error": None,
+                "limits": [{"key": "weekly", "label": "Weekly", "used": 20, "resets": future}],
+            },
+        }
+        use_tiny_room = {
+            **use_all_out,
+            "antigravity-b": {
+                "read_at": read_at, "stale": False, "error": None,
+                "limits": [{"key": "weekly", "label": "Weekly", "used": 99.9, "resets": future}],
+                "credits": {"remaining": 0, "read_at": read_at, "read_at_epoch": now_s},
+            },
+        }
+        use_expired_reset = {
+            **use_all_out,
+            "antigravity-b": {
+                "read_at": read_at, "stale": False, "error": None,
+                "limits": [{"key": "weekly", "label": "Weekly", "used": 100, "resets": past}],
+                "credits": {"remaining": 0, "read_at": read_at, "read_at_epoch": now_s},
+            },
+        }
+        self.store.set_setting("handoff", {**handoff.DEFAULTS, "parked": ["antigravity-parked"]})
+        with mock.patch.object(discovery, "accounts", return_value=accts):
+            a0 = self.store.agent("ink")
+            self.assertFalse(a0["use_credits"])
+            argv0 = terminals.launch_argv(a0, store=self.store, use=use_all_out)
+            s0 = json.loads(argv0[argv0.index("--settings") + 1])
+            self.assertIs(s0["useG1Credits"], False)
 
-        # Toggle ON -> persisted + launch_argv passes useG1Credits: true
-        res = h.set_use_credits("ink", True)
-        self.assertTrue(res["use_credits"])
-        self.assertTrue(res["agent"]["use_credits"])
-        argv1 = terminals.launch_argv(self.store.agent("ink"))
-        s1 = json.loads(argv1[argv1.index("--settings") + 1])
-        self.assertIs(s1["useG1Credits"], True)
+            h.handoff.set_usage(use_tiny_room)
+            res_armed = h.set_use_credits("ink", True)
+            self.assertTrue(res_armed["use_credits"])
+            self.assertFalse(res_armed["use_credits_effective"])
+            self.assertIn("antigravity-b", res_armed["use_credits_reason"])
+            argv_gated = terminals.launch_argv(self.store.agent("ink"), store=self.store, use=use_tiny_room)
+            s_gated = json.loads(argv_gated[argv_gated.index("--settings") + 1])
+            self.assertIs(s_gated["useG1Credits"], False)
+            argv_no_use = terminals.launch_argv(self.store.agent("ink"))
+            self.assertIs(json.loads(argv_no_use[argv_no_use.index("--settings") + 1])["useG1Credits"], False)
+            eff_exp, why_exp = handoff.extra_usage_effective(self.store, self.store.agent("ink"), use=use_expired_reset, now=now_s)
+            self.assertFalse(eff_exp)
+            self.assertIn("antigravity-b", why_exp)
+            self.store.set_setting("handoff", {**handoff.DEFAULTS, "enabled": False, "parked": ["antigravity-parked"]})
+            ex_gated = exhausted.account_exhaustion(self.store, self.store.agent("ink"), use=use_tiny_room, now=now_s)
+            self.assertIsNotNone(ex_gated)
+            self.assertIn("extra usage gated", ex_gated["reason"])
+            self.store.set_setting("handoff", {**handoff.DEFAULTS, "enabled": True, "parked": ["antigravity-parked"]})
+
+            h.handoff.set_usage(use_all_out)
+            res = h.set_use_credits("ink", True)
+            self.assertTrue(res["use_credits"])
+            self.assertTrue(res["use_credits_effective"])
+            self.assertEqual(res["use_credits_reason"], "all_base_exhausted")
+            argv1 = terminals.launch_argv(self.store.agent("ink"), store=self.store, use=use_all_out)
+            s1 = json.loads(argv1[argv1.index("--settings") + 1])
+            self.assertIs(s1["useG1Credits"], True)
+
+            use_reserve_room = {
+                **use_all_out,
+                "antigravity-a": {
+                    "read_at": read_at, "stale": False, "error": None,
+                    "limits": [{"key": "weekly", "label": "Weekly", "used": 95, "resets": future}],
+                    "credits": {"remaining": 2500, "read_at": read_at, "read_at_epoch": now_s},
+                },
+            }
+            eff_res, why_res = handoff.extra_usage_effective(self.store, self.store.agent("ink"), use=use_reserve_room, now=now_s)
+            self.assertFalse(eff_res)
+            self.assertIn("antigravity-a", why_res)
 
         # Non-Antigravity agent is refused
         with self.assertRaises(ValueError):

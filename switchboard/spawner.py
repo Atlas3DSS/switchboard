@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 
-from . import collar, discovery, nodes, quota, terminals
+from . import collar, discovery, nodes, provider_ban, quota, terminals
 from .store import STATE, now
 
 RATE_LIMIT_RX = re.compile(
@@ -42,13 +42,173 @@ SPILLABLE_REFUSAL_RX = re.compile(
 AUTH_QUARANTINE_S = 1800  # 30m quarantine on expired OAuth/auth so spawns & sweeps spill cleanly to healthy accounts
 DEFAULT_MODELS = {
     "antigravity": "gemini-4-neon-high",
-    "codex": "gpt-6.2-astra",
-    "claude": "sonnet",
+    "codex": "gpt-6.3-astra",
 }
+SEMANTIC_FAILURE_STATUSES = frozenset({
+    "LOGIC_BREAK", "FAILED", "ERROR", "BLOCKED", "REFUSED", "AUTH_BLOCK", "PARTIAL",
+})
+_JSON_FENCE_RX = re.compile(r"```(?:json)?\s*\r?\n(.*?)```", re.I | re.S)
+_HEADLESS_SB_CMD_RX = re.compile(
+    r"\bsb\s+(?:queue(?:\s+(?:add|claim|start|done|fail|retry|set|release|pause|resume|cancel))?|run\b)",
+    re.I,
+)
+_HEADLESS_SB_NEG_RX = re.compile(
+    r"\b(?:do\s+not|don't|dont|never|cannot|can't|cant|without|avoid|no)\s+(?:\w+\s+){0,3}sb\s+(?:queue|run)\b",
+    re.I,
+)
 
 
-def resolve_cli_bin(provider):
-    """Resolve the real executable path for a provider CLI (`agy`, `codex`, `claude`)."""
+def extract_structured_json(text):
+    """Extract a top-level JSON object from CLI stdout (unwrapping optional markdown ```json fences)."""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    # 1. Direct JSON object
+    if raw.startswith("{"):
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            pass
+    # 2. Markdown fenced JSON blocks (prefer last valid JSON dict block)
+    fenced = _JSON_FENCE_RX.findall(raw)
+    for block in reversed(fenced):
+        cand = block.strip()
+        if not cand.startswith("{"):
+            continue
+        try:
+            obj = json.loads(cand)
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            continue
+    # 3. Trailing raw JSON object embedded after prose (scan last top-level '{' -> '}')
+    end_idx = raw.rfind("}")
+    if end_idx > 0:
+        dec = json.JSONDecoder()
+        pos = 0
+        last_obj = None
+        while True:
+            start_idx = raw.find("{", pos, end_idx)
+            if start_idx < 0:
+                break
+            try:
+                obj, _ = dec.raw_decode(raw, start_idx)
+                if isinstance(obj, dict):
+                    last_obj = obj
+            except ValueError:
+                pass
+            pos = start_idx + 1
+        if last_obj is not None:
+            return last_obj
+    return None
+
+
+def _is_truthy_break(val):
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return bool(val.strip())
+    if isinstance(val, (list, dict)):
+        return len(val) > 0
+    return bool(val)
+
+
+def inspect_semantic_output(text):
+    """Distinguish transport exit_code==0 from semantic failure reported in structured JSON output.
+
+    Returns {ok, status, semantic_status, error, parsed}. Fails closed (ok=False) whenever structured JSON
+    output reports top-level status in SEMANTIC_FAILURE_STATUSES, ok is False, or non-empty hard_logic_break.
+    """
+    parsed = extract_structured_json(text)
+    if isinstance(parsed, dict):
+        raw_status = parsed.get("status")
+        norm_status = raw_status.strip().upper() if isinstance(raw_status, str) else ""
+        status_fail = norm_status in SEMANTIC_FAILURE_STATUSES
+        hlb = parsed.get("hard_logic_break")
+        has_hlb = _is_truthy_break(hlb)
+        ok_false = parsed.get("ok") is False
+        if status_fail or has_hlb or ok_false:
+            if status_fail:
+                sem_st = norm_status.lower()
+            elif has_hlb:
+                sem_st = "logic_break"
+            else:
+                sem_st = "failed"
+            reason = ""
+            for k in ("hard_logic_break", "error", "reason", "message"):
+                v = parsed.get(k)
+                if isinstance(v, str) and v.strip():
+                    reason = v.strip()
+                    break
+                if isinstance(v, (list, dict)) and v:
+                    reason = json.dumps(v, ensure_ascii=False)[:300]
+                    break
+            if not reason:
+                reason = f"semantic failure in structured output (status={raw_status!r}, ok={parsed.get('ok')!r})"
+            return {
+                "ok": False,
+                "status": sem_st,
+                "semantic_status": norm_status or sem_st.upper(),
+                "error": _clip_error(reason, 400),
+                "parsed": parsed,
+            }
+        return {
+            "ok": True,
+            "status": "done",
+            "semantic_status": norm_status or None,
+            "error": None,
+            "parsed": parsed,
+        }
+    return {"ok": True, "status": "done", "semantic_status": None, "error": None, "parsed": None}
+
+
+def detect_headless_sb_mismatch(prompt):
+    """Detect prompts instructing headless workers (which have SB_AGENT stripped) to run `sb queue` or `sb run`."""
+    found = []
+    seen = set()
+    for line in str(prompt or "").splitlines():
+        if _HEADLESS_SB_NEG_RX.search(line):
+            continue
+        for m in _HEADLESS_SB_CMD_RX.finditer(line):
+            cmd = " ".join(m.group(0).lower().split()[:2])
+            if cmd not in seen:
+                seen.add(cmd)
+                found.append(cmd)
+    return found
+
+
+def _check_headless_sb_guard(hub, tasks_info, *, actor="owner", allow_headless_sb_commands=False):
+    """Warn/refuse when headless spawn/sweep prompts ask workers to run `sb queue`/`sb run` without hub identity."""
+    hits = []
+    for tid, ptxt in tasks_info:
+        cmds = detect_headless_sb_mismatch(ptxt)
+        if cmds:
+            hits.append((tid, cmds))
+    if not hits:
+        return []
+    sample = ", ".join(f"{tid} ({'/'.join(cmds)})" for tid, cmds in hits[:5])
+    more = f" (+{len(hits) - 5} more)" if len(hits) > 5 else ""
+    msg = (
+        f"Headless spawner workers have no Switchboard agent identity (SB_AGENT is unset) and will fail with "
+        f"SB_IDENTITY_REFUSED when calling sb queue/sb run: {sample}{more}. "
+        f"Submit compute via the project lead's sb run/sb queue or spawn an interactive agent pane "
+        f"(or pass allow_headless_sb_commands=true only for read-only/doc tasks)."
+    )
+    if hub is not None and getattr(hub, "s", None) is not None:
+        try:
+            hub.s.event(actor or "owner", "system", f"headless sb-identity guard: {msg[:300]}")
+        except Exception:
+            pass
+    if not allow_headless_sb_commands:
+        raise ValueError(msg)
+    return [msg]
+
+
+def resolve_cli_bin(provider, *, hub=None):
+    """Resolve the real executable path for a non-banned provider CLI (`agy`, `codex`)."""
+    provider_ban.check_provider(provider, hub, action="spawner.resolve_cli_bin")
     name = terminals.cli_bin(provider)
     hit = shutil.which(name)
     if hit:
@@ -90,7 +250,8 @@ def receipt_path_for(out_path):
 
 
 def valid_checkpoint(out_path):
-    """Return existing receipt dict if `out_path` and its verified receipt already exist with matching sha256."""
+    """Return existing receipt dict if `out_path` and its verified receipt already exist with matching sha256
+    AND the output payload itself does not report a semantic failure (LOGIC_BREAK/FAILED/etc.)."""
     if not out_path:
         return None
     full = os.path.abspath(os.path.expanduser(out_path))
@@ -98,12 +259,18 @@ def valid_checkpoint(out_path):
     if not (os.path.isfile(full) and os.path.isfile(rp)):
         return None
     try:
-        raw = open(full, "rb").read()
+        with open(full, "rb") as f:
+            raw = f.read()
         if not raw:
             return None
-        rec = json.loads(open(rp, "r", encoding="utf-8").read())
-        if rec.get("ok") and rec.get("out_sha256") == hashlib.sha256(raw).hexdigest():
-            return rec
+        with open(rp, "r", encoding="utf-8") as f:
+            rec = json.load(f)
+        if not (rec.get("ok") and rec.get("out_sha256") == hashlib.sha256(raw).hexdigest()):
+            return None
+        sem = inspect_semantic_output(raw.decode("utf-8", errors="replace"))
+        if not sem["ok"]:
+            return None
+        return rec
     except (OSError, ValueError):
         return None
     return None
@@ -157,17 +324,19 @@ def _extract_agy_stream_json(out_txt, err_txt):
     return out_txt, err_txt, None
 
 
-def _exec_cli_task(provider, account, prompt, *, cwd=None, model=None, timeout_s=600, cancel_ev=None):
+def _exec_cli_task(provider, account, prompt, *, cwd=None, model=None, timeout_s=600, cancel_ev=None, hub=None):
     """Run one real headless provider CLI subprocess in its own process group, cleanly reaped on exit/timeout/cancel.
     Returns (exit_code, stdout_text, stderr_text)."""
+    provider_ban.check_provider(provider, hub, model=model, action="spawner._exec_cli_task")
     env = discovery.account_env(account, provider)
     for k in list(env):
         if k.startswith(("TMUX", "CLAUDE_CODE_", "CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT")):
             env.pop(k, None)
     for k in ("SB_AGENT", "SB_TURN", "SB_HOP"):
         env.pop(k, None)
-    env.update(getattr(terminals, "AGENT_THREAD_DEFAULTS", {}))
-    env.setdefault("SB_HUB", terminals.hub_url() if hasattr(terminals, "hub_url") else os.environ.get("SB_HUB", "http://127.0.0.1:8802"))
+    env["SB_SUBAGENT_LOCK"] = "1"
+    env.update(terminals.AGENT_THREAD_DEFAULTS)
+    env.setdefault("SB_HUB", terminals.hub_url())
     work_dir = cwd if (cwd and os.path.isdir(cwd)) else tempfile.gettempdir()
     codex_out_file = None
     stdin_text = None
@@ -207,7 +376,8 @@ def _exec_cli_task(provider, account, prompt, *, cwd=None, model=None, timeout_s
             argv.append("-")
             stdin_text = prompt
         elif provider == "claude":
-            exe = resolve_cli_bin("claude")
+            provider_ban.check_provider("claude", hub, model=model, action="spawner._exec_cli_task")
+            exe = resolve_cli_bin("claude", hub=hub)
             argv = [exe, "-p", "--dangerously-skip-permissions", "--output-format", "text"]
             if model:
                 argv += ["--model", model]
@@ -313,6 +483,14 @@ def run_ephemeral_task(hub, task, *, governor=None, runner_fn=None, cancel_ev=No
     gov = governor or quota.GOVERNOR
     exec_fn = runner_fn or _exec_cli_task
     tid = str(task.get("id") or f"task-{uuid.uuid4().hex[:8]}")
+    provider_ban.check_providers(
+        task.get("providers") or default_providers,
+        hub,
+        provider=task.get("provider"),
+        model=task.get("model") or default_model,
+        models=task.get("models") or default_models,
+        action=f"ephemeral task {tid}",
+    )
     out_path = task.get("out")
     if out_path:
         prev = valid_checkpoint(out_path)
@@ -325,7 +503,11 @@ def run_ephemeral_task(hub, task, *, governor=None, runner_fn=None, cancel_ev=No
     if not prompt or not str(prompt).strip():
         raise ValueError(f"task {tid}: prompt or prompt_file is required")
 
-    provs = quota.parse_providers(providers=task.get("providers") or default_providers)
+    provs = quota.parse_providers(
+        providers=task.get("providers") or default_providers,
+        provider=task.get("provider"),
+        hub=hub, reject_banned=True, action=f"ephemeral task {tid}",
+    )
     cwd = task.get("cwd") or default_cwd
     timeout_s = int(task.get("timeout_s") or default_timeout_s or 600)
     retries = max(1, min(int(max_retries or 4), 10))
@@ -417,14 +599,18 @@ def run_ephemeral_task(hub, task, *, governor=None, runner_fn=None, cancel_ev=No
                 written_path = None
                 if out_path:
                     written_path = _atomic_write_bytes(out_path, data)
+                sem = inspect_semantic_output(stdout_txt)
                 rec = {
-                    "sweep_id": sweep_id, "task_id": tid, "ok": True, "status": "done",
+                    "sweep_id": sweep_id, "task_id": tid,
+                    "ok": bool(sem["ok"]),
+                    "status": sem["status"],
+                    "semantic_status": sem["semantic_status"],
                     "account": chosen_acct, "provider": chosen_prov, "model": chosen_model,
                     "exit_code": 0, "out_path": written_path, "out_sha256": sha, "bytes": len(data),
                     "duration_s": round(time.monotonic() - t0, 2), "attempts": attempts,
                     "rate_limited_accounts": rate_limited, "auth_failed_accounts": auth_failed,
                     "refused_providers": refused_providers,
-                    "error": None, "ts": now(),
+                    "error": sem["error"], "ts": now(),
                 }
                 if written_path:
                     _atomic_write_bytes(receipt_path_for(written_path), json.dumps(rec, indent=2).encode("utf-8"))
@@ -458,20 +644,44 @@ def spawn_agent(hub, b, *, actor="owner", governor=None, runner_fn=None,
     - launches a real Switchboard-managed interactive agent pane (default), or
     - runs an ephemeral headless process writing atomic output + receipt (when `out` is specified)."""
     gov = governor or quota.GOVERNOR
+    provider_ban.check_providers(
+        b.get("providers"),
+        hub,
+        provider=b.get("provider"),
+        model=b.get("model"),
+        models=b.get("models"),
+        action="sb spawn",
+    )
     collar.check_egress(
         hub, actor, "spawn",
         byte_len=len(str(b.get("task") or b.get("prompt") or b.get("title") or "").encode("utf-8")),
     )
     pid = hub.context_scope(actor, b.get("project"))
-    provs = quota.parse_providers(providers=b.get("providers"), provider=b.get("provider") or "antigravity")
+    provs = quota.parse_providers(
+        providers=b.get("providers"), provider=b.get("provider") or "antigravity",
+        hub=hub, reject_banned=True, action="sb spawn",
+    )
     max_per = int(b.get("max_per_account") or quota.DEFAULT_MAX_PER_ACCOUNT)
     excl = b.get("exclude") or []
 
     # One-shot ephemeral headless worker mode when `out` is given (auto-collapses cleanly on exit)
     if b.get("out"):
+        ep_tid = b.get("title") or f"spawn-{uuid.uuid4().hex[:6]}"
+        ep_prompt = b.get("task") or b.get("prompt")
+        if not ep_prompt and b.get("prompt_file"):
+            try:
+                with open(os.path.expanduser(b["prompt_file"]), "r", encoding="utf-8") as pf:
+                    ep_prompt = pf.read()
+            except OSError:
+                ep_prompt = ""
+        warnings = _check_headless_sb_guard(
+            hub, [(ep_tid, ep_prompt or "")],
+            actor=actor or "owner",
+            allow_headless_sb_commands=bool(b.get("allow_headless_sb_commands")),
+        )
         rec = run_ephemeral_task(
             hub,
-            {"id": b.get("title") or f"spawn-{uuid.uuid4().hex[:6]}",
+            {"id": ep_tid,
              "prompt": b.get("task") or b.get("prompt"),
              "prompt_file": b.get("prompt_file"),
              "out": b["out"], "cwd": b.get("cwd"), "model": b.get("model"),
@@ -482,7 +692,10 @@ def spawn_agent(hub, b, *, actor="owner", governor=None, runner_fn=None,
             exclude=excl, holder=actor or "owner",
             usage_override=usage_override, accounts_override=accounts_override,
         )
-        return {"ok": rec["ok"], "mode": "ephemeral", "project": pid, "receipt": rec}
+        out_dict = {"ok": rec["ok"], "mode": "ephemeral", "project": pid, "receipt": rec}
+        if warnings:
+            out_dict["warnings"] = warnings
+        return out_dict
 
     # Persistent interactive Switchboard agent pane mode
     lres = gov.lease(
@@ -582,6 +795,7 @@ class SweepManager:
             "max_per_account": sw["max_per_account"],
             "max_concurrency": sw["max_concurrency"],
             "blind": sw["blind"],
+            "warnings": list(sw.get("warnings") or ()),
             "total": len(sw["tasks"]),
             "counts": counts,
             "by_account": by_acct,
@@ -591,6 +805,14 @@ class SweepManager:
         }
 
     def start(self, hub, b, *, actor="owner", runner_fn=None, usage_override=None, accounts_override=None):
+        provider_ban.check_providers(
+            b.get("providers"),
+            hub,
+            provider=b.get("provider"),
+            model=b.get("model"),
+            models=b.get("models"),
+            action="sb sweep",
+        )
         collar.check_egress(
             hub, actor, "sweep",
             byte_len=len(json.dumps(b, default=str).encode("utf-8")),
@@ -604,7 +826,10 @@ class SweepManager:
         if len(raw_tasks) > 500:
             raise ValueError("at most 500 tasks per sweep")
 
-        provs = list(quota.parse_providers(providers=b.get("providers"), provider=b.get("provider") or "antigravity") or quota.POOL_PROVIDERS)
+        provs = list(quota.parse_providers(
+            providers=b.get("providers"), provider=b.get("provider") or "antigravity",
+            hub=hub, reject_banned=True, action="sb sweep",
+        ) or provider_ban.filter_allowed(quota.POOL_PROVIDERS, hub))
         max_per = max(1, min(int(b.get("max_per_account") or quota.DEFAULT_MAX_PER_ACCOUNT), quota.MAX_MAX_PER_ACCOUNT))
         max_conc = max(1, min(int(b.get("max_concurrency") or (max_per * 4)), 32))
         timeout_s = max(10, min(int(b.get("timeout_s") or 600), 7200))
@@ -613,11 +838,28 @@ class SweepManager:
         sid = f"sweep-{time.strftime('%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
 
         norm_tasks = []
+        guard_prompts = []
         for idx, t in enumerate(raw_tasks):
             if not isinstance(t, dict):
                 raise ValueError(f"task #{idx} must be a JSON object")
             tid = str(t.get("id") or f"t{idx + 1:03d}")
+            provider_ban.check_providers(
+                t.get("providers"),
+                hub,
+                provider=t.get("provider"),
+                model=t.get("model"),
+                models=t.get("models"),
+                action=f"sb sweep task {tid}",
+            )
             out_p = t.get("out") or (os.path.join(out_dir, f"{tid}.out.txt") if out_dir else None)
+            ptxt = t.get("prompt")
+            if not ptxt and t.get("prompt_file"):
+                try:
+                    with open(os.path.expanduser(t["prompt_file"]), "r", encoding="utf-8") as pf:
+                        ptxt = pf.read()
+                except OSError:
+                    ptxt = ""
+            guard_prompts.append((tid, ptxt or ""))
             norm_tasks.append({
                 "id": tid,
                 "prompt": t.get("prompt"),
@@ -635,6 +877,11 @@ class SweepManager:
                 "out_sha256": None,
                 "error": None,
             })
+        warnings = _check_headless_sb_guard(
+            hub, guard_prompts,
+            actor=actor or "owner",
+            allow_headless_sb_commands=bool(b.get("allow_headless_sb_commands")),
+        )
 
         cancel_ev = threading.Event()
         sw = {
@@ -647,6 +894,7 @@ class SweepManager:
             "max_concurrency": max_conc,
             "retries": retries,
             "blind": bool(b.get("blind")),
+            "warnings": warnings,
             "created_at": now(),
             "finished_at": None,
             "tasks": norm_tasks,

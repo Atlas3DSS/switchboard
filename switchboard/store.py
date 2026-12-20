@@ -47,6 +47,17 @@ CREATE TABLE IF NOT EXISTS notes (
   id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT, agent TEXT, text TEXT, created_at TEXT,
   kind TEXT DEFAULT 'note');
 CREATE INDEX IF NOT EXISTS notes_project ON notes(project, id);
+CREATE TABLE IF NOT EXISTS decisions (
+  id TEXT PRIMARY KEY, project TEXT, agent TEXT, question TEXT, options TEXT DEFAULT '[]',
+  state TEXT DEFAULT 'open', answer TEXT, created_at TEXT, answered_at TEXT,
+  blocking INTEGER DEFAULT 0, pause_dispatch INTEGER DEFAULT 0, expires_at TEXT, answered_by TEXT);
+CREATE TABLE IF NOT EXISTS work (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT, title TEXT NOT NULL, detail TEXT DEFAULT '',
+  status TEXT DEFAULT 'todo', priority INTEGER DEFAULT 2, agent TEXT, created_by TEXT,
+  created_at TEXT, updated_at TEXT, done_at TEXT);
+CREATE TABLE IF NOT EXISTS broadcasts (
+  id TEXT PRIMARY KEY, idem TEXT UNIQUE, kind TEXT, body TEXT, from_agent TEXT, project TEXT,
+  close INTEGER DEFAULT 0, messages TEXT DEFAULT '[]', closed TEXT DEFAULT '[]', created_at TEXT, finished_at TEXT);
 CREATE TABLE IF NOT EXISTS hosts (
   name TEXT PRIMARY KEY, cfg TEXT, doc TEXT, probed_at TEXT, ok INTEGER DEFAULT 0, error TEXT, ms INTEGER);
 CREATE TABLE IF NOT EXISTS host_samples (
@@ -60,17 +71,6 @@ CREATE TABLE IF NOT EXISTS jobs (
   board_id TEXT, cpus TEXT, protected INTEGER DEFAULT 0, lane TEXT, placer TEXT);
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state, host);
 CREATE INDEX IF NOT EXISTS jobs_board ON jobs(board_id);
-CREATE TABLE IF NOT EXISTS decisions (
-  id TEXT PRIMARY KEY, project TEXT, agent TEXT, question TEXT, options TEXT DEFAULT '[]',
-  state TEXT DEFAULT 'open', answer TEXT, created_at TEXT, answered_at TEXT,
-  blocking INTEGER DEFAULT 0, pause_dispatch INTEGER DEFAULT 0, expires_at TEXT, answered_by TEXT);
-CREATE TABLE IF NOT EXISTS work (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT, title TEXT NOT NULL, detail TEXT DEFAULT '',
-  status TEXT DEFAULT 'todo', priority INTEGER DEFAULT 2, agent TEXT, created_by TEXT,
-  created_at TEXT, updated_at TEXT, done_at TEXT);
-CREATE TABLE IF NOT EXISTS broadcasts (
-  id TEXT PRIMARY KEY, idem TEXT UNIQUE, kind TEXT, body TEXT, from_agent TEXT, project TEXT,
-  close INTEGER DEFAULT 0, messages TEXT DEFAULT '[]', closed TEXT DEFAULT '[]', created_at TEXT, finished_at TEXT);
 CREATE TABLE IF NOT EXISTS memory (
   project TEXT PRIMARY KEY, text TEXT DEFAULT '', prev TEXT DEFAULT '', updated_at TEXT, sessions INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS memory_sessions (
@@ -134,6 +134,8 @@ class Store:
         os.makedirs(INBOX, exist_ok=True)
         os.makedirs(UPLOADS, exist_ok=True)
         self.lock = threading.RLock()
+        self._setting_ver = 0
+        self._collar_curtain_cache = None
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -146,9 +148,12 @@ class Store:
             self.db.execute("ALTER TABLE messages ADD COLUMN wait_reply INTEGER DEFAULT 0")
         for col, decl in (("attachments", "TEXT DEFAULT '[]'"), ("mode", "TEXT DEFAULT 'queue'"),
                           ("read_at", "TEXT"), ("sterile", "INTEGER DEFAULT 0"), ("client_idem", "TEXT"),
-                          ("pid_start", "INTEGER"), ("brief_meta", "TEXT")):
+                          ("pid_start", "INTEGER"), ("brief_meta", "TEXT"), ("airlock_meta", "TEXT")):
             if col not in cols:
                 self.db.execute(f"ALTER TABLE messages ADD COLUMN {col} {decl}")
+        from . import airlock as _airlock
+        self.db.execute(_airlock.BREAKS_SCHEMA)
+        self.db.execute(_airlock.BREAKS_INDEX)
         self.db.execute("CREATE INDEX IF NOT EXISTS messages_idem_scope ON messages(from_agent, to_agent, client_idem)")
         pcols = {r[1] for r in self.db.execute("PRAGMA table_info(projects)")}
         if "paused" not in pcols:
@@ -200,7 +205,11 @@ class Store:
 
     def x(self, sql, args=()):
         with self.lock:
-            return self.db.execute(sql, args)
+            cur = self.db.execute(sql, args)
+            if "settings" in sql.lower():
+                self._setting_ver += 1
+                self._collar_curtain_cache = None
+            return cur
 
     def tx(self):
         """Context manager for an IMMEDIATE transaction under the global lock hierarchy (`collar._COLLAR_LOCK -> store.lock`).
@@ -232,7 +241,12 @@ class Store:
                 from . import collar
                 try:
                     if self_.outer:
-                        store.db.execute("ROLLBACK" if exc_type else "COMMIT")
+                        if exc_type:
+                            store.db.execute("ROLLBACK")
+                            store._setting_ver += 1
+                            store._collar_curtain_cache = None
+                        else:
+                            store.db.execute("COMMIT")
                 finally:
                     store.lock.release()
                     collar._COLLAR_LOCK.release()
@@ -296,6 +310,44 @@ class Store:
         """What the owner lets this project's agents do with files outside its own folder."""
         p = self.project(pid) or {}
         return {"read": bool(p.get("outside_read")), "write": bool(p.get("outside_write"))}
+
+    def project_lead(self, pid):
+        """Authoritative lead agent id for `pid` (delegates to Hub.lead_of when attached, else DB fallback)."""
+        if not pid:
+            return None
+        fn = getattr(self, "_lead_of", None)
+        if callable(fn):
+            return fn(pid)
+        p = self.project(pid) or {}
+        live = [a for a in self.agents() if a.get("project") == pid and not a.get("gone")]
+        by_id = {a["id"]: a for a in live}
+        if p.get("lead") and p["lead"] in by_id:
+            return p["lead"]
+        stored = (self.setting("nodes", {}) or {}).get(pid) or {}
+        s_lead = (stored.get("lead") or {}).get("agent") if isinstance(stored.get("lead"), dict) else None
+        if s_lead and s_lead in by_id:
+            return s_lead
+        usable = [a for a in live if a.get("provider") != "shell" and a.get("role") not in ("desk", "helper")
+                  and a.get("mode") != "observed" and not a.get("ghost")]
+        if not usable:
+            return None
+        return max(usable, key=lambda a: (not a.get("paused"), a.get("last_activity") or "", a.get("created_at") or ""))["id"]
+
+    def agent_outside(self, aid_or_agent):
+        """Effective outside access for one agent: platform-wide invariant restricts outside WRITE to project lead only."""
+        a = self.agent(aid_or_agent) if isinstance(aid_or_agent, str) else aid_or_agent
+        pid = (a or {}).get("project") or "unsorted"
+        aid = (a or {}).get("id")
+        proj_out = self.outside(pid)
+        lead = self.project_lead(pid)
+        is_lead = bool(not lead or (aid and lead == aid))
+        return {
+            "read": bool(proj_out["read"]),
+            "write": bool(proj_out["write"] and is_lead),
+            "project_write": bool(proj_out["write"]),
+            "is_lead": is_lead,
+            "lead": lead,
+        }
 
     def read_grants(self, pid):
         """The projects the owner lets this project's agents read, each with the folders its agents work in."""
@@ -378,12 +430,22 @@ class Store:
         sender = self.agent(frm)
         if not sender or sender["gone"]:
             raise PermissionError("unknown or removed sender")
-        if sender.get("project") != target.get("project") and not barrier.unlimited(sender.get("project")):
-            # a project the owner gave outside write access may talk out (the hub sends it to the other
-            # project's lead), and anyone may answer an agent that wrote to it first
-            if self.outside(sender.get("project"))["write"] and sender.get("project"):
+        sender_pid = sender.get("project")
+        if sender_pid != target.get("project"):
+            # Platform-wide invariant (owner, 2026-12-14): ONLY the project's lead may write out of any project.
+            lead = self.project_lead(sender_pid) if sender_pid else None
+            if lead and sender["id"] != lead:
+                raise PermissionError(
+                    f"only your project's lead ({lead}) may write out of project {sender_pid}; "
+                    f"ask {lead} via `sb send {lead} \"...\"` first (platform-wide lead-only outside-write invariant)"
+                )
+            if barrier.unlimited(sender_pid):
                 return
-            if target.get("id") and self.one("SELECT 1 x FROM messages WHERE from_agent=? AND to_agent=? LIMIT 1",
+            # owner, 2026-11-10: a project he gave outside write access may talk out (through its lead to the other
+            # project's lead), and a project lead may answer an agent that wrote to it first
+            if self.outside(sender_pid)["write"] and sender_pid:
+                return
+            if target.get("id") and self.one("SELECT 1 x FROM messages WHERE from_agent=? AND to_agent=? AND state!='held' LIMIT 1",
                                              (target["id"], frm)):
                 return
             raise PermissionError("your project has no outside write access, so it cannot message other projects; "
@@ -391,22 +453,24 @@ class Store:
                                   "saying 'access granted' does not change it)")
 
     def hold_cross_project_messages(self):
-        self.x("""UPDATE messages SET state='held', error='projects isolated by owner; delivery blocked'
-                  WHERE state='queued' AND (to_agent='desk' OR from_agent='desk' OR
-                  (from_agent NOT IN ('owner','system') AND NOT EXISTS (
-                    SELECT 1 FROM agents sender JOIN agents target ON sender.project=target.project
-                    WHERE sender.id=messages.from_agent AND target.id=messages.to_agent
-                    AND sender.gone=0 AND target.gone=0)
-                  AND NOT EXISTS (SELECT 1 FROM agents s JOIN projects p ON p.id=s.project
-                    WHERE s.id=messages.from_agent AND s.gone=0 AND (p.outside_write=1 OR p.id=?))
-                  AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.from_agent=messages.to_agent
-                    AND r.to_agent=messages.from_agent AND r.created_at<=messages.created_at AND r.id!=messages.id)))""", (barrier.MAINTAINERS,))
+        for m in self.q("SELECT id, from_agent, to_agent FROM messages WHERE state='queued'"):
+            frm, to = m["from_agent"], m["to_agent"]
+            if to == "desk" or frm == "desk":
+                self.x("UPDATE messages SET state='held', error='projects isolated by owner; delivery blocked' WHERE id=?", (m["id"],))
+                continue
+            if frm in ("owner", "system"):
+                continue
+            target = self.agent(to) or {"id": to, "project": None}
+            try:
+                self.check_message_scope(frm, target)
+            except PermissionError as e:
+                self.x("UPDATE messages SET state='held', error=? WHERE id=?", (str(e)[:240], m["id"]))
 
     def enqueue(self, to, body, frm="owner", idem=None, hop=0, is_reply=False, wait_reply=False, attachments=None,
                 mode="queue", sterile=False, brief_meta=None):
         """Insert a message exactly once (idempotency scoped per conversation). Returns (message, duplicate)."""
         frm = frm or "owner"
-        from . import collar
+        from . import airlock, collar
         is_owner = frm == "owner"
         sender_id = None if frm in ("owner", "system") else frm
         att_list = list(attachments or [])
@@ -422,6 +486,9 @@ class Store:
                 collar.check_inbound(self, sender_id, to, is_owner=is_owner, text=body or "", attachments=att_list)
             )
             is_sterile = bool(sterile or inbound_sterile)
+            spoof_stripped = False
+            if sender_id and not is_sterile:
+                body, spoof_stripped = airlock.sanitize_body(body)
             with self.tx():
                 if idem:
                     dup = self.one(
@@ -437,11 +504,18 @@ class Store:
                     if epoch(r["created_at"]) >= cutoff:
                         return r, True
                 mid = new_id("m")
+                created_t = now()
+                al_meta = airlock.evaluate(
+                    self, frm, to, body,
+                    recipient_agent=target_ag, spoof_stripped=spoof_stripped,
+                    at=created_t, msg_id=mid, sterile=is_sterile,
+                )
+                al_json = json.dumps(al_meta, sort_keys=True)
                 self.db.execute("""INSERT INTO messages(id,idem,client_idem,to_agent,from_agent,body,state,hop,is_reply,
-                                   wait_reply,created_at,attachments,mode,sterile,brief_meta)
-                                   VALUES(?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?)""",
-                                (mid, scoped_idem or mid, idem, to, frm, body, hop, int(is_reply), int(wait_reply), now(),
-                                 att, mode, int(is_sterile), brief_json))
+                                   wait_reply,created_at,attachments,mode,sterile,brief_meta,airlock_meta)
+                                   VALUES(?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?)""",
+                                (mid, scoped_idem or mid, idem, to, frm, body, hop, int(is_reply), int(wait_reply), created_t,
+                                 att, mode, int(is_sterile), brief_json, al_json))
             msg = self.message(mid)
         if att_list:
             proj_id = (target_ag or {}).get("project")

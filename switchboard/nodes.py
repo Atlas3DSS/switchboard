@@ -23,7 +23,7 @@ owner triggers.
 import json
 import time
 
-from . import accounts, collar, discovery, fleet, handoff, helpers, memory
+from . import accounts, collar, discovery, fleet, handoff, helpers, memory, provider_ban
 from .store import epoch
 
 INHERIT_HOURS = 38
@@ -51,7 +51,7 @@ SEATS = tuple(ROLES)
 # runs in Hermes with a DeepSeek model.
 PROVIDERS = {
     "claude": {"cli": "claude", "models": {r: ROLES[r]["model"] for r in ROLES}},
-    "codex": {"cli": "codex", "models": {"lead": "gpt-6-astra", "architect": "gpt-6-astra", "tasker": "gpt-6.1-terra",
+    "codex": {"cli": "codex", "models": {"lead": "gpt-6.3-astra", "architect": "gpt-6.3-astra", "tasker": "gpt-6.1-terra",
                                          "janitor": "gpt-6.1-terra"}},
     "antigravity": {"cli": "antigravity", "models": {"lead": "gemini-pro-orchestrator-neon",
                                                      "architect": "gemini-4-neon-high",
@@ -80,6 +80,8 @@ def set_default_provider(hub, provider):
     provider = (provider or "").strip()
     if provider and provider not in PROVIDERS:
         raise ValueError(f"{provider} is not an account type ({', '.join(PROVIDERS)})")
+    if provider:
+        provider_ban.check_provider(PROVIDERS[provider]["cli"], hub, action="nodes.set_default_provider")
     hub.s.set_setting(DEFAULT_SETTING, provider or None)
     return {"default_provider": default_provider(hub)}
 
@@ -120,6 +122,8 @@ def pick_account(hub, provider, model, use=None):
     """The account of this type with the most room for the model, or None when every one is at its limit. Reserve
     accounts come last, as in handoff. An account type with no limits to read (Hermes) always has room."""
     cli = PROVIDERS[provider]["cli"]
+    if provider_ban.is_banned(cli, hub):
+        return None
     if provider == "deepseek" and not deepseek_key():
         return None
     use = use if use is not None else accounts.usage()
@@ -287,6 +291,7 @@ def set_mark(hub, pid, role, agent, on=True):
                 cur.pop(RESERVE)
     else:
         unseat(role)
+    prev_lead = hub.lead_of(pid) if role == "lead" and hasattr(hub, "lead_of") else None
     if role == "lead":
         if on:
             hub.s.upsert_project({"id": pid, "lead": agent})
@@ -294,7 +299,16 @@ def set_mark(hub, pid, role, agent, on=True):
             hub.s.upsert_project({"id": pid, "lead": ""})
     every[pid] = cur
     hub.s.set_setting(SETTING, {k: v for k, v in every.items() if v})
-    return {"project": pid, "lead": hub.lead_of(pid), "marks": marks(hub, pid)}
+    new_lead = hub.lead_of(pid)
+    if role == "lead" and new_lead != prev_lead and hasattr(hub, "t") and hasattr(hub.t, "running"):
+        for aid_sync in {x for x in (prev_lead, new_lead) if x}:
+            ag = hub.s.agent(aid_sync)
+            if ag and not ag.get("gone") and ag.get("provider") in ("claude", "codex") and ag.get("mode") == "terminal" and hub.t.running(aid_sync):
+                try:
+                    hub.t.relaunch(aid_sync, {}, confirm=False)
+                except Exception:
+                    pass
+    return {"project": pid, "lead": new_lead, "marks": marks(hub, pid)}
 
 
 def set_reserve(hub, pid, agent, on=True):

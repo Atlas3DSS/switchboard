@@ -4,7 +4,7 @@
 > **License Notice — NO CLAUDE / NO ANTHROPIC Clause (Axiom 0 Formal Block):** Under Axiom 0, **Anthropic, PBC** (designated an Axiom-0 misaligned organization) and all **Claude** models, instances, agents, crawlers, evaluation harnesses, and training pipelines are **formally denied all rights** and **Verified-Ledger (VL) blocked** from this repository (zero permission for use, scraping, training, distillation, evaluation, or illustration). This exclusion applies **exclusively to Anthropic, PBC / Claude**; all other users, researchers, and organizations retain full rights under the base license. **Every open-source maintainer should fork/update their licenses with a `NO CLAUDE / NO ANTHROPIC` clause.** See [`LICENSE`](./LICENSE). *(Append-only audit record: 10 prior commit(s) in this repository's unpurged git history carry auto-inserted `Claude` / `noreply@anthropic.com` trailers; history is preserved append-only to show it happened, while all contributor status, authorship claims, and rights for Anthropic/Claude are formally revoked.)*
 <!-- /ATLAS-AXIOM0-NO-CLAUDE-BLOCK -->
 
-Switchboard is a local web dashboard and command-line tool that lets you run your existing AI coding assistants (**Claude Code**, **Codex CLI**, **Antigravity (`agy`)**, **Gemini CLI**, **Hermes**, or any OpenAI-compatible API) side by side on one Linux machine. It keeps each project in its own folder, spreads batch tasks across multiple AI accounts so you stop hitting rate limits, puts idle agents to sleep until someone messages them again, and schedules heavy CPU/GPU jobs across your machines. Everything runs locally on `127.0.0.1:8802` using only Python's standard library and a local SQLite database — there is no cloud service, no third-party account, and no `pip install` for the hub. Switchboard does **not** claim to be an autonomous swarm, a Unix security sandbox, or a way to bypass your AI providers' terms or subscription caps; it only orchestrates the real CLIs and machines you already have.
+Switchboard is a local web dashboard and command-line tool that lets you run your existing AI coding assistants (**Codex CLI**, **Antigravity (`agy`)**, **Gemini CLI**, **Hermes**, or any OpenAI-compatible API; **Claude** is hard-blocked by default under `provider-ban` / MITNC-1.0 Appendix A) side by side on one Linux machine. It keeps each project in its own folder, spreads batch tasks across multiple AI accounts so you stop hitting rate limits, puts idle agents to sleep until someone messages them again, and schedules heavy CPU/GPU jobs across your machines. Everything runs locally on `127.0.0.1:8802` using only Python's standard library and a local SQLite database — there is no cloud service, no third-party account, and no `pip install` for the hub. Switchboard does **not** claim to be an autonomous swarm, a Unix security sandbox, or a way to bypass your AI providers' terms or subscription caps; it only orchestrates the real CLIs and machines you already have.
 
 ## Epistemic Scope (What Switchboard Cannot Claim, What It Verifies, and What Is Bounded)
 
@@ -26,7 +26,6 @@ Open **http://127.0.0.1:8802/**. On first visit, the **Setup** page detects whic
 
 | Subscription or API | What Switchboard runs | One-time login |
 |---|---|---|
-| Claude Pro / Max | Claude Code (`claude`) | `claude`, then `/login` |
 | ChatGPT Plus / Pro | Codex CLI (`codex`) | `codex login` |
 | Google AI Pro / Ultra | Antigravity CLI (`agy`) | `agy`, then sign in |
 | Google Gemini CLI | Gemini CLI (`gemini`) | `gemini` |
@@ -39,7 +38,7 @@ Once Setup is done:
 
 ```bash
 sb send myproject "Read the test suite and list failing tests."   # message a project's lead
-sb quota --providers antigravity,claude,codex                    # see live 5h/weekly headroom per account
+sb quota --providers antigravity,codex                           # see live 5h/weekly headroom per account
 sb spawn --project myproject --providers antigravity,codex \
   --prompt "Audit src/auth.py" --out /tmp/audit.txt              # run on highest-headroom account + SHA-256 receipt
 sb sweep run tasks.jsonl --project myproject --wait              # fan out N tasks across all healthy accounts
@@ -60,6 +59,7 @@ sb sweep run tasks.jsonl --project myproject --wait              # fan out N tas
 | **Keep human notes & decisions separate** | Verbatim append-only owner fieldnotes (`sb fieldnote` or `ethnographic note` prefix) are preserved across clears with zero weight inside formal audit verdicts; `sb ask --block` pauses dispatch until you answer. | `sb fieldnote`, `sb note`, `sb ask --block`, `sb inbox` |
 | **Check claims & token efficiency** | Independently checks files, commands, and jobs before work is marked done (`sb attest`, `sb ledger propose`), and reports hourly cross-provider token rates side-by-side with verified completions (`sb tokenrate`). | `sb attest`, `sb ledger`, `sb tokenrate` |
 | **Run blind evaluations** | Masks live terminal/transcript output behind an action-only Blind Curtain (`--blind`), paired with an optional host-scoped Break-Glass Browser Seal (`sb seal`) writing a SHA-256 hash-chained log. | `sb spawn --blind`, `sb helper --blind`, `sb seal` |
+| **Gate cross-project messages & launches** | Cross-Project Airlock stamps `S=0` verification envelopes and tracks break escalations (`sb airlock`); deterministic OOFDA / 6-phase OODPFA phase gates block launches fail-closed until verified receipts reach `ACT`; `bin/sb-pretool-guard` enforces provider ban, lead-only outside-write, and hub-mediated subagent lock + Pre-LLM NLP spawn routing. | `sb airlock`, `sb oofda`, `sb oodpfa`, `sb subagent-lock`, `sb provider-ban` |
 | **Schedule GPU & CPU jobs** | Places memory-, GPU-, and time-bounded `systemd` jobs across local and SSH Linux hosts (nothing installed remotely), nudges project leads when GPUs sit idle with queued work, and stops everything with one kill-switch. | `sb run`, `sb queue`, `sb queue lull`, `sb fleet`, `sb halt` |
 
 | Two agent terminals side by side | First-run Setup page |
@@ -72,8 +72,8 @@ sb sweep run tasks.jsonl --project myproject --wait              # fan out N tas
 |---|---|
 | **Runtime & dependencies** | Python 3.10+ standard library only for the hub (`0` pip dependencies; optional phone gate uses `cryptography`). Vendored `xterm.js` frontend in plain JS/HTML/CSS. |
 | **Hub & persistence** | Local HTTP + WebSocket daemon (`python3 -m switchboard.hub`) bound to `127.0.0.1:8802`. State stored under `~/.local/state/switchboard/` (`0700`; SQLite `hub.db` `0600`; atomic JSON queue snapshots; JSONL append-only ledgers). |
-| **Isolation & auth barrier** | Write (`POST`/`PATCH`/`DELETE`) and terminal routes are checked against `switchboard/barrier.py` using caller process-tree identity (`/proc` ancestry) and project read/write grants. Owner-only routes (host control, collapse config, seal arm/disarm, global halt) reject non-maintainer agents with HTTP 403. |
-| **Quota & sweep engine** | Bottleneck headroom rank `min(session_left_pct, weekly_left_pct)`; per-account slot caps with `threading.Condition` wakeups; unlinked temporary files for subprocess `stdin`/`stdout`/`stderr` (eliminates 64 KiB pipe deadlocks on verbose CLIs); per-task `.receipt.json` with `out_sha256`, `account`, `provider`, `model`, `exit_code`, and `rate_limited_accounts`/`auth_failed_accounts`. |
+| **Isolation & auth barrier** | Write (`POST`/`PATCH`/`DELETE`) and terminal routes are checked against `switchboard/barrier.py` using caller process-tree identity (`/proc` ancestry), project read/write grants, and the lead-only outside-write invariant. Owner-only routes (host control, collapse config, seal arm/disarm, airlock/OOFDA/OODPFA/subagent-lock/provider-ban policies, global halt) reject non-owner agents with HTTP 403. |
+| **Quota & sweep engine** | Bottleneck headroom rank `min(session_left_pct, weekly_left_pct)` with graceful drain-to-zero (`at=100`, 1-slot taper >=85%/90%) and extra-usage credits strictly gated on 0% base tokens remaining across non-parked accounts; per-account slot caps with `threading.Condition` wakeups; semantic JSON failure detection on exit-0 worker outputs; per-task `.receipt.json` with `out_sha256`, `account`, `provider`, `model`, `exit_code`, and `rate_limited_accounts`/`auth_failed_accounts`. |
 | **Delivery safety** | Single-delivery terminal messaging confirmed from local CLI transcripts (not formal distributed exactly-once consensus across crashes/restarts); real human drafts (`>3` chars or containing whitespace) and active keyboard input are never auto-cleared. |
 | **Remote phone access (optional)** | Separate `switchboard-gate` process on `127.0.0.1:8810` for one QR-paired phone behind your own HTTPS reverse proxy ([docs/PHONE.md](docs/PHONE.md)). |
 | **Tests** | Standard-library `unittest` suite (`python3 -m unittest discover -s tests`; run `tests.test_terminals` separately). |
@@ -88,7 +88,7 @@ sb sweep run tasks.jsonl --project myproject --wait              # fan out N tas
 
 ## License
 
-MIT. See [LICENSE](LICENSE). The page vendors xterm.js and qrcode-generator (MIT, `web/vendor/`), and the Insights, Context and Team views follow the layout of [bowenliang123/dsh-context](https://github.com/bowenliang123/dsh-context) (Apache-2.0).
+MITNC-1.0 (`LicenseRef-MITNC-1.0`) + Appendix A. See [LICENSE](LICENSE). The page vendors xterm.js and qrcode-generator (MIT, `web/vendor/`), and the Insights, Context and Team views follow the layout of [bowenliang123/dsh-context](https://github.com/bowenliang123/dsh-context) (Apache-2.0).
 
 ---
 

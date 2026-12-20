@@ -303,6 +303,19 @@ class TestFakeCliPty(unittest.TestCase):
         self.assertEqual(comp, ["❯"], lines)
         self.assertTrue(any(l.startswith("❯ Try") for l in lines), lines)
         self.assertFalse(s.alt)
+        self.assertTrue(s.bracketed_paste)
+
+    def test_bracketed_paste_mode_tracking(self):
+        s = Screen(40, 10)
+        self.assertFalse(s.bracketed_paste)
+        s.feed(b"\x1b[?20")
+        self.assertFalse(s.bracketed_paste)
+        s.feed(b"04h")
+        self.assertTrue(s.bracketed_paste)
+        s.feed(b"\x1b[?2004l")
+        self.assertFalse(s.bracketed_paste)
+        s.feed(b"\x1b[?2004h\x1bc")
+        self.assertFalse(s.bracketed_paste)
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ["SB_STATE"] = tempfile.mkdtemp(prefix="sbtest-")
 os.environ["SB_WORKSPACE"] = tempfile.mkdtemp(prefix="sbws-")
 
-from switchboard import barrier, discovery, memory, retention  # noqa: E402
+from switchboard import barrier, discovery, memory, provider_ban, retention  # noqa: E402
 from switchboard.hub import Hub  # noqa: E402
 from switchboard.store import STATE, Store, TURNS, iso_from_epoch, now  # noqa: E402
 
@@ -95,6 +95,9 @@ class Base(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         self.hub = Hub(Store(os.path.join(self.tmp, "hub.db")))
+        # Legacy fake-claude harness: verify fail-closed default ban, then explicitly unban via owner policy for fake-claude tests
+        assert provider_ban.is_banned("claude", self.hub.s)
+        provider_ban.set_policy(self.hub.s, {"banned": []}, actor="owner")
         for pid in ("alpha", "beta"):
             self.hub.s.upsert_project({"id": pid, "name": pid})
 
@@ -225,6 +228,29 @@ class MemoryTests(Base):
         self.assertIn("[1] 2026-11-01 10:00 OWNER: ask 0 of a1", self.calls("outline")[0]["prompt"])
         memory.set_settings(self.hub.s, {"enabled": False})
         self.assertIsNone(self.end("a2"))  # off: nothing is even queued
+
+    def test_default_has_no_daily_cap_and_requeue_capped_deduplicates_sessions(self):
+        self.assertIsNone(memory.settings(self.hub.s)["daily_cap"])
+        sid1 = self.agent("a1", "alpha")
+        self.agent("a2", "alpha")
+        memory.set_settings(self.hub.s, {"daily_cap": 0})
+        e1 = self.end("a1")
+        self.assertEqual(memory.tick(self.hub)["state"], "capped")
+        with open(self.path(sid1), "a") as f:
+            f.write(line("user", "more work on the same session"))
+        e2 = self.end("a1")
+        self.assertEqual(memory.tick(self.hub)["state"], "capped")
+        e3 = self.end("a2")
+        self.assertEqual(memory.tick(self.hub)["state"], "capped")
+
+        # Lifting the cap and recovering re-queues only the latest capped row per session (e2, e3; not superseded e1)
+        self.assertIsNone(memory.set_settings(self.hub.s, {"daily_cap": "none"})["daily_cap"])
+        self.assertEqual(memory.requeue_capped(self.hub.s), 2)
+        states = {r["id"]: r["state"] for r in self.hub.s.q("SELECT id, state FROM memory_sessions")}
+        self.assertEqual(states, {e1: "capped", e2: "pending", e3: "pending"})
+        self.assertEqual(memory.tick(self.hub)["state"], "done")
+        self.assertEqual(memory.tick(self.hub)["state"], "done")
+        self.assertIsNone(memory.tick(self.hub))
 
     def test_failed_call_is_not_retried_and_keeps_the_memory(self):
         for aid in ("a1", "a2", "a3"):

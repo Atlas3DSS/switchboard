@@ -51,6 +51,11 @@ class Usage(unittest.TestCase):
             self.assertNotIn(k, env)
         self.assertEqual(env["BROWSER"], "/bin/false")
         self.assertEqual(env["ANTIGRAVITY_HOME"], "/tmp/agy-test")
+        # Secondary account under <alt-home>/.gemini/antigravity-cli isolates HOME + forces file token storage
+        env2 = antigravity._headless_env("/tmp/agy-alt/.gemini/antigravity-cli")
+        self.assertEqual(env2["HOME"], "/tmp/agy-alt")
+        self.assertEqual(env2["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"], "1")
+        self.assertEqual(antigravity.account_env_vars(antigravity.DEFAULT_HOME), {})
 
         calls = []
         auth_prompt = lambda: calls.append(1) or "Authentication required. Please visit the URL to log in:"
@@ -73,12 +78,12 @@ class Usage(unittest.TestCase):
         finally:
             antigravity._usage_inflight.discard("/busy")
 
-    def card(self, out, hit=None):
+    def card(self, out, hit=None, sub_at=1000):
         acct = [{"name": "antigravity", "kind": "antigravity", "config_dir": "/x"}]
         subs = antigravity.parse_usage(out)
         with mock.patch.object(accounts.discovery, "accounts", return_value=acct), \
                 mock.patch.object(antigravity, "quota_hit", return_value=hit), \
-                mock.patch.object(antigravity, "subscription_usage", return_value=(subs or None, 1000 if subs else None)):
+                mock.patch.object(antigravity, "subscription_usage", return_value=(subs or None, sub_at if subs else None)):
             return accounts.usage()["antigravity"]
 
     def test_card_shows_used_not_remaining(self):
@@ -96,7 +101,14 @@ class Usage(unittest.TestCase):
         self.assertNotIn("quota", [l["key"] for l in self.card(OUT, old)["limits"]])
         self.assertEqual([l["key"] for l in self.card("", old)["limits"]], ["quota"])  # agy gave nothing: the last failure
         fresh = {"at": time.time() - 60, "resets": time.time() + 7200}
-        self.assertEqual(self.card(OUT, fresh)["limits"][-1]["used"], 100)
+        # Stale /usage reading taken before the 429: fresh hit still shows 100% quota out
+        self.assertEqual(self.card(OUT, fresh, sub_at=fresh["at"] - 10)["limits"][-1]["used"], 100)
+        # Live /usage reading taken AFTER the 429 showing Gemini room: clears quota out
+        recovered = self.card(OUT, fresh, sub_at=fresh["at"] + 10)
+        self.assertNotIn("quota", [l["key"] for l in recovered["limits"]])
+        # Live /usage reading taken after the 429 that still shows 0% remaining: keeps quota out
+        empty = OUT.replace("Five Hour Limit Remaining\t92%", "Five Hour Limit Remaining\t0%")
+        self.assertEqual(self.card(empty, fresh, sub_at=fresh["at"] + 10)["limits"][-1]["used"], 100)
 
 class XHigh(unittest.TestCase):
     """The CLI offers XHigh for models the API refuses it for; the hub lowers it to High."""
@@ -150,6 +162,32 @@ class AntigravityHarness(unittest.TestCase):
                                                          taken={"new-cid"}, d=d))
             self.assertIsNone(antigravity.follow_session(ws, "old-cid", "unrelated screen text",
                                                          since=1_700_000_000, d=d))
+
+    def test_new_and_follow_session_never_steal_another_agents_conversation(self):
+        import json
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            ws = os.path.join(d, "shared-repo")
+            os.makedirs(ws)
+            now_ms = int(1_700_000_200 * 1000)
+            for cid, owner in (("cid-a", "agent-a"), ("cid-b", "agent-b")):
+                tp = os.path.join(d, "brain", cid, ".system_generated", "logs", "transcript.jsonl")
+                os.makedirs(os.path.dirname(tp), exist_ok=True)
+                with open(tp, "w") as f:
+                    f.write(json.dumps({"type": "USER_INPUT", "content": f"<USER_REQUEST>You are agent '{owner}' on project 'alpha'.</USER_REQUEST>"}) + "\n")
+            shared_prefix = "[Switchboard: switched account antigravity-a -> antigravity] "
+            with open(os.path.join(d, "history.jsonl"), "w") as f:
+                f.write(json.dumps({"display": "You are agent 'agent-b' on project 'alpha'.", "timestamp": now_ms,
+                                    "workspace": ws, "conversationId": "cid-b"}) + "\n")
+                f.write(json.dumps({"display": shared_prefix + "agent-a #911 task details here", "timestamp": now_ms + 1000,
+                                    "workspace": ws, "conversationId": "cid-a"}) + "\n")
+            self.assertEqual(antigravity.new_session(ws, 1_700_000_100, d=d, agent_id="agent-b"), "cid-b")
+            self.assertEqual(antigravity.new_session(ws, 1_700_000_100, d=d, agent_id="agent-a"), "cid-a")
+            screen = f"> {shared_prefix}agent-b #901 task details here\nWorking..."
+            self.assertIsNone(antigravity.follow_session(ws, "cid-b", screen, since=1_700_000_100, d=d, agent_id="agent-b"))
+            quoted = f"> {shared_prefix}agent-a #911 task details here\n"
+            self.assertIsNone(antigravity.follow_session(ws, "cid-b", quoted, since=1_700_000_100, d=d, agent_id="agent-b"))
 
     def test_antigravity_busy_detection_for_queued_messages_and_idle_footer(self):
         from switchboard.terminals import Term

@@ -108,10 +108,10 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(c["gpus"][0]["display"])
 
     def test_untracked_skips_jobs_protected_and_desktop(self):
-        cfg = {"protected_units": ["bobbler-*"], "workload_units": []}
+        cfg = {"protected_units": ["svc-*"], "workload_units": []}
         doc = {"processes": [
             {"pid": 1, "cpu": 90.0, "comm": "python3", "unit": "sb-job-abc.service", "cwd": "/x"},
-            {"pid": 2, "cpu": 90.0, "comm": "python3", "unit": "bobbler-relay.service", "cwd": "/x"},
+            {"pid": 2, "cpu": 90.0, "comm": "python3", "unit": "svc-relay.service", "cwd": "/x"},
             {"pid": 3, "cpu": 90.0, "comm": "Xorg", "unit": None, "cwd": None},
             {"pid": 4, "cpu": 90.0, "comm": "python3", "unit": "rosa-trace.service", "cwd": "/x"},
             {"pid": 5, "cpu": 90.0, "comm": "python3", "unit": None, "cwd": "/home/me/proj"},

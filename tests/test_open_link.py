@@ -111,6 +111,13 @@ class OpenLinkTests(unittest.TestCase):
         self.assertEqual(r_file["opener"], expected_opener)
         self.assertEqual(calls[-1][0], [*expected_cmd, self.f_nested])
 
+        # File with reveal=True (Ctrl+Click) -> opens containing folder instead of the file itself
+        r_rev = hub.open_desktop("widget.py:12", agent_cwd=self.proj, workspace=self.ws, spawn=fake_spawn, reveal=True)
+        self.assertEqual(r_rev["kind"], "dir")
+        self.assertEqual(r_rev["path"], self.sub)
+        self.assertEqual(r_rev["item"], self.f_nested)
+        self.assertEqual(calls[-1][0][1], self.sub)
+
         # Unsupported schemes rejected
         for bad in ("javascript:alert(1)", "data:text/html,hi", "mailto:a@b.com"):
             with self.assertRaises(ValueError):
@@ -133,9 +140,9 @@ class OpenLinkTests(unittest.TestCase):
         spawned = []
         real_open = hub.open_desktop
 
-        def fake_open(target, agent_cwd=None, project_cwd=None, workspace=None, spawn=None):
+        def fake_open(target, agent_cwd=None, project_cwd=None, workspace=None, spawn=None, reveal=False):
             return real_open(target, agent_cwd=agent_cwd, project_cwd=project_cwd, workspace=self.ws,
-                             spawn=lambda argv, **kw: spawned.append(argv))
+                             spawn=lambda argv, **kw: spawned.append(argv), reveal=reveal)
 
         try:
             with mock.patch.object(hub, "ALLOWED_HOSTS", {f"127.0.0.1:{port}"}), \
@@ -152,6 +159,18 @@ class OpenLinkTests(unittest.TestCase):
                 self.assertEqual(data["kind"], "file")
                 self.assertEqual(data["path"], self.f_extra)
                 self.assertEqual(spawned[-1][-1], self.f_extra)
+
+                # Ctrl+Click reveal=True via HTTP route opens the containing directory
+                body2 = json.dumps({"target": "extra.py", "agent": "agent-demo", "reveal": True})
+                conn.request("POST", "/api/open", body=body2,
+                             headers={"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"})
+                resp2 = conn.getresponse()
+                data2 = json.loads(resp2.read().decode())
+                self.assertEqual(resp2.status, 200, data2)
+                self.assertEqual(data2["kind"], "dir")
+                self.assertEqual(data2["path"], self.proj2)
+                self.assertEqual(data2["item"], self.f_extra)
+                self.assertEqual(spawned[-1][-1], self.proj2)
         finally:
             srv.shutdown()
             srv.server_close()

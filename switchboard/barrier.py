@@ -17,6 +17,7 @@ import hmac
 import os
 import re
 import secrets
+import threading
 from collections import namedtuple
 from urllib.parse import urlparse
 
@@ -28,12 +29,22 @@ _ROUTES = {
         /api/branches /api/branches/{_ID}
         /api/context /api/projects/{_ID} /api/projects/{_ID}/context /api/memory
         /api/memory/\d+ /api/projects/{_ID}/memory /api/wiki /api/projects/{_ID}/(?:wiki|nodes|queue)
-        /api/projects/{_ID}/queue/(?:next|\d+) /api/queue/lull /api/seal /api/seal/receipt /api/fieldnotes /api/tokenrate /api/quota /api/accounts /api/sweeps /api/sweeps/{_ID} /api/collapse /api/collapse/stale /api/agents
+        /api/projects/{_ID}/queue/(?:next|\d+) /api/queue/lull /api/seal /api/seal/receipt /api/fieldnotes
+        /api/tokenrate /api/quota /api/accounts /api/sweeps /api/sweeps/{_ID} /api/collapse /api/collapse/stale /api/agents
+        /api/airlock /api/airlock/breaks /api/airlock/breaks/{_ID}
+        /api/oofda /api/oofda/{_ID}
+        /api/oodpfa /api/oodpfa/{_ID}
+        /api/subagent-lock
+        /api/provider-ban
         /api/agents/{_ID} /api/agents/{_ID}/(?:context|chat|image|events|queue) /api/messages /api/messages/{_ID}
         /api/uploads/{_ID}""",
     "POST": rf"""/api/uploads /api/messages /api/messages/{_ID}/(?:cancel|retry) /api/work /api/fleet/probe /api/jobs
         /api/jobs/adopt /api/jobs/[\w-]+/stop /api/chains /api/chains/\d+/(?:pause|resume|cancel|retry) /api/chains/pools/{_ID}
         /api/ledger/{_ID}/propose /api/branches
+        /api/airlock/escalate /api/airlock/breaks/{_ID}/resolve
+        /api/oofda/trigger /api/oofda/{_ID}/advance
+        /api/oodpfa/trigger /api/oodpfa/{_ID}/advance
+        /api/subagent-lock/classify
         /api/projects/{_ID}/queue /api/projects/{_ID}/queue/claim /api/queue/lull
         /api/projects/{_ID}/queue/\d+/(?:start|heartbeat|done|fail|cancel|pause|resume|release|retry)
         /api/agents /api/dispatch /api/notifications /api/notes /api/fieldnotes /api/quota/(?:plan|lease|release|report-429) /api/spawn /api/sweeps /api/sweeps/{_ID}/cancel /api/collapse/wake /api/summon
@@ -49,11 +60,22 @@ _OWNER_ONLY_NEVER_AGENT = {
         re.compile(r"/api/notifications"),
     ],
     "POST": [
+        re.compile(r"/api/airlock"),
+        re.compile(r"/api/oofda/policy"),
+        re.compile(rf"/api/oofda/{_ID}/override"),
+        re.compile(r"/api/oodpfa/policy"),
+        re.compile(rf"/api/oodpfa/{_ID}/override"),
+        re.compile(r"/api/subagent-lock"),
+        re.compile(r"/api/provider-ban"),
+        re.compile(rf"/api/accounts/{_ID}/restore"),
         re.compile(rf"/api/agents/{_ID}/collar/break-glass"),
         re.compile(rf"/api/agents/{_ID}/collar/release"),
         re.compile(r"/api/focus"),
         re.compile(r"/api/notifications/ack-all"),
         re.compile(rf"/api/notifications/{_ID}/ack"),
+    ],
+    "DELETE": [
+        re.compile(rf"/api/accounts/{_ID}"),
     ],
 }
 # Explicit allowlist for anonymous / unverified GET reads (non-owner, non-verified peer processes).
@@ -215,20 +237,45 @@ def _proc_start_time(pid, proc="/proc"):
         return None
 
 
+_RECENT_LOCK = threading.Lock()
+_RECENT_HOLDER_PIDS = []  # newest-hit verified client PIDs (avoids scanning large-FD daemons on every hub request)
+_RECENT_HOLDER_MAX = 24
+
+
+def _pid_holds_socket(pid, want):
+    try:
+        with os.scandir(f"/proc/{pid}/fd") as fds:
+            for fd in fds:
+                try:
+                    if os.readlink(fd.path) == want:
+                        return True
+                except OSError:
+                    continue
+    except OSError:
+        return False
+    return False
+
+
 def _holder(inode):
-    """The process holding a socket. Newest first: a CLI call is a process that just started."""
+    """The process holding a socket. Checks recent verified client PIDs first, then newest-first /proc scan."""
     want = f"socket:[{inode}]"
+    with _RECENT_LOCK:
+        recent = list(_RECENT_HOLDER_PIDS)
+    seen = set()
+    for pid in recent:
+        seen.add(pid)
+        if _pid_holds_socket(pid, want):
+            return pid
     for pid in sorted((int(d) for d in os.listdir("/proc") if d.isdigit()), reverse=True):
-        try:
-            with os.scandir(f"/proc/{pid}/fd") as fds:
-                for fd in fds:
-                    try:
-                        if os.readlink(fd.path) == want:
-                            return pid
-                    except OSError:
-                        continue
-        except OSError:
+        if pid in seen:
             continue
+        if _pid_holds_socket(pid, want):
+            with _RECENT_LOCK:
+                if pid in _RECENT_HOLDER_PIDS:
+                    _RECENT_HOLDER_PIDS.remove(pid)
+                _RECENT_HOLDER_PIDS.insert(0, pid)
+                del _RECENT_HOLDER_PIDS[_RECENT_HOLDER_MAX:]
+            return pid
     return None
 
 

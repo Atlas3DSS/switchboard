@@ -14,9 +14,11 @@ import threading
 import time
 
 from . import shared
+from .store import now
 
 SETTING_PATHS = "fieldnote_paths"
 SETTING_SEEN = "fieldnote_seen"
+SETTING_LAST_CAPTURE = "fieldnote_last_capture"
 ENTRY_HEAD_RX = re.compile(r"^##\s+Entry\s+(\d+)\b", re.M)
 _ENTRY_HEAD_B_RX = re.compile(rb"^##\s+Entry\s+(\d+)\b")
 _TIMESTAMPED_ENTRY_HEAD_RX = re.compile(r"^##\s+Entry\s+(\d+)\s+—\s+`\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\s+[^`]+`")
@@ -597,8 +599,19 @@ def _local_timestamp(ts=None):
     return time.strftime(f"%Y-%m-%d %H:%M {tz}", t)
 
 
+def last_capture(store, project=None):
+    """Return metadata for the most recent ethnographic auto-capture (metadata only; never includes note text)."""
+    raw = store.setting(SETTING_LAST_CAPTURE)
+    if not isinstance(raw, dict) or not raw.get("entry"):
+        return None
+    if project and raw.get("project") != project:
+        return None
+    return dict(raw)
+
+
 def status(hub, project):
     """Read-only inspection of a project's configured ETHNOGRAPHIC_FIELDNOTES.md."""
+    store = hub.s if hasattr(hub, "s") else hub
     path, is_cfg = fieldnote_path(hub, project)
     exists = os.path.isfile(path)
     size = 0
@@ -619,6 +632,7 @@ def status(hub, project):
         "exists": exists,
         "bytes": size,
         "last_entry": last_entry,
+        "last_auto_capture": last_capture(store, project=project),
     }
 
 
@@ -754,7 +768,24 @@ def _seen_add(store, key):
             store.set_setting(SETTING_SEEN, seen)
 
 
-def maybe_append_from_owner(hub, project, text, *, require_prefix=True, title=None):
+def _find_recent_ethnographic_note_id(store, project, text):
+    clean = (text or "").strip()
+    if not clean or not project:
+        return None
+    try:
+        rows = store.q(
+            "SELECT id, text FROM notes WHERE project=? AND kind='ethnographic' ORDER BY id DESC LIMIT 10",
+            (project,),
+        )
+        for r in rows:
+            if (r.get("text") or "").strip() == clean:
+                return int(r["id"])
+    except Exception:
+        pass
+    return None
+
+
+def maybe_append_from_owner(hub, project, text, *, require_prefix=True, title=None, agent_id=None):
     """Prefix hook for owner input: appends verbatim to ETHNOGRAPHIC_FIELDNOTES.md iff prefix matches (deduped)."""
     if not project or not (text or "").strip():
         return None
@@ -771,8 +802,35 @@ def maybe_append_from_owner(hub, project, text, *, require_prefix=True, title=No
         _seen_add(store, key)
         if res is None:
             return None
+    note_id = None
     try:
-        shared.record_ethnographic_note(store, project, text, frm="owner")
+        note_id = shared.record_ethnographic_note(store, project, text, frm="owner")
+        if note_id is None:
+            note_id = _find_recent_ethnographic_note_id(store, project, text)
     except Exception:
         pass
+    cap = {
+        "id": res["sha256"][:12],
+        "project": project,
+        "agent": agent_id,
+        "entry": res["entry"],
+        "note_id": note_id,
+        "file": os.path.basename(res["path"]),
+        "ts": now(),
+    }
+    try:
+        store.set_setting(SETTING_LAST_CAPTURE, cap)
+    except Exception:
+        pass
+    try:
+        ev_msg = (
+            f"ethnographic auto-captured -> Entry {res['entry']}"
+            + (f" (n{note_id})" if note_id else "")
+            + f" [{cap['file']}]"
+        )
+        store.event(agent_id, "fieldnote", ev_msg)
+    except Exception:
+        pass
+    res["note_id"] = note_id
+    res["capture"] = cap
     return res

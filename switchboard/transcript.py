@@ -15,6 +15,7 @@ TEXT_CAP = 30000
 
 SENDER = re.compile(r"^\[switchboard message \S+ from (?:the owner|agent ([\w.-]+))( \(reply[^)\]]*\))?\]\n", re.M)
 VIA_SB = re.compile(r"^\[from ([\w.-]+) via sb\] ")
+AIRLOCK_PREFIX = re.compile(r"^(\[CROSS-PROJECT AIRLOCK:[^\n]*\](?:\n\[AIRLOCK:[^\n]*\])?\n)")
 FOOTER = "\n\n(Your final answer to this turn is delivered back"
 
 
@@ -24,6 +25,12 @@ def senders(text):
     text = text.split(FOOTER, 1)[0]
     if text.startswith("[You are agent '") and "]\n\n" in text:  # Codex turns carry the Switchboard note first
         text = text.split("]\n\n", 1)[1]
+    am = AIRLOCK_PREFIX.match(text)
+    if am:
+        after = text[am.end():]
+        m = VIA_SB.match(after)
+        if m:
+            return [(m.group(1), False, am.group(1) + after[m.end():])]
     m = VIA_SB.match(text)
     if m:
         return [(m.group(1), False, text[m.end():])]

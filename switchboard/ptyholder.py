@@ -57,6 +57,24 @@ class FrameReader:
         return out
 
 
+BRACKETED_PASTE_ON = b"\x1b[?2004h"
+BRACKETED_PASTE_OFF = b"\x1b[?2004l"
+
+
+def scan_bracketed_paste(data, carry=b"", cur=None):
+    """Return (bracketed_paste_bool_or_cur, trailing_carry) after scanning PTY bytes for DEC 2004."""
+    if not data:
+        return cur, carry
+    win = carry + data
+    on = win.rfind(BRACKETED_PASTE_ON)
+    off = win.rfind(BRACKETED_PASTE_OFF)
+    if on > off:
+        cur = True
+    elif off > on:
+        cur = False
+    return cur, bytes(win[-7:])
+
+
 def set_size(fd, cols, rows):
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", max(2, int(rows)), max(2, int(cols)), 0, 0))
 
@@ -77,8 +95,15 @@ def main(spec_path):
     cur_size = (max(2, int(spec.get("cols") or 120)), max(2, int(spec.get("rows") or 40)))
     set_size(slave, *cur_size)
 
+    child_nice = int(spec.get("nice") or 0)
+
     def child_setup():
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        if child_nice > 0:
+            try:
+                os.nice(child_nice)
+            except OSError:
+                pass
 
     proc = subprocess.Popen(spec["argv"], cwd=spec.get("cwd") or os.path.expanduser("~"), env=spec["env"],
                             stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
@@ -89,6 +114,9 @@ def main(spec_path):
              "started_at": time.time(), "sock": sock_path, "agent": spec.get("agent"),
              "account": spec.get("account"), "session_id": spec.get("session_id"),
              "holder_start": start_ticks(os.getpid()), "pid_start": start_ticks(proc.pid)}
+    bp_on, bp_carry = scan_bracketed_paste(scroll)
+    if bp_on is not None:
+        state["bracketed_paste"] = bp_on
     try:
         os.unlink(sock_path)
     except OSError:
@@ -191,6 +219,9 @@ def main(spec_path):
                 scroll += data
                 if len(scroll) > KEEP:
                     del scroll[:len(scroll) - KEEP]
+                bp_on, bp_carry = scan_bracketed_paste(data, bp_carry, bp_on)
+                if bp_on is not None:
+                    state["bracketed_paste"] = bp_on
                 logf.write(data)
                 log_dirty = True
                 if logf.tell() > 4 * KEEP:
@@ -208,7 +239,10 @@ def main(spec_path):
                     continue
                 c.setblocking(False)
                 clients[c] = FrameReader()
-                pending[c] = [bytearray(frame(b"h", json.dumps(state).encode()) + frame(b"o", bytes(scroll))),
+                init_scroll = bytes(scroll)
+                if bp_on is True and scan_bracketed_paste(init_scroll)[0] is not True:
+                    init_scroll += BRACKETED_PASTE_ON
+                pending[c] = [bytearray(frame(b"h", json.dumps(state).encode()) + frame(b"o", init_scroll)),
                               time.time(), 0]
                 sel.register(c, selectors.EVENT_READ, "client")
                 flush(c)

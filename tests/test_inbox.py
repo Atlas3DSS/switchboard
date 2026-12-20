@@ -182,7 +182,7 @@ class LeadRoutingTests(unittest.TestCase):
         import json
         import threading
         from http.server import ThreadingHTTPServer
-        from switchboard import hub as hubmod
+        from switchboard import barrier, hub as hubmod
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), hubmod.make_handler(self.h))
         threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -192,7 +192,11 @@ class LeadRoutingTests(unittest.TestCase):
         try:
             def post(path, body):
                 c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-                c.request("POST", path, json.dumps(body), {"Content-Type": "application/json", "Host": f"127.0.0.1:{port}"})
+                c.request("POST", path, json.dumps(body), {
+                    "Content-Type": "application/json",
+                    "Host": f"127.0.0.1:{port}",
+                    barrier.OWNER_TOKEN_HEADER: self.h.owner_token,
+                })
                 r = c.getresponse()
                 return r.status, json.loads(r.read().decode())
 
@@ -279,6 +283,7 @@ class BlockingAttestationTests(unittest.TestCase):
         from http.server import ThreadingHTTPServer
         from switchboard import hub as hubmod
 
+        self._cur_owner_token = h.owner_token
         srv = ThreadingHTTPServer(("127.0.0.1", 0), hubmod.make_handler(h))
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         port = srv.server_port
@@ -289,11 +294,14 @@ class BlockingAttestationTests(unittest.TestCase):
     def _req(self, port, method, path, body=None, headers=None):
         import http.client
         import json
+        from switchboard import barrier
 
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
         hdrs = {"Host": f"127.0.0.1:{port}"}
         if body is not None:
             hdrs["Content-Type"] = "application/json"
+        if not (headers and "X-Switchboard-Agent" in headers) and getattr(self, "_cur_owner_token", None):
+            hdrs[barrier.OWNER_TOKEN_HEADER] = self._cur_owner_token
         if headers:
             hdrs.update(headers)
         c.request(method, path, json.dumps(body) if body is not None else None, hdrs)
@@ -476,7 +484,7 @@ class BlockingAttestationTests(unittest.TestCase):
         srv, port, old_hosts = self._start_server(h)
         try:
             # Agent a1 files a blocking attestation
-            with mock.patch.object(barrier, "identify", return_value=barrier.Caller(999, "a1", False, False)):
+            with mock.patch.object(barrier, "identify", return_value=barrier.Caller(999, "a1", False, False, True, True)):
                 st, d = self._req(port, "POST", "/api/decisions",
                                   {"question": "Confirm?", "options": ["Yes", "No"], "blocking": True, "timeout": 30},
                                   headers={"X-Switchboard-Agent": "a1"})
@@ -489,12 +497,12 @@ class BlockingAttestationTests(unittest.TestCase):
                                        headers={"X-Switchboard-Agent": "a1"})
                 self.assertEqual(st_done, 409)
             # Another project's agent b1 CANNOT read/wait or cancel a1's decision
-            with mock.patch.object(barrier, "identify", return_value=barrier.Caller(998, "b1", False, False)):
+            with mock.patch.object(barrier, "identify", return_value=barrier.Caller(998, "b1", False, False, True, True)):
                 st_b, _ = self._req(port, "POST", f"/api/decisions/{d['id']}/cancel", {},
                                     headers={"X-Switchboard-Agent": "b1"})
                 self.assertEqual(st_b, 409)
             # a1 CAN cancel its own blocking decision (e.g. on SIGINT cleanup)
-            with mock.patch.object(barrier, "identify", return_value=barrier.Caller(999, "a1", False, False)):
+            with mock.patch.object(barrier, "identify", return_value=barrier.Caller(999, "a1", False, False, True, True)):
                 st_c, can = self._req(port, "POST", f"/api/decisions/{d['id']}/cancel", {"reason": "caller stopped"},
                                       headers={"X-Switchboard-Agent": "a1"})
                 self.assertEqual((st_c, can["state"]), (200, "cancelled"))
@@ -509,7 +517,8 @@ class BlockingAttestationTests(unittest.TestCase):
         import subprocess
         import threading
         import time
-        from switchboard import hub as hubmod
+        from unittest import mock
+        from switchboard import barrier, hub as hubmod
 
         sb_bin = os.path.join(os.path.dirname(HERE), "bin", "sb")
         h = new_hub()
@@ -518,46 +527,48 @@ class BlockingAttestationTests(unittest.TestCase):
         env["SB_HUB"] = f"http://127.0.0.1:{port}"
         env["SB_AGENT"] = "a1"
         try:
-            # 1. Answered -> ANSWERED:B (exit 0)
-            p1 = subprocess.Popen([sys.executable, sb_bin, "ask", "--block", "--timeout", "15",
-                                   "--options", "A,B,C", "Pick one?"],
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
-            for _ in range(50):
-                decs = h.s.decisions(open_only=True)
-                if decs:
-                    break
-                time.sleep(0.05)
-            self.assertEqual(len(decs), 1)
-            h.answer(decs[0]["id"], "B", by="owner")
-            out1, err1 = p1.communicate(timeout=10)
-            self.assertEqual(p1.returncode, 0, err1)
-            self.assertEqual(out1.strip(), "ANSWERED:B")
+            with mock.patch.object(barrier, "identify", return_value=barrier.Caller(999, "a1", False, False, True, True)):
+                # 1. Answered -> ANSWERED:B (exit 0)
+                p1 = subprocess.Popen([sys.executable, sb_bin, "ask", "--block", "--timeout", "15",
+                                       "--options", "A,B,C", "Pick one?"],
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+                for _ in range(50):
+                    decs = h.s.decisions(open_only=True)
+                    if decs:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(len(decs), 1)
+                h.answer(decs[0]["id"], "B", by="owner")
+                out1, err1 = p1.communicate(timeout=10)
+                self.assertEqual(p1.returncode, 0, err1)
+                self.assertEqual(out1.strip(), "ANSWERED:B")
 
-            # 2. Timeout -> IGNORED (exit 124) with --json
-            p2 = subprocess.run([sys.executable, sb_bin, "ask", "--block", "--timeout", "1", "--json",
-                                 "--options", "Yes,No", "Timeout test?"],
-                                capture_output=True, text=True, env=env, timeout=10)
-            self.assertEqual(p2.returncode, 124, p2.stderr)
-            j2 = json.loads(p2.stdout)
-            self.assertEqual((j2["status"], j2["token"], j2["timed_out"], j2["exit_code"]),
-                             ("IGNORED", "IGNORED", True, 124))
+                # 2. Timeout -> IGNORED (exit 124) with --json
+                p2 = subprocess.run([sys.executable, sb_bin, "ask", "--block", "--timeout", "1", "--json",
+                                     "--options", "Yes,No", "Timeout test?"],
+                                    capture_output=True, text=True, env=env, timeout=10)
+                self.assertEqual(p2.returncode, 124, p2.stderr)
+                j2 = json.loads(p2.stdout)
+                self.assertEqual((j2["status"], j2["token"], j2["timed_out"], j2["exit_code"]),
+                                 ("IGNORED", "IGNORED", True, 124))
 
-            # 3. SIGINT -> CANCELLED (exit 2) and releases dispatch hold
-            p3 = subprocess.Popen([sys.executable, sb_bin, "ask", "--block", "--timeout", "30",
-                                   "--pause-dispatch", "--options", "Go,Stop", "Interrupt test?"],
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
-            for _ in range(50):
-                decs = h.s.decisions(open_only=True)
-                if decs:
-                    break
-                time.sleep(0.05)
-            self.assertEqual(len(decs), 1)
-            self.assertIsNotNone(inbox.dispatch_paused(h.s, project="alpha"))
-            p3.send_signal(signal.SIGINT)
-            out3, err3 = p3.communicate(timeout=10)
-            self.assertEqual(p3.returncode, 2, err3)
-            self.assertEqual(out3.strip(), "CANCELLED")
-            self.assertEqual(h.s.decision(decs[0]["id"])["state"], "cancelled")
+                # 3. SIGINT -> CANCELLED (exit 2) and releases dispatch hold
+                p3 = subprocess.Popen([sys.executable, sb_bin, "ask", "--block", "--timeout", "30",
+                                       "--pause-dispatch", "--options", "Go,Stop", "Interrupt test?"],
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+                for _ in range(50):
+                    decs = h.s.decisions(open_only=True)
+                    if decs:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(len(decs), 1)
+                self.assertIsNotNone(inbox.dispatch_paused(h.s, project="alpha"))
+                time.sleep(0.2)  # let sb receive the POST response and enter the /wait loop
+                p3.send_signal(signal.SIGINT)
+                out3, err3 = p3.communicate(timeout=10)
+                self.assertEqual(p3.returncode, 2, err3)
+                self.assertEqual(out3.strip(), "CANCELLED")
+                self.assertEqual(h.s.decision(decs[0]["id"])["state"], "cancelled")
             self.assertIsNone(inbox.dispatch_paused(h.s, project="alpha"))
         finally:
             hubmod.ALLOWED_HOSTS = old_hosts

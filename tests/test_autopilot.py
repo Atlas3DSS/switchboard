@@ -241,14 +241,21 @@ class AutopilotTests(unittest.TestCase):
             "antigravity": {"limits": [{"key": "week", "used": 95}]},
             "antigravity-two": {"limits": [{"key": "week", "used": 87}]},
         }
-        # Exhausted (both >= 98%) -> auto-engages
-        use_exhausted = {
+        # Graceful drain-to-zero: 99% still has 1% base tokens remaining -> stays off
+        use_draining = {
             "antigravity": {"limits": [{"key": "week", "used": 100}]},
             "antigravity-two": {"limits": [{"key": "week", "used": 99}]},
+        }
+        # Exhausted (both at 100% -> 0% remaining) -> auto-engages
+        use_exhausted = {
+            "antigravity": {"limits": [{"key": "week", "used": 100}]},
+            "antigravity-two": {"limits": [{"key": "week", "used": 100}]},
         }
         with mock.patch.object(discovery, "accounts", return_value=fake_accts):
             st1 = autopilot.sync_credit_guard(self.hub, use=use_ok)
             self.assertFalse(st1.get("active"))
+            st1b = autopilot.sync_credit_guard(self.hub, use=use_draining)
+            self.assertFalse(st1b.get("active"))
             st2 = autopilot.sync_credit_guard(self.hub, use=use_exhausted)
             self.assertTrue(st2.get("active"))
             self.assertEqual(self.hub.s.agent("worker-1")["paused"], 1)

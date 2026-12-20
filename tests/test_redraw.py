@@ -3,15 +3,20 @@ import json
 import time
 import unittest
 
-from switchboard import terminals
+from switchboard import ptyholder, terminals
 from switchboard.terminals import (
+    BRACKETED_PASTE_OFF,
+    BRACKETED_PASTE_ON,
     CLEAR_SCREEN,
     SYNC_BEGIN,
     SYNC_END,
     BrowserStreamFilter,
     Term,
+    atomic_replay,
     balance_sync,
+    bracketed_paste_state,
     clean_tail,
+    inject_bracketed_paste,
 )
 
 
@@ -139,6 +144,121 @@ class RedrawTests(unittest.TestCase):
         time.sleep(0.1)
         self.assertEqual(term.size, (100, 30))
         self.assertEqual(sent[-1], (b"r", {"cols": 100, "rows": 30}))
+
+    def test_bracketed_paste_preserved_across_truncation_and_sync(self):
+        big = BRACKETED_PASTE_ON + (b"line of output\n" * 20000)
+        self.assertIs(bracketed_paste_state(big), True)
+        # Tail alone loses the startup ?2004h, but atomic_replay re-emits it inside SYNC_END.
+        tail_only = clean_tail(big, 4096)
+        self.assertIsNone(bracketed_paste_state(tail_only))
+        replayed = atomic_replay(big, max_bytes=4096)
+        self.assertTrue(replayed.endswith(SYNC_END))
+        self.assertFalse(_is_unbalanced_sync(replayed))
+        self.assertIs(bracketed_paste_state(replayed), True)
+        # Explicit False overrides and keeps SYNC_END trailing.
+        off = inject_bracketed_paste(SYNC_BEGIN + b"hi" + BRACKETED_PASTE_ON + SYNC_END, False)
+        self.assertTrue(off.endswith(SYNC_END))
+        self.assertIs(bracketed_paste_state(off), False)
+
+    def test_stream_filter_preserves_bracketed_paste_on_trimmed_burst(self):
+        f = BrowserStreamFilter(trim_max=8192, hold_max_s=0.45)
+        huge = SYNC_BEGIN + BRACKETED_PASTE_ON + (b"line of output\n" * 1500) + SYNC_END
+        frames, _ = f.feed(huge, now=1.0)
+        self.assertEqual(len(frames), 1)
+        self.assertTrue(frames[0].endswith(SYNC_END))
+        self.assertIs(bracketed_paste_state(frames[0]), True)
+
+    def test_term_and_ptyholder_track_split_bracketed_paste_and_defaults(self):
+        st, carry = ptyholder.scan_bracketed_paste(b"abc\x1b[?20")
+        self.assertIsNone(st)
+        st, carry = ptyholder.scan_bracketed_paste(b"04hxyz", carry, st)
+        self.assertIs(st, True)
+        st, carry = ptyholder.scan_bracketed_paste(b"\x1b[?2004l", carry, st)
+        self.assertIs(st, False)
+
+        # Detached agent whose 2MB log rotated past startup ?2004h still defaults True for agent CLIs.
+        t_agy = Term("a1", {})
+        t_agy.provider = "antigravity"
+        t_agy.update_bracketed_paste(b"plain rotated output", is_initial=True)
+        self.assertIs(t_agy.bracketed_paste, True)
+        t_agy.update_bracketed_paste(b"\x1b[?2004l")
+        self.assertIs(t_agy.bracketed_paste, False)
+        t_agy.update_bracketed_paste(b"\x1b[?20")
+        t_agy.update_bracketed_paste(b"04h")
+        self.assertIs(t_agy.bracketed_paste, True)
+
+        # Shell with no ?2004h marker does not force-enable bracketed paste.
+        t_sh = Term("sh1", {})
+        t_sh.provider = "shell"
+        t_sh.update_bracketed_paste(b"plain output", is_initial=True)
+        self.assertIsNone(t_sh.bracketed_paste)
+
+    def test_unfocused_ws_pauses_live_frames_and_resyncs_atomically_on_focus(self):
+        import os, queue, tempfile, threading
+        from switchboard import ws as wsmod
+        from switchboard.hub import Hub
+        from switchboard.store import Store
+
+        class FakeWS:
+            def __init__(self):
+                self.closed = False
+                self.sending_since = 0.0
+                self.sent = []
+                self._rx = queue.Queue()
+            def send(self, data):
+                self.sent.append(data)
+            def recv(self):
+                item = self._rx.get(timeout=5.0)
+                if item is None:
+                    raise ConnectionError("closed")
+                return item
+            def push_text(self, obj):
+                self._rx.put((wsmod.TEXT, json.dumps(obj).encode()))
+            def close(self):
+                self.closed = True
+                self._rx.put(None)
+            def abort(self):
+                self.close()
+
+        tmp = tempfile.mkdtemp(prefix="sbvis-")
+        h = Hub(Store(os.path.join(tmp, "hub.db")))
+        h.s.upsert_project({"id": "p", "name": "P"})
+        h.s.add_agent({"id": "a1", "project": "p", "title": "a1", "provider": "antigravity", "account": "x",
+                       "mode": "terminal", "session_id": None, "cwd": tmp, "state": "idle"})
+        t = Term("a1", {"pid": 123, "started_at": time.time()})
+        t.provider = "antigravity"
+        t.buf.extend(b"initial screen\r\n")
+        h.t.terms["a1"] = t
+        sock = FakeWS()
+        th = threading.Thread(target=h.terminal_session, args=(sock, h.s.agent("a1"), False), daemon=True)
+        th.start()
+        deadline = time.time() + 3.0
+        while len(sock.sent) < 2 and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertGreaterEqual(len(sock.sent), 2)
+
+        sock.push_text({"t": "vis", "active": False})
+        time.sleep(0.05)
+        n_before = len(sock.sent)
+        for i in range(20):
+            chunk = f"spinner tick {i}\r\n".encode()
+            with t.lock:
+                t.buf.extend(chunk)
+                listeners = list(t.listeners)
+            for fn in listeners:
+                fn("o", chunk)
+        time.sleep(0.15)
+        self.assertEqual(len(sock.sent), n_before, "unfocused WS must not push live terminal frames")
+
+        sock.push_text({"t": "vis", "active": True})
+        deadline = time.time() + 3.0
+        while len(sock.sent) < n_before + 3 and time.time() < deadline:
+            time.sleep(0.02)
+        new_frames = sock.sent[n_before:]
+        self.assertTrue(any(isinstance(x, str) and '"resync_atomic"' in x for x in new_frames), new_frames)
+        self.assertTrue(any(isinstance(x, bytes) and b"spinner tick 19" in x for x in new_frames), new_frames)
+        sock.close()
+        th.join(timeout=3.0)
 
 
 if __name__ == "__main__":

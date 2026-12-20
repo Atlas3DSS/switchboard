@@ -54,6 +54,9 @@ browser ──HTTP/WebSocket──▶ hub (hub.py) ──unix socket──▶ pt
 | `ghost.py` | ghost agents: sealed to their own task, erased when removed |
 | `kill.py` | removing a project entirely: agents, conversations and hub records; files stay |
 | `colab.py` | Google Colab compute units on the Antigravity account card, read from the `colab` CLI |
+| `airlock.py` | Cross-Project Airlock: `S=0` envelopes on cross-project delivery, anti-spoof sanitization, and fail-closed break escalations |
+| `oofda.py`, `oodpfa.py` | deterministic fail-closed 5-phase OOFDA and 6-phase OODPFA launch gates with SHA-256 hash-chained receipts |
+| `write_guard.py`, `subagent_guard.py`, `nlp_router.py`, `provider_ban.py` | PreToolUse + hub guards (`bin/sb-pretool-guard`): lead-only outside-write enforcement, subagent hard lock, Pre-LLM `<2 ms` NLP spawn classifier/router, and categorical network-wide provider ban |
 
 ## Accounts and providers
 
@@ -118,6 +121,11 @@ GET  /api/memory?project=              GET /api/memory/<n>     POST /api/helpers
 GET  /api/ledger/<scope>[/render|verify|lessons|proposals]     POST /api/ledger/<scope>/propose|revoke
 GET  /api/branches[/<id>]              POST /api/branches {scope, task, stages, branch_cmd, verify_cmd}
 GET  /api/insights?range=7d&project=   POST /api/projects/<id>/outside {read?, write?}   …/reads {reads}
+GET  /api/airlock[/breaks[/<id>]]      POST /api/airlock (owner) | /api/airlock/escalate | /api/airlock/breaks/<id>/resolve
+GET  /api/oofda[/<id>]                 POST /api/oofda/trigger | /api/oofda/<id>/advance | /api/oofda/<id>/override (owner) | /api/oofda/policy (owner)
+GET  /api/oodpfa[/<id>]                POST /api/oodpfa/trigger | /api/oodpfa/<id>/advance | /api/oodpfa/<id>/override (owner) | /api/oodpfa/policy (owner)
+GET  /api/subagent-lock                POST /api/subagent-lock (owner) | /api/subagent-lock/classify
+GET  /api/provider-ban                 POST /api/provider-ban (owner)
 ```
 
 Agents may call only the routes listed in `barrier.AGENT_ROUTES`, and only for their own project; everything else is

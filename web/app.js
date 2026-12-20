@@ -3,6 +3,19 @@
  * so focused inputs and open forms are never clobbered. Terminals: xterm.js (web/vendor) over /ws/agents/<id>. */
 'use strict';
 
+let winActive = !document.hidden && (typeof document.hasFocus !== 'function' || document.hasFocus());
+const LIVE_PANES = new Set();
+function setWinActive(on) {
+  const next = Boolean(on) && !document.hidden;
+  if (next === winActive) return;
+  winActive = next;
+  for (const p of LIVE_PANES) p.setWinActive(winActive);
+  if (winActive && typeof tick === 'function' && !ticking) { clearTimeout(tickTimer); tick(); }
+}
+window.addEventListener('focus', () => setWinActive(true));
+window.addEventListener('blur', () => setWinActive(false));
+document.addEventListener('visibilitychange', () => setWinActive(!document.hidden && (typeof document.hasFocus !== 'function' || document.hasFocus())));
+
 /* ---------- small DOM helpers ---------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
 const enc = encodeURIComponent;
@@ -162,12 +175,12 @@ const S = { ov: null, agents: new Map(), projects: new Map(), accounts: [], desk
 window.__sbTerms = {};
 
 /* model suggestions for the CLIs; API accounts suggest the models their endpoint listed during setup */
-const MODEL_HINTS = { claude: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'], codex: [], gemini: [], hermes: [], antigravity: ['gemini-pro-orchestrator-neon', 'gemini-4-neon-high', 'gemini-pro-orchestrator', 'gemini-4-carbon-high', 'gemini-4-hydrogen-high', 'gemini-3.8-flash-medium'] };
-const KIND_LABEL = { claude: 'Claude Code', codex: 'Codex', gemini: 'Gemini CLI', hermes: 'Hermes Agent', antigravity: 'Antigravity', api: 'built-in agent', shell: 'shell' };
-const AGENT_CLIS = ['claude', 'codex', 'gemini', 'hermes', 'antigravity'];
+const MODEL_HINTS = { claude: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'], codex: ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra'], gemini: [], hermes: [], antigravity: ['gemini-pro-orchestrator-neon', 'gemini-4-neon-high', 'gemini-4-neon-xhigh', 'gemini-pro-orchestrator', 'gemini-4-carbon-high', 'gemini-4-hydrogen-high', 'gemini-3.8-flash-medium'], 'atlas-ingine': [] };
+const KIND_LABEL = { claude: 'Claude Code', codex: 'Codex', gemini: 'Gemini CLI', hermes: 'Hermes Agent', antigravity: 'Antigravity', 'atlas-ingine': 'Atlas Omni', api: 'built-in agent', shell: 'shell' };
+const AGENT_CLIS = ['claude', 'codex', 'gemini', 'hermes', 'antigravity', 'atlas-ingine'];
 /* why an agent's queue is not moving, and for how long (paused, a choice open, a turn running, ...) */
 const queueWhy = (a) => `${a.paused ? 'paused' : a.queue_reason || 'waiting to type'}${a.queued_since ? ', oldest ' + ago(a.queued_since) : ''}`;  // interactive agent CLIs (switchboard/discovery.py AGENT_CLIS)
-const KIND_NAME = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini', hermes: 'Hermes', antigravity: 'Antigravity', api: 'built-in' };
+const KIND_NAME = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini', hermes: 'Hermes', antigravity: 'Antigravity', 'atlas-ingine': 'Atlas Omni', api: 'built-in' };
 const LIMIT_LABEL = { session: 'Session (5h)', weekly: 'Weekly', fable: 'Fable weekly', '5h': 'Session (5h)', wk: 'Weekly', Fable: 'Fable weekly' };
 const STATE_WORD = { busy: 'working', idle: 'idle', starting: 'starting', stopped: 'stopped' };
 
@@ -354,10 +367,12 @@ function isLocalHost() {
 
 /* Open a web URL or local file/folder path without xterm's broken "dangerous link" confirm + empty window.open().
    On localhost, routes through POST /api/open so http(s) loads in the desktop browser,
-   directories open in the file manager, and files/partial paths resolve against the agent's cwd and open cleanly. */
-async function openLink(raw, aid) {
+   directories open in the file manager, and files/partial paths resolve against the agent's cwd and open cleanly.
+   Ctrl+Click (opts.reveal) opens the item's containing folder instead of the item itself. */
+async function openLink(raw, aid, opts = {}) {
   const target = String(raw || '').trim();
   if (!target) return;
+  const reveal = !!(opts && opts.reveal);
   const isWeb = /^https?:\/\//i.test(target);
   if (isWeb && !isLocalHost()) {
     window.open(target, '_blank', 'noopener');
@@ -368,7 +383,7 @@ async function openLink(raw, aid) {
     return;
   }
   try {
-    const r = await api('POST', '/open', { target, agent: aid || null });
+    const r = await api('POST', '/open', { target, agent: aid || null, reveal });
     if (r && r.kind === 'dir') toast('Opened folder: ' + r.path);
     else if (r && r.kind === 'file') toast('Opened: ' + r.path);
     else if (r && r.kind === 'url') toast('Opened in browser');
@@ -465,7 +480,7 @@ function registerTerminalLinks(term, getAid) {
         links.push({
           range: { start: st, end: en },
           text: hit.text,
-          activate: () => openLink(hit.text, getAid()),
+          activate: (ev) => openLink(hit.text, getAid(), { reveal: !!(ev && (ev.ctrlKey || ev.metaKey)) }),
         });
       }
       callback(links.length ? links : undefined);
@@ -488,13 +503,13 @@ function inlineMd(text, aid = null) {
       out.push(h('strong', { text: t.slice(2, -2) }));
     } else if (t[0] === '[') {
       const lm = t.match(/^\[([^\]\n]+)\]\(([^)\s]+)\)$/);
-      const a = h('a', { href: lm[2], text: lm[1], class: 'md-link' });
-      a.addEventListener('click', (ev) => { ev.preventDefault(); openLink(lm[2], aid); });
+      const a = h('a', { href: lm[2], text: lm[1], class: 'md-link', title: 'Click to open · Ctrl+Click to open folder' });
+      a.addEventListener('click', (ev) => { ev.preventDefault(); openLink(lm[2], aid, { reveal: !!(ev && (ev.ctrlKey || ev.metaKey)) }); });
       out.push(a);
     } else {
       const url = trimLinkEnd(t);
-      const a = h('a', { href: url, text: url, class: 'md-link' });
-      a.addEventListener('click', (ev) => { ev.preventDefault(); openLink(url, aid); });
+      const a = h('a', { href: url, text: url, class: 'md-link', title: 'Click to open · Ctrl+Click to open folder' });
+      a.addEventListener('click', (ev) => { ev.preventDefault(); openLink(url, aid, { reveal: !!(ev && (ev.ctrlKey || ev.metaKey)) }); });
       out.push(a);
       if (url.length < t.length) out.push(t.slice(url.length));
     }
@@ -805,8 +820,10 @@ function markSet(toggle) {
     const on = !cur.use_credits;
     try {
       const r = await api('POST', `/agents/${enc(cur.id)}/credits`, { on });
-      const how = r.relaunched ? ' (relaunching)' : (r.busy_deferred ? ' (takes effect after current turn / next relaunch)' : '');
-      toast(`Extra usage credits ${on ? 'ON' : 'OFF'} for ${agentName(cur)}${how}`);
+      const armedOnly = on && r.use_credits_effective === false;
+      const how = r.relaunched ? ' (relaunching)' : (r.busy_deferred ? ' (takes effect after current turn / next relaunch)'
+        : (armedOnly ? ' (armed — held until all non-parked accounts hit 0% base)' : ''));
+      toast(`Extra usage credits ${on ? (armedOnly ? 'ARMED' : 'ON') : 'OFF'} for ${agentName(cur)}${how}`);
     } catch (err) { toast(err.message, 'err'); }
     tick();
   });
@@ -820,16 +837,20 @@ function markSet(toggle) {
         setCls(b, 'mk ' + m);
         if (!toggle) b.hidden = m === 'off';
         else setAttr(b, 'aria-pressed', m === 'on' ? 'true' : 'false');
-        setAttr(b, 'title', `${label}: ${what}. ` + (m === 'on' ? 'Pinned by you.' : m === 'auto' ? 'Chosen by Switchboard because nobody is pinned.' : 'Not this agent.')
+        setAttr(b, 'title', `${label}: ${what}. ` + (m === 'on' ? 'Pinned by you (exempt from idle collapse).' : m === 'auto' ? 'Chosen by Switchboard because nobody is pinned.' : 'Not this agent.')
           + (toggle ? (m === 'on' ? ' Click to unpin.' : ' Click to pin it here.') : ''));
       }
       const isAgy = !!(cur && cur.provider === 'antigravity');
       const credOn = isAgy && !!cur.use_credits;
+      const credEff = isAgy && !!cur.use_credits_effective;
       setCls(credBtn, 'mk cred ' + (credOn ? 'on' : 'off'));
       credBtn.hidden = !isAgy || (!toggle && !credOn);
       if (toggle) setAttr(credBtn, 'aria-pressed', credOn ? 'true' : 'false');
-      setAttr(credBtn, 'title', 'Extra usage credits (useG1Credits): ' + (credOn ? 'ON — this agent may spend account AI credits when free quota runs out.' : 'OFF — free subscription quota only.')
-        + (toggle ? (credOn ? ' Click to turn off.' : ' Click to turn on.') : ''));
+      const credState = !credOn ? 'OFF — free subscription quota only.'
+        : credEff ? 'ACTIVE — all non-parked accounts at 0% base; spending account AI credits.'
+        : `ARMED — held until all non-parked accounts hit 0% base (failover first, credits last${cur.use_credits_reason && cur.use_credits_reason.startsWith('base_tokens_remaining:') ? '; room on ' + cur.use_credits_reason.split(':')[1] : ''}).`;
+      setAttr(credBtn, 'title', 'Extra usage credits (useG1Credits): ' + credState
+        + (toggle ? (credOn ? ' Click to turn off.' : ' Click to arm/turn on.') : ''));
       el.hidden = !cur || (!toggle && !Object.keys(cur.marks || {}).length && !credOn);
     },
   };
@@ -984,11 +1005,14 @@ function projectCard(p0) {
         setCls(b, 'pc-node ' + n.state);
         setAttr(b, 'title', n.agent ? `${n.title}: ${n.agent} on ${n.running_provider}/${n.account} ${n.running_model || ''}, idle ${n.idle_hours ?? '?'} h. ${n.state === 'live' ? 'Open it (its session is kept).' : 'Click to clear and brief it.'}` : `${n.title}: empty. Click to start a clean one on ${n.provider} ${n.model}.`);
       }
-      const q = p.queue || {};
-      const qAct = (q.running || 0) + (q.claimed || 0) + (q.queued || 0);
-      setText(queueBtn, qAct ? `Queue: ${q.running || 0}r/${q.queued || 0}q` : 'Queue');
-      queueBtn.classList.toggle('warm', qAct > 0 && !(q.failed > 0));
-      queueBtn.classList.toggle('warn', (q.failed || 0) > 0);
+      const pq = p.queue || {};
+      const pqAct = pq.active || 0, pqRun = (pq.running || 0) + (pq.claimed || 0), pqQ = pq.queued || 0, pqFail = pq.failed || 0;
+      const pqLabel = pqAct || pqFail
+        ? `Queue: ${[pqRun && `${pqRun}r`, pqQ && `${pqQ}q`, pq.blocked && `${pq.blocked}b`, pqFail && `${pqFail}!`].filter(Boolean).join(' ')}`
+        : 'Queue';
+      setText(queueBtn, pqLabel);
+      setCls(queueBtn, 'pc-node queue' + (pqRun ? ' live' : pqQ ? ' warm' : '') + (pqFail ? ' warn' : ''));
+      setAttr(queueBtn, 'title', `Canonical queue (sb queue --project ${pid}): ${pqRun} running/claimed, ${pqQ} queued, ${pq.blocked || 0} blocked, ${pqFail} failed`);
       addBtn._extras = p.node_extras || [];
       setText(addBtn, `Fold ${addBtn._extras.length} outside the seats`); addBtn.hidden = !addBtn._extras.length;
       const list = projectAgents(pid);
@@ -1586,9 +1610,12 @@ function agentPicker(pid) {
   };
 }
 
+const PANE_DRAFTS = new Map();  // agentId -> unsent text in the pane composer bar
+
 function makePane(idx, pid, view) {
   let id = null;
   let cur = null;
+  let composeOpen = lsGet('sb.compose') !== '0';
   const dot = stateDot();
   const picker = agentPicker(pid);
   const st = h('span', { class: 'pn-state' });
@@ -1601,6 +1628,7 @@ function makePane(idx, pid, view) {
   memBtn.onclick = () => { const a = id && S.agents.get(id); if (a) openMemFiles(a.project, id); };
   const rewBtn = h('button', { class: 'pbtn', type: 'button', text: 'Transcript', title: 'Rewind this agent to the moment before one of its messages, or edit any entry of its transcript', hidden: true });
   rewBtn.onclick = () => { if (id) openRewind(id); };
+  const compBtn = h('button', { class: 'pbtn', type: 'button', text: 'Input', title: 'Show or hide the editable input bar (Select, Copy, Cut, Paste, Delete before Enter)', hidden: true });
   const rdrBtn = h('button', { class: 'pbtn', type: 'button', text: '↻', title: 'Force-redraw this terminal (clears display glitches without interrupting the agent)', hidden: true });
   rdrBtn.onclick = () => redrawPane();
   const blindBtn = h('button', { class: 'pbtn blind-btn', type: 'button', text: 'Blind', title: 'Blind Curtain: mask all PTY & transcript text and show only owner-required interactive prompts', hidden: true });
@@ -1618,7 +1646,7 @@ function makePane(idx, pid, view) {
   const mks = markSet(true);
   const renBtn = h('button', { class: 'pbtn rn-btn', type: 'button', text: '✎', title: 'Rename this panel (no relaunch; the id other agents write to stays the same)', hidden: true });
   renBtn.onclick = () => renameInline(picker.el, cur);
-  const hdr = h('div', { class: 'pn-h' }, num, dot, picker.el, renBtn, mks.el, st, conn, queueBtn, note, h('span', { class: 'spacer' }), meta, blindBtn, attLbl, ctxBtn, memBtn, rewBtn, rdrBtn);
+  const hdr = h('div', { class: 'pn-h' }, num, dot, picker.el, renBtn, mks.el, st, conn, queueBtn, note, h('span', { class: 'spacer' }), meta, blindBtn, attLbl, ctxBtn, memBtn, rewBtn, compBtn, rdrBtn);
   const rcHead = h('span', { class: 'rc-head' });
   const rcBody = h('div', { class: 'rc-body', hidden: true });
   const rcMore = h('button', { class: 'pbtn', type: 'button', text: 'Details' });
@@ -1662,6 +1690,7 @@ function makePane(idx, pid, view) {
     recap.hidden = false; scheduleFit();
   }
   const box = h('div', { class: 'term' });
+  const omniBox = h('div', { class: 'term', hidden: true });
   const ovMsg = h('div', { class: 'ov-msg' });
   const ovBtn = h('button', { class: 'btn primary', type: 'button' });
   const overlay = h('div', { class: 'ovl', hidden: true }, h('div', { class: 'ov-box' }, ovMsg, ovBtn));
@@ -1673,13 +1702,21 @@ function makePane(idx, pid, view) {
     h('div', { class: 'bc-card' },
       h('div', { class: 'bc-badge', text: 'BLIND CURTAIN · ACTION-ONLY' }),
       bcStatus, bcPrompt, bcActions, bcUnmask));
-  const el = h('section', { class: 'pane', hidden: true }, hdr, recap, h('div', { class: 'termwrap' }, box, overlay, blindCurtain));
+  const compIn = h('textarea', {
+    class: 'pn-in', rows: '1', spellcheck: 'true',
+    'aria-label': 'Compose message for terminal',
+    placeholder: 'Type or paste here (Select · Copy · Cut · Delete · Shift+Enter newline · Enter sends)',
+  });
+  const compSend = h('button', { class: 'pbtn primary pn-send', type: 'button', text: 'Send', title: 'Send to terminal (Enter)' });
+  const compBar = h('div', { class: 'pn-comp', hidden: true }, compIn, compSend);
+  const el = h('section', { class: 'pane', hidden: true }, hdr, recap, h('div', { class: 'termwrap' }, box, omniBox, overlay, blindCurtain), compBar);
   el.addEventListener('mousedown', () => view.setFocus(idx));
   el.addEventListener('focusin', () => view.setFocus(idx));
   picker.el.addEventListener('change', () => { if (picker.el.value) view.pick(idx, picker.el.value); });
 
-  let term = null, fit = null, ws = null, visible = false, halted = false, retry = 0, retryTimer = null, refused = 0;
+  let term = null, fit = null, ws = null, omniPane = null, visible = false, halted = false, retry = 0, retryTimer = null, refused = 0;
   let ro = null, fitTimer = null, ovKind = null, lastSize = '', killed = false, unmaskPending = false, bcSig = '';
+  const isOmniAgent = (a) => !!(a && (a.provider === 'atlas-ingine' || a.mode === 'omni'));
   const urlBlind = () => {
     const q = new URLSearchParams(location.search).get('blind');
     if (q === '1' || q === 'true') return true;
@@ -1696,10 +1733,12 @@ function makePane(idx, pid, view) {
       unmaskPending = false;
       bcUnmask.hidden = true;
       bcSig = '';
-      box.hidden = false;
+      if (!isOmniAgent(cur)) box.hidden = false;
       return;
     }
+    // Enforce zero PTY/transcript leakage: tear down live streams and clear any buffered xterm state.
     disconnect();
+    teardownOmni();
     hideOverlay();
     if (term) term.reset();
     box.hidden = true;
@@ -1757,7 +1796,7 @@ function makePane(idx, pid, view) {
           unmaskPending = false;
           if (cur) cur = { ...cur, blind: false };
           syncBlindCurtain();
-          if (visible && !isBlind()) { ensureTerm(); connect(); }
+          if (visible && !isBlind()) { if (!mountOmniIfNeeded()) { ensureTerm(); connect(); } }
           tick();
         } catch (e) { toast(e.message, 'err'); revealBtn.disabled = false; }
       };
@@ -1780,6 +1819,23 @@ function makePane(idx, pid, view) {
       tick();
     } catch (e) { toast(e.message, 'err'); }
   };
+  function teardownOmni() {
+    if (omniPane) { omniPane.destroy(); omniPane = null; }
+    omniBox.hidden = true;
+    box.hidden = false;
+  }
+  function mountOmniIfNeeded() {
+    if (!visible || !id || !isOmniAgent(cur) || !window.AtlasOmni) return false;
+    disconnect();
+    hideOverlay();
+    box.hidden = true;
+    omniBox.hidden = false;
+    if (!omniPane) {
+      omniPane = window.AtlasOmni.mountPane(omniBox, id, { getProject: () => (cur && cur.project) || pid });
+    }
+    setConn('local');
+    return true;
+  }
 
   function sendJ(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
   function sendSize(force) {
@@ -1813,11 +1869,127 @@ function makePane(idx, pid, view) {
   async function startAndConnect() { await api('POST', `/agents/${enc(id)}/start`, {}); reconnect(); tick(); }
   function setConn(s) { setText(conn, s); setCls(conn, 'pn-conn ' + s.replace(/\W.*/, '')); }
 
+  let compHeight = 0;
+  function fitCompose() {
+    if (compBar.hidden) return;
+    compIn.style.height = 'auto';
+    const next = Math.min(180, Math.max(30, compIn.scrollHeight));
+    compIn.style.height = next + 'px';
+    if (next !== compHeight) { compHeight = next; scheduleFit(); }
+  }
+  function syncCompose() {
+    const canShow = Boolean(id && !isBlind() && !isOmniAgent(cur));
+    compBtn.hidden = !canShow;
+    setAttr(compBtn, 'aria-pressed', composeOpen ? 'true' : 'false');
+    const shouldHide = !(canShow && composeOpen);
+    if (compBar.hidden !== shouldHide) {
+      compBar.hidden = shouldHide;
+      compHeight = 0;
+      if (!shouldHide) fitCompose();
+      scheduleFit();
+    }
+  }
+  compBtn.onclick = () => {
+    composeOpen = !composeOpen;
+    lsSet('sb.compose', composeOpen ? '1' : '0');
+    syncCompose();
+    if (composeOpen && !compBar.hidden) compIn.focus();
+    else if (term) term.focus();
+  };
+
+  function bracketedPasteReady() {
+    return Boolean((term && term.modes && term.modes.bracketedPasteMode) ||
+      (cur && AGENT_CLIS.includes(cur.provider) && !isOmniAgent(cur)));
+  }
+  function sanitizePaste(raw) {
+    // Strip embedded CSI 200~/201~ so clipboard content can never break out of bracketed paste and submit early.
+    return String(raw || '').replace(/\x1b\[20[01]~/g, '').replace(/\r\n?/g, '\n');
+  }
+  function pasteText(raw) {
+    const clean = sanitizePaste(raw);
+    if (!clean) return;
+    if (bracketedPasteReady()) {
+      sendJ({ t: 'i', d: '\x1b[200~' + clean + '\x1b[201~' });
+      return;
+    }
+    // Program has bracketed paste off: never emit bare CR/LF from a paste so returns cannot force-send.
+    let safe = clean.replace(/\n+$/, '');
+    if (safe.includes('\n')) {
+      safe = safe.replace(/\n+/g, ' ');
+      toast('Newlines flattened (bracketed paste off) — press Enter to send');
+    }
+    if (safe) sendJ({ t: 'i', d: safe });
+  }
+  function sendComposer() {
+    const raw = compIn.value;
+    if (!raw || !raw.trim()) return;
+    if (!ws || ws.readyState !== 1) { toast('Terminal is not connected', 'err'); return; }
+    const clean = sanitizePaste(raw);
+    const targetSock = ws;
+    const targetId = id;
+    compIn.value = '';
+    if (id) PANE_DRAFTS.delete(id);
+    fitCompose();
+    if (bracketedPasteReady()) {
+      sendJ({ t: 'i', d: '\x1b[200~' + clean + '\x1b[201~' });
+      const settleMs = (clean.includes('\n') || clean.length > 200) ? 250 : 80;
+      setTimeout(() => {
+        if (ws === targetSock && id === targetId && ws && ws.readyState === 1) sendJ({ t: 'i', d: '\r' });
+      }, settleMs);
+    } else {
+      sendJ({ t: 'i', d: clean.replace(/\n/g, '\r') + '\r' });
+    }
+    compIn.focus();
+  }
+  function copyToCompose(text) {
+    if (!text) return;
+    if (!composeOpen) { composeOpen = true; lsSet('sb.compose', '1'); syncCompose(); }
+    if (compBar.hidden) return;
+    insertAtCursor(compIn, text);
+    if (id) PANE_DRAFTS.set(id, compIn.value);
+    fitCompose();
+  }
+  compIn.addEventListener('input', () => {
+    if (id) { if (compIn.value) PANE_DRAFTS.set(id, compIn.value); else PANE_DRAFTS.delete(id); }
+    fitCompose();
+  });
+  compIn.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.altKey && !e.metaKey && !e.isComposing) {
+      e.preventDefault();
+      sendComposer();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      compIn.blur();
+      if (term) term.focus();
+    }
+  });
+  compIn.addEventListener('paste', (e) => {
+    const items = e.clipboardData ? [...e.clipboardData.items] : [];
+    const img = items.find((it) => it.kind === 'file' && /^image\//.test(it.type));
+    if (!img) return;  // text pastes natively into textarea without sending
+    e.preventDefault();
+    const file = img.getAsFile();
+    if (!file) return;
+    if (file.size > 20 * 1024 * 1024) { toast('Image is over 20 MB', 'err'); return; }
+    api('POST', '/uploads', undefined, file).then((r) => {
+      if (!r || !r.path) throw new Error('upload returned no path');
+      insertAtCursor(compIn, r.path);
+      if (id) PANE_DRAFTS.set(id, compIn.value);
+      fitCompose();
+    }).catch((err) => toast('Image paste failed: ' + err.message, 'err'));
+  });
+  compIn.addEventListener('contextmenu', (e) => { e.preventDefault(); inputMenu(e.clientX, e.clientY, compIn); });
+  compSend.onclick = sendComposer;
+
   function onPaste(e) {
     const items = e.clipboardData ? [...e.clipboardData.items] : [];
     const img = items.find((it) => it.kind === 'file' && /^image\//.test(it.type));
-    if (!img) return;                        // text: xterm handles it (bracketed paste when the app enables 2004)
     e.preventDefault(); e.stopPropagation();
+    if (!img) {
+      const text = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
+      pasteText(text);
+      return;
+    }
     const file = img.getAsFile();
     if (!file) return;
     if (file.size > 20 * 1024 * 1024) { toast('Image is over 20 MB', 'err'); return; }
@@ -1828,30 +2000,33 @@ function makePane(idx, pid, view) {
     }).catch((err) => toast('Image paste failed: ' + err.message, 'err'));
   }
 
-  function copySelection() {
+  function copySelection(msg = 'Copied') {
     const sel = term.getSelection();
     if (!sel) return;
     // the browser's own copy (xterm fills it from its selection) plus the async API as a fallback
     try { document.execCommand('copy'); } catch (err) { /* not allowed here */ }
     if (navigator.clipboard) navigator.clipboard.writeText(sel).catch(() => {});
-    toast('Copied');
+    toast(msg);
   }
 
   function ensureTerm() {
     if (term) return;
     term = new Terminal({
       fontFamily: '"JetBrains Mono", "DejaVu Sans Mono", monospace', fontSize: 13, lineHeight: 1.0,
-      cursorBlink: true, scrollback: 10000, theme: TERM_THEME, macOptionIsMeta: true, allowProposedApi: false,
+      cursorBlink: false, scrollback: 10000, theme: TERM_THEME, macOptionIsMeta: true, allowProposedApi: false,
       linkHandler: {
         allowNonHttpProtocols: true,
-        activate(_ev, text) { openLink(text, id); },
+        activate(ev, text) { openLink(text, id, { reveal: !!(ev && (ev.ctrlKey || ev.metaKey)) }); },
       },
     });
     fit = new FitAddon.FitAddon();
     term.loadAddon(fit);
     registerTerminalLinks(term, () => id);
     term.open(box);
-    term.onData((d) => sendJ({ t: 'i', d }));
+    term.onData((d) => {
+      lastKeyMs = performance.now();
+      sendJ({ t: 'i', d });
+    });
     /* Clipboard like a desktop terminal: Ctrl+C copies while text is selected (otherwise it still interrupts the
        CLI), Ctrl+Shift+C always copies; Ctrl+V / Ctrl+Shift+V / Shift+Insert paste through the browser's paste
        event (text goes to the CLI, images are uploaded). Returning false hands the key to the browser. */
@@ -1860,6 +2035,10 @@ function makePane(idx, pid, view) {
       if (e.type !== 'keydown' || e.altKey || e.metaKey) return true;
       if (e.ctrlKey && e.code === 'KeyC' && (e.shiftKey || term.hasSelection())) {
         copySelection();
+        return false;
+      }
+      if (e.ctrlKey && !e.shiftKey && e.code === 'KeyX' && term.hasSelection()) {
+        copySelection('Copied selection — use the input bar below to cut/delete while editing');
         return false;
       }
       if ((e.ctrlKey && e.code === 'KeyV') || (e.shiftKey && !e.ctrlKey && e.code === 'Insert')) return false;
@@ -1880,14 +2059,43 @@ function makePane(idx, pid, view) {
       return true;
     });
     box.addEventListener('paste', onPaste, true);
-    box.addEventListener('contextmenu', (e) => { e.preventDefault(); termMenu(e.clientX, e.clientY, term, redrawPane); });
+    box.addEventListener('contextmenu', (e) => { e.preventDefault(); termMenu(e.clientX, e.clientY, term, redrawPane, pasteText, copyToCompose); });
     ro = new ResizeObserver(scheduleFit);
     ro.observe(box);
     if (id) window.__sbTerms[id] = term;
   }
 
+  let rxChunks = [], rxRaf = 0, lastKeyMs = 0;
+  function clearRx() {
+    if (rxRaf) { cancelAnimationFrame(rxRaf); rxRaf = 0; }
+    rxChunks = [];
+  }
+  function flushRx() {
+    rxRaf = 0;
+    if (!rxChunks.length || !term || !winActive) { rxChunks = []; return; }
+    if (rxChunks.length === 1) {
+      const only = rxChunks[0]; rxChunks = [];
+      term.write(only);
+      return;
+    }
+    let total = 0;
+    for (const c of rxChunks) total += c.byteLength;
+    const merged = new Uint8Array(total);
+    let off = 0;
+    for (const c of rxChunks) { merged.set(c, off); off += c.byteLength; }
+    rxChunks = [];
+    term.write(merged);
+  }
+  const liveHandle = {
+    setWinActive(active) {
+      if (!active) clearRx();
+      sendJ({ t: 'vis', active: Boolean(active) });
+    },
+  };
+
   function connect() {
     clearTimeout(retryTimer);
+    clearRx();
     if (!visible || ws || killed || !id || isBlind()) return;
     halted = false;
     if (ovKind === 'offline' || ovKind === 'empty') hideOverlay();
@@ -1896,6 +2104,7 @@ function makePane(idx, pid, view) {
     sock.binaryType = 'arraybuffer';
     let opened = false;
     ws = sock;
+    LIVE_PANES.add(liveHandle);
     setConn(retry ? 'reconnecting…' : 'connecting…');
     sock.onopen = () => {
       if (sock !== ws) return;
@@ -1903,10 +2112,22 @@ function makePane(idx, pid, view) {
       term.reset();                       // the hub replays scrollback on every open
       term._sbReplay = true;              // until the status line that follows the replay (OSC 52 handler)
       fitNow(true);
+      if (!winActive) sendJ({ t: 'vis', active: false });
     };
     sock.onmessage = (ev) => {
       if (sock !== ws) return;
-      if (typeof ev.data !== 'string') { term.write(new Uint8Array(ev.data)); return; }
+      if (typeof ev.data !== 'string') {
+        if (!winActive && !term._sbReplay) return;  // zero redraws while unfocused; hub sends atomic resync on focus
+        const chunk = new Uint8Array(ev.data);
+        if (term._sbReplay || performance.now() - lastKeyMs < 400) {
+          if (rxChunks.length) flushRx();
+          term.write(chunk);
+        } else {
+          rxChunks.push(chunk);
+          if (!rxRaf) rxRaf = requestAnimationFrame(flushRx);
+        }
+        return;
+      }
       let m;
       try { m = JSON.parse(ev.data); } catch (e) { return; }
       if (term._sbReplay) term.write('', () => { term._sbReplay = false; });  // after the replay has been parsed
@@ -1915,6 +2136,8 @@ function makePane(idx, pid, view) {
     sock.onclose = async () => {
       if (sock !== ws) return;
       ws = null;
+      LIVE_PANES.delete(liveHandle);
+      clearRx();
       if (!visible || halted || killed) { setConn(''); return; }
       // A hub that does not answer at all is restarting: keep trying. Only a hub that answers and still turns the
       // terminal away (404 / no such route) counts as a refusal.
@@ -1932,6 +2155,8 @@ function makePane(idx, pid, view) {
   }
   function disconnect() {
     clearTimeout(retryTimer);
+    clearRx();
+    LIVE_PANES.delete(liveHandle);
     if (ws) { const s = ws; ws = null; try { s.close(); } catch (e) { /* ignore */ } }
     halted = false; retry = 0; refused = 0; setConn('');
   }
@@ -1939,12 +2164,14 @@ function makePane(idx, pid, view) {
 
   function onStatus(m) {
     if (m.t === 'resync') {
+      clearRx();
       term.reset();
       term._sbReplay = true;
       return;
     }
     if (m.t === 'resync_atomic') {
       // Atomic DEC 2026 synchronized reset+replay follows in one binary frame: no blank term.reset() flash.
+      clearRx();
       term._sbReplay = true;
       return;
     }
@@ -1983,6 +2210,7 @@ function makePane(idx, pid, view) {
     setText(note, bits.join(' · ')); setAttr(note, 'title', bits.join('\n'));
     paintRecap(id && !bl ? a.recap : null);
     syncBlindCurtain();
+    syncCompose();
     setText(meta, !id ? '' : [a.account, a.model ? a.model.replace(/^claude-/, '') : '', a.project !== pid && a.project ? projName(a.project) : ''].filter(Boolean).join(' · '));
   }
 
@@ -1993,14 +2221,21 @@ function makePane(idx, pid, view) {
     setAgent(newId) {
       newId = newId || null;
       if (newId === id) return;
-      disconnect(); hideOverlay();
+      if (id) {
+        if (compIn.value) PANE_DRAFTS.set(id, compIn.value); else PANE_DRAFTS.delete(id);
+      }
+      disconnect(); teardownOmni(); hideOverlay();
       if (id && window.__sbTerms[id] === term) delete window.__sbTerms[id];
       id = newId;
       cur = id ? (S.agents.get(id) || { id, state: 'stopped' }) : null;
-      if (term) { term.reset(); if (id) window.__sbTerms[id] = term; }
+      compIn.value = id ? (PANE_DRAFTS.get(id) || '') : '';
+      if (term) { term.reset(); if (id && !isOmniAgent(cur)) window.__sbTerms[id] = term; }
       picker.fill(id); paintState();
+      fitCompose();
       if (!id) showOverlay('empty', 'Pick an agent for this pane.', '', null);
-      if (visible && !isBlind()) { ensureTerm(); connect(); }
+      if (visible && !isBlind()) {
+        if (!mountOmniIfNeeded()) { ensureTerm(); connect(); }
+      }
     },
     update() {
       const wasBlind = isBlind();
@@ -2008,9 +2243,12 @@ function makePane(idx, pid, view) {
         const a = S.agents.get(id);
         const wasRunning = cur && cur.running;
         if (a) cur = a;
-        /* relaunched elsewhere (account switch, sb send, Start) while we sat on the exit overlay */
-        if (visible && !isBlind() && (wasBlind || (a && a.running && !wasRunning && (ovKind === 'exit' || ovKind === 'stopped')))) {
-          ensureTerm(); reconnect();
+        if (visible && !isBlind()) {
+          if (isOmniAgent(cur)) {
+            mountOmniIfNeeded();
+          } else if (wasBlind || (a && a.running && !wasRunning && (ovKind === 'exit' || ovKind === 'stopped'))) {
+            ensureTerm(); reconnect();
+          }
         }
       }
       picker.fill(id); paintState();
@@ -2019,21 +2257,29 @@ function makePane(idx, pid, view) {
       el.hidden = false;
       const was = visible;
       visible = true;
-      if (isBlind()) { syncBlindCurtain(); return; }
+      if (isBlind()) {
+        syncBlindCurtain();
+        return;
+      }
+      if (id && isOmniAgent(cur)) {
+        mountOmniIfNeeded();
+        return;
+      }
       ensureTerm();
       if (!was) { if (id) connect(); else showOverlay('empty', 'Pick an agent for this pane.', '', null); }
       requestAnimationFrame(() => {
+        fitCompose();
         fitNow(false);
         if (term && term.rows > 0) {
           try { term.refresh(0, term.rows - 1); } catch (e) { /* ignore */ }
         }
       });
     },
-    hide() { el.hidden = true; visible = false; disconnect(); },
-    focus() { if (term) term.focus(); },
+    hide() { el.hidden = true; visible = false; disconnect(); teardownOmni(); },
+    focus() { if (omniPane) omniPane.focus(); else if (term) term.focus(); },
     setFocused(on) { el.classList.toggle('focus', on); },
     destroy() {
-      killed = true; visible = false; disconnect(); clearTimeout(fitTimer);
+      killed = true; visible = false; disconnect(); teardownOmni(); clearTimeout(fitTimer);
       if (ro) ro.disconnect();
       if (id && window.__sbTerms[id] === term) delete window.__sbTerms[id];
       if (term) { term.dispose(); term = null; }
@@ -2041,36 +2287,108 @@ function makePane(idx, pid, view) {
   };
 }
 
-/* right-click menu on a terminal: Copy / Paste / Select all (the desktop window has no menu of its own) */
+/* right-click menus for terminals and the pane composer (embedded desktop windows have no native menu) */
 let TMENU = null;
-function termMenu(x, y, term, onRedraw) {
+function ensureMenu() {
   if (!TMENU) {
     TMENU = h('div', { class: 'tmenu', role: 'menu', hidden: true });
     document.body.append(TMENU);
     document.addEventListener('mousedown', (e) => { if (!TMENU.contains(e.target)) TMENU.hidden = true; }, true);
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape') TMENU.hidden = true; }, true);
   }
+  return TMENU;
+}
+function showMenu(x, y, items) {
+  const m = ensureMenu();
+  m.replaceChildren(...items);
+  m.hidden = false;
+  const r = m.getBoundingClientRect();
+  m.style.left = Math.max(4, Math.min(x, innerWidth - r.width - 4)) + 'px';
+  m.style.top = Math.max(4, Math.min(y, innerHeight - r.height - 4)) + 'px';
+}
+function insertAtCursor(ta, text) {
+  ta.focus();
+  let ok = false;
+  try { ok = document.execCommand('insertText', false, text); } catch (_) { /* fallback below */ }
+  if (!ok) {
+    ta.setRangeText(text, ta.selectionStart, ta.selectionEnd, 'end');
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+}
+function termMenu(x, y, term, onRedraw, onPasteText, onCopyToCompose) {
   const close = () => { TMENU.hidden = true; term.focus(); };
   const item = (label, key, enabled, fn) => h('button', { type: 'button', role: 'menuitem', disabled: !enabled,
+    onmousedown: (e) => e.preventDefault(),
     onclick: () => { close(); fn(); } }, h('span', { text: label }), h('kbd', { text: key }));
   const items = [
     item('Copy', 'Ctrl+C', term.hasSelection(), () => {
       const sel = term.getSelection();
-      (navigator.clipboard ? navigator.clipboard.writeText(sel) : Promise.reject(new Error('no clipboard')))
-        .then(() => toast('Copied'), () => toast('Copy blocked here; select and press Ctrl+C', 'err'));
+      if (!sel) return;
+      try { document.execCommand('copy'); } catch (e) { /* ignore */ }
+      if (navigator.clipboard) navigator.clipboard.writeText(sel).catch(() => {});
+      toast('Copied');
     }),
     item('Paste', 'Ctrl+V', true, () => {
       (navigator.clipboard && navigator.clipboard.readText ? navigator.clipboard.readText() : Promise.reject(new Error('no clipboard')))
-        .then((t) => { if (t) term.paste(t); }, () => toast('This window does not let a menu read the clipboard; press Ctrl+V', 'err'));
+        .then((t) => { if (t) (onPasteText ? onPasteText(t) : term.paste(t)); }, () => toast('This window does not let a menu read the clipboard; press Ctrl+V', 'err'));
     }),
-    item('Select all', '', true, () => term.selectAll()),
   ];
+  if (onCopyToCompose) {
+    items.push(item('Copy to input', '', term.hasSelection(), () => {
+      const sel = term.getSelection();
+      if (sel) onCopyToCompose(sel);
+    }));
+  }
+  items.push(item('Select all', '', true, () => term.selectAll()));
   if (onRedraw) items.push(item('Redraw terminal', '', true, onRedraw));
-  TMENU.replaceChildren(...items);
-  TMENU.hidden = false;
-  const r = TMENU.getBoundingClientRect();
-  TMENU.style.left = Math.min(x, innerWidth - r.width - 4) + 'px';
-  TMENU.style.top = Math.min(y, innerHeight - r.height - 4) + 'px';
+  showMenu(x, y, items);
+}
+function inputMenu(x, y, ta) {
+  const s0 = ta.selectionStart, s1 = ta.selectionEnd;
+  const hasSel = s1 > s0;
+  const close = () => { TMENU.hidden = true; ta.focus(); };
+  const restoreSel = () => { ta.focus(); ta.setSelectionRange(s0, s1); };
+  const item = (label, key, enabled, fn) => h('button', { type: 'button', role: 'menuitem', disabled: !enabled,
+    onmousedown: (e) => e.preventDefault(),
+    onclick: () => { close(); fn(); } }, h('span', { text: label }), h('kbd', { text: key }));
+  const items = [
+    item('Cut', 'Ctrl+X', hasSel, () => {
+      restoreSel();
+      const sel = ta.value.slice(s0, s1);
+      if (!sel) return;
+      let ok = false;
+      try { ok = document.execCommand('cut'); } catch (_) { /* fallback below */ }
+      if (navigator.clipboard) navigator.clipboard.writeText(sel).catch(() => {});
+      if (!ok && ta.value.slice(s0, s1) === sel) {
+        ta.setRangeText('', s0, s1, 'start');
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    }),
+    item('Copy', 'Ctrl+C', hasSel, () => {
+      restoreSel();
+      const sel = ta.value.slice(s0, s1);
+      if (!sel) return;
+      try { document.execCommand('copy'); } catch (_) { /* fallback below */ }
+      if (navigator.clipboard) navigator.clipboard.writeText(sel).catch(() => {});
+      toast('Copied');
+    }),
+    item('Paste', 'Ctrl+V', true, () => {
+      restoreSel();
+      (navigator.clipboard && navigator.clipboard.readText ? navigator.clipboard.readText() : Promise.reject(new Error('no clipboard')))
+        .then((t) => { if (t) insertAtCursor(ta, t); }, () => toast('This window does not let a menu read the clipboard; press Ctrl+V', 'err'));
+    }),
+    item('Delete', 'Del', hasSel, () => {
+      restoreSel();
+      let ok = false;
+      try { ok = document.execCommand('delete'); } catch (_) { /* fallback below */ }
+      if (!ok && ta.selectionEnd > ta.selectionStart) {
+        ta.setRangeText('', ta.selectionStart, ta.selectionEnd, 'start');
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    }),
+    item('Select all', 'Ctrl+A', ta.value.length > 0, () => { ta.focus(); ta.select(); }),
+  ];
+  showMenu(x, y, items);
 }
 
 /* controls for the focused pane's agent: account, model, project, stop, remove */
@@ -2532,6 +2850,12 @@ function projectView(pid, initialAgent) {
         setAttr(btn, 'aria-pressed', on ? 'true' : 'false');
         setAttr(btn, 'title', `${on ? 'On' : 'Off'}: this project's agents may ${on ? '' : 'not '}${verb} files outside its folder. Click to turn it ${on ? 'off' : 'on'}.`);
       }
+      const pq = (p && p.queue) || {};
+      const pqAct = pq.active || 0, pqRun = (pq.running || 0) + (pq.claimed || 0), pqQ = pq.queued || 0, pqFail = pq.failed || 0;
+      setText(queueBtn, pqAct ? `Queue · ${pqAct}` : 'Queue');
+      queueBtn.classList.toggle('on', pqAct > 0);
+      queueBtn.classList.toggle('warn', pqFail > 0);
+      setAttr(queueBtn, 'title', `Canonical project queue (sb queue): ${pqRun} running/claimed, ${pqQ} queued, ${pq.blocked || 0} blocked, ${pqFail} failed`);
       tabs.sync(projectAgents(pid));
       const withLimits = projectAgents(pid).filter((a) => a.provider !== 'shell');
       limCards.sync(withLimits); limEmpty.hidden = withLimits.length > 0;
@@ -2680,9 +3004,10 @@ function inboxRow() {
     } catch (err) { toast(err.message, 'err'); adoptSel.value = ''; }
   });
   async function cross(answer, quiet, cancel) {
-    const r = await api('POST', `/inbox/${enc(cur.id)}/done`, { answer: answer || undefined, from: 'owner', quiet: !!quiet, cancel: !!cancel });
+    const id = cur.id;
+    const r = await api('POST', `/inbox/${enc(id)}/done`, { answer: answer || undefined, from: 'owner', quiet: !!quiet, cancel: !!cancel });
     toast(r.state === 'answered' ? `Answered ${cur.agent || ''}: ${answer}` : r.state === 'cancelled' ? 'Cancelled' : r.state === 'acked' ? 'Acknowledged' : r.state === 'dismissed' ? 'Dismissed' : r.state === 'ignored' ? 'Ignored' : `Already ${r.state}`);
-    if (onDone) onDone();
+    if (onDone) onDone(id);
   }
   guarded(ignore, () => cross(null, true));
   guarded(cancelBtn, () => cross(null, false, true));
@@ -2741,14 +3066,51 @@ function makeInbox() {
   const card = h('div', { class: 'inbox-card', id: 'inbox-card', role: 'dialog', 'aria-label': 'Inbox', hidden: true },
     h('div', { class: 'ib-head' }, title, scopeEl, h('span', { class: 'spacer' }), close), list, empty);
   document.body.append(card);
-  let open = location.hash === '#/inbox' || lsGet('sb.inbox.open') === '1', pid = parseRoute().pid, data = null, inflight = false, last = 0, lastOv = null;
-  const refetch = () => fetchItems(true);
+  let open = location.hash === '#/inbox' || lsGet('sb.inbox.open') === '1', pid = parseRoute().pid, data = null, inflight = false, dirty = false, last = 0, lastOv = null;
+  const removed = new Set();  // ids crossed off locally so an in-flight GET never resurrects them
+  function syncBadge(n, total) {
+    setText(badge, n ? String(n) : ''); badge.hidden = !n;
+    setAttr(btn, 'title', n ? `${n} request${n === 1 ? '' : 's'} wait${n === 1 ? 's' : ''} for you${pid ? ' on ' + projName(pid) : ''}${total > n ? ` (${total} across all projects)` : ''}` : 'Requests agents filed for you: questions to answer and needs to acknowledge');
+    setCls(btn, 'pbtn tb-inbox' + (n ? ' has' : ''));
+  }
+  const refetch = (removedId) => {
+    if (removedId) {
+      removed.add(removedId);
+      if (data && Array.isArray(data.items)) {
+        const dropped = data.items.find((x) => x.id === removedId);
+        data.items = data.items.filter((x) => x.id !== removedId);
+        data.count = data.items.length;
+        if (dropped && data.by_project && data.by_project[dropped.project]) {
+          data.by_project[dropped.project] = Math.max(0, data.by_project[dropped.project] - 1);
+        }
+        render();
+        syncBadge(data.items.length, data.items.length);
+      }
+    }
+    fetchItems(true);
+  };
   async function fetchItems(force) {
-    if (!open || inflight || (!force && Date.now() - last < 2500)) return;
+    if (!open) return;
+    if (inflight) { if (force) dirty = true; return; }
+    if (!force && Date.now() - last < 2500) return;
     inflight = true;
-    try { data = await api('GET', '/inbox' + (pid ? '?project=' + enc(pid) : '')); last = Date.now(); render(); }
+    const snapRemoved = new Set(removed);
+    try {
+      const got = await api('GET', '/inbox' + (pid ? '?project=' + enc(pid) : ''));
+      // Drop any id crossed off while this GET was in flight; clear settled ids once the server no longer returns them
+      const serverIds = new Set((got.items || []).map((x) => x.id));
+      for (const id of snapRemoved) if (!serverIds.has(id)) removed.delete(id);
+      if (removed.size && Array.isArray(got.items)) {
+        got.items = got.items.filter((x) => !removed.has(x.id));
+        got.count = got.items.length;
+      }
+      data = got; last = Date.now(); render();
+    }
     catch (e) { setText(empty, 'Inbox read failed: ' + e.message); empty.hidden = false; }
-    finally { inflight = false; }
+    finally {
+      inflight = false;
+      if (dirty) { dirty = false; fetchItems(true); }
+    }
   }
   function render() {
     setText(scopeEl, pid ? projName(pid) : 'all projects');
@@ -2788,9 +3150,7 @@ function makeInbox() {
       lastOv = ov;
       const ib = (ov && ov.inbox) || { count: 0, by_project: {} };
       const n = pid ? (ib.by_project || {})[pid] || 0 : ib.count || 0;
-      setText(badge, n ? String(n) : ''); badge.hidden = !n;
-      setAttr(btn, 'title', n ? `${n} request${n === 1 ? '' : 's'} wait${n === 1 ? 's' : ''} for you${pid ? ' on ' + projName(pid) : ''}${ib.count > n ? ` (${ib.count} across all projects)` : ''}` : 'Requests agents filed for you: questions to answer and needs to acknowledge');
-      setCls(btn, 'pbtn tb-inbox' + (n ? ' has' : ''));
+      syncBadge(n, ib.count || 0);
       fetchItems(false);
     },
   };
@@ -3201,6 +3561,14 @@ async function tick() {
         else location.hash = '#/p/' + enc(ov.focus.project) + '/' + enc(ov.focus.agent);
       }
     }
+    if (ov.last_fieldnote && ov.last_fieldnote.id && ov.last_fieldnote.id !== S.lastFieldnoteId) {
+      const initial = firstLoad && !S.lastFieldnoteId;
+      S.lastFieldnoteId = ov.last_fieldnote.id;
+      if (!initial && Date.now() + clockSkew - parseTime(ov.last_fieldnote.ts) < 30000) {
+        const lf = ov.last_fieldnote;
+        toast(`Ethnographic note logged: ${lf.project} Entry ${lf.entry}` + (lf.note_id ? ` (n${lf.note_id})` : ''));
+      }
+    }
     const router = ov.router || 'desk';
     const isDesk = (a) => a.role === 'desk' || a.id === router;
     S.desk = (ov.agents || []).find(isDesk) || null;
@@ -3238,7 +3606,7 @@ async function tick() {
     setOnline(false);
   } finally {
     ticking = false;
-    tickTimer = setTimeout(tick, 3000);
+    tickTimer = setTimeout(tick, winActive ? 3000 : 15000);
   }
 }
 

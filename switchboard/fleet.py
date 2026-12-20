@@ -582,6 +582,7 @@ def work_update(hub, wid, b):
     # did not change concurrently while run_check() executed.
     with collar._COLLAR_LOCK:
         collar.check_egress(hub, frm, "work", byte_len=blen)
+        failed_err = None
         with hub.s.tx():
             raw_cur = hub.s.one("SELECT * FROM work WHERE id=?", (int(wid),))
             if not raw_cur:
@@ -590,56 +591,59 @@ def work_update(hub, wid, b):
             if check_failed_msg is not None:
                 hub.s.x("UPDATE work SET detail=?, updated_at=? WHERE id=?",
                         (((cur["detail"] or "") + "\n" + check_line).strip()[-4000:], now(), cur["id"]))
-                raise PermissionError(check_failed_msg)
-            upd = dict(base_upd)
-            if "check_cmd" in upd and upd["check_cmd"] != cur.get("check_cmd"):
-                if cur.get("check_cmd") and frm not in ("owner", cur.get("check_by")):
-                    raise PermissionError(f"#{cur['id']}'s check was set by {cur.get('check_by') or 'the owner'}; "
-                                          "only they or the owner change it")
-                upd["check_by"] = frm if upd["check_cmd"] else None
-            if upd.get("status") == "done" and cur["status"] != "done":
-                live_check_cmd = upd.get("check_cmd", cur.get("check_cmd"))
-                live_proj = upd.get("project", cur.get("project"))
-                # V6-S2-06: refuse to mark done if check_cmd or project changed concurrently (including clearing check_cmd).
-                if (
-                    cur.get("check_cmd") != orig_check_cmd
-                    or cur.get("project") != orig_project
-                    or (live_check_cmd and (
-                        not ran_check
-                        or live_check_cmd != check_cmd_eff
-                        or live_proj != check_proj_eff
-                    ))
-                ):
-                    raise PermissionError(
-                        f"#{cur['id']} check_cmd or project changed concurrently; re-run check before marking done"
-                    )
-            if check_line is not None:
-                upd["detail"] = ((upd.get("detail", cur["detail"]) or "") + "\n" + check_line).strip()[-4000:]
-            if b.get("note"):
-                nline = f"[{now()[:16].replace('T', ' ')} {b.get('from') or 'owner'}] {' '.join(b['note'].split())}"
-                upd["detail"] = ((upd.get("detail", cur["detail"]) or "") + "\n" + nline).strip()[-4000:]
-            srcs = set(_parse_source_agents(cur.get("source_agents")))
-            new_srcs = set(srcs)
-            for sa in _parse_source_agents(b.get("source_agents")):
-                if sa not in ("owner", "system", "hub"):
-                    new_srcs.add(sa)
-            if b.get("source_agent") and b["source_agent"] not in ("owner", "system", "hub"):
-                new_srcs.add(str(b["source_agent"]))
-            # V5-S2-04: record contributor on ANY update (including title-only updates) so team/work views redact cleanly.
-            if (b.get("note") or upd) and frm not in ("owner", "system", "hub"):
-                new_srcs.add(frm)
-            if new_srcs != srcs:
-                upd["source_agents"] = json.dumps(sorted(new_srcs))
-            if not upd:
-                return work_item(hub, cur["id"], viewer=(None if frm in ("owner", "system", "hub") else frm),
-                                 viewer_verified=(frm not in ("owner", "system", "hub")))
-            if "status" in upd and upd["status"] != cur["status"]:
-                upd["done_at"] = now() if upd["status"] in ("done", "dropped") else None
-                if upd["status"] in ("done", "dropped"):
-                    upd["review_after"] = None
-            upd["updated_at"] = now()
-            cols = ", ".join(f"{k}=?" for k in upd)
-            hub.s.x(f"UPDATE work SET {cols} WHERE id=?", (*upd.values(), cur["id"]))
+                failed_err = check_failed_msg
+            else:
+                upd = dict(base_upd)
+                if "check_cmd" in upd and upd["check_cmd"] != cur.get("check_cmd"):
+                    if cur.get("check_cmd") and frm not in ("owner", cur.get("check_by")):
+                        raise PermissionError(f"#{cur['id']}'s check was set by {cur.get('check_by') or 'the owner'}; "
+                                              "only they or the owner change it")
+                    upd["check_by"] = frm if upd["check_cmd"] else None
+                if upd.get("status") == "done" and cur["status"] != "done":
+                    live_check_cmd = upd.get("check_cmd", cur.get("check_cmd"))
+                    live_proj = upd.get("project", cur.get("project"))
+                    # V6-S2-06: refuse to mark done if check_cmd or project changed concurrently (including clearing check_cmd).
+                    if (
+                        cur.get("check_cmd") != orig_check_cmd
+                        or cur.get("project") != orig_project
+                        or (live_check_cmd and (
+                            not ran_check
+                            or live_check_cmd != check_cmd_eff
+                            or live_proj != check_proj_eff
+                        ))
+                    ):
+                        raise PermissionError(
+                            f"#{cur['id']} check_cmd or project changed concurrently; re-run check before marking done"
+                        )
+                if check_line is not None:
+                    upd["detail"] = ((upd.get("detail", cur["detail"]) or "") + "\n" + check_line).strip()[-4000:]
+                if b.get("note"):
+                    nline = f"[{now()[:16].replace('T', ' ')} {b.get('from') or 'owner'}] {' '.join(b['note'].split())}"
+                    upd["detail"] = ((upd.get("detail", cur["detail"]) or "") + "\n" + nline).strip()[-4000:]
+                srcs = set(_parse_source_agents(cur.get("source_agents")))
+                new_srcs = set(srcs)
+                for sa in _parse_source_agents(b.get("source_agents")):
+                    if sa not in ("owner", "system", "hub"):
+                        new_srcs.add(sa)
+                if b.get("source_agent") and b["source_agent"] not in ("owner", "system", "hub"):
+                    new_srcs.add(str(b["source_agent"]))
+                # V5-S2-04: record contributor on ANY update (including title-only updates) so team/work views redact cleanly.
+                if (b.get("note") or upd) and frm not in ("owner", "system", "hub"):
+                    new_srcs.add(frm)
+                if new_srcs != srcs:
+                    upd["source_agents"] = json.dumps(sorted(new_srcs))
+                if not upd:
+                    return work_item(hub, cur["id"], viewer=(None if frm in ("owner", "system", "hub") else frm),
+                                     viewer_verified=(frm not in ("owner", "system", "hub")))
+                if "status" in upd and upd["status"] != cur["status"]:
+                    upd["done_at"] = now() if upd["status"] in ("done", "dropped") else None
+                    if upd["status"] in ("done", "dropped"):
+                        upd["review_after"] = None
+                upd["updated_at"] = now()
+                cols = ", ".join(f"{k}=?" for k in upd)
+                hub.s.x(f"UPDATE work SET {cols} WHERE id=?", (*upd.values(), cur["id"]))
+        if failed_err is not None:
+            raise PermissionError(failed_err)
         return work_item(hub, cur["id"], viewer=(None if frm in ("owner", "system", "hub") else frm),
                          viewer_verified=(frm not in ("owner", "system", "hub")))
 

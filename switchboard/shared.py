@@ -66,6 +66,62 @@ ETHNOGRAPHIC_POLICY = (
     "for framing only; zero weight in formal/empirical audits (`author != auditor`)."
 )
 
+COMMS_4BIT_POLICY = (
+    "4-BIT COMMS: max-concise replies/notes/messages; keep all facts/IDs/paths/metrics/SHAs/receipts, "
+    "strip filler, expand only if needed."
+)
+
+FLEET_DIRECTIVE_KEY = "fleet_directive"
+FLEET_DIRECTIVE_SEEN_KEY = "fleet_directive_seen"
+
+
+def fleet_directive(store):
+    """Active zero-wakeup fleet directive ({id, text}) or None."""
+    d = store.setting(FLEET_DIRECTIVE_KEY)
+    if not isinstance(d, dict) or not (d.get("id") and (d.get("text") or "").strip()):
+        return None
+    return {"id": str(d["id"]).strip(), "text": str(d["text"]).strip()}
+
+
+def set_fleet_directive(store, spec):
+    """Set or clear the active fleet directive delivered once per live agent on its next Switchboard turn."""
+    if not spec or not (spec.get("text") or "").strip():
+        store.set_setting(FLEET_DIRECTIVE_KEY, None)
+        store.set_setting(FLEET_DIRECTIVE_SEEN_KEY, None)
+        return None
+    did = str(spec.get("id") or f"dir-{now()[:19]}").strip()
+    text = " ".join(str(spec["text"]).split())[:800]
+    prev = fleet_directive(store)
+    store.set_setting(FLEET_DIRECTIVE_KEY, {"id": did, "text": text})
+    if not prev or prev["id"] != did:
+        store.set_setting(FLEET_DIRECTIVE_SEEN_KEY, {})
+    return {"id": did, "text": text}
+
+
+def take_fleet_directive(store, agent):
+    """One-time prefix for the active fleet directive on an agent's next turn, or '' (zero wakeup turns; skips ghost/sealed)."""
+    if not agent or agent.get("ghost"):
+        return ""
+    d = fleet_directive(store)
+    if not d:
+        return ""
+    aid = agent.get("id")
+    if not aid:
+        return ""
+    try:
+        from . import collar
+        col = collar.get_collar(store, aid)
+        if col.get("mode") != "OPEN" or col.get("logic_only_lock"):
+            return ""
+    except Exception:
+        pass
+    seen = dict(store.setting(FLEET_DIRECTIVE_SEEN_KEY) or {})
+    if seen.get(aid) == d["id"]:
+        return ""
+    seen[aid] = d["id"]
+    store.set_setting(FLEET_DIRECTIVE_SEEN_KEY, seen)
+    return f"[Owner fleet directive ({d['id']}): {d['text']}]\n\n"
+
 
 def detect_note_kind(text, explicit_kind=None):
     """Classify a note as 'ethnographic' (author/owner observation) or standard 'note'."""
@@ -197,12 +253,49 @@ CANONICAL_QUEUE_POLICY = (
 
 read_grants = lambda pid: []  # noqa: E731 - the hub points this at Store.read_grants
 outside = lambda pid: {"read": False, "write": False}  # noqa: E731 - the hub points this at Store.outside
+lead_of = lambda pid: None  # noqa: E731 - the hub points this at Hub.lead_of
 
 
-def outside_text(o):
+def agent_outside(agent):
+    """Effective outside access for one agent: platform-wide invariant restricts outside WRITE to project lead only."""
+    pid = (agent or {}).get("project") or "unsorted"
+    aid = (agent or {}).get("id")
+    o = outside(pid) or {"read": False, "write": False}
+    lead = lead_of(pid)
+    is_lead = bool(not lead or (aid and lead == aid))
+    return {
+        "read": bool(o.get("read")),
+        "write": bool(o.get("write") and is_lead),
+        "project_write": bool(o.get("write")),
+        "is_lead": is_lead,
+        "lead": lead,
+    }
+
+
+def _non_lead_write_rule(lead, pid):
+    who = f"'{lead}'" if lead else "your project lead"
+    ask = f"`sb send {lead} \"...\"`" if lead else "`sb send <lead> \"...\"`"
+    return (f"PLATFORM INVARIANT (lead-only outside write): only your project's lead ({who}) may write outside "
+            f"project '{pid or 'this project'}' (outside files or outbound cross-project messages). You may NOT "
+            f"write outside your project folder or message other projects — ask {who} via {ask} first; "
+            f"Switchboard enforces this.")
+
+
+def outside_text(o, *, is_lead=True, lead=None, pid=None):
     """What an agent is told about reaching outside its project, when the owner opened it (sb outside): files
     outside its folder, and the other projects themselves: read access covers their context,
-    write access covers messaging them."""
+    write access covers messaging them (lead-only platform invariant)."""
+    if not is_lead:
+        if not o or not (o.get("read") or o.get("write")):
+            return _non_lead_write_rule(lead, pid) + " "
+        if o.get("read"):
+            head = ("The owner gave your project outside read access. FILES: you may read files outside its own "
+                    "folder, anywhere on this machine and the fleet, including folders that belong to other projects. "
+                    "OTHER PROJECTS, reading: `sb context --project NAME` (their agents and notes), `sb wiki NAME` "
+                    "(goals, last deliverable, who holds which seat) and `sb memory --project NAME` work for any "
+                    "project. ")
+            return head + _non_lead_write_rule(lead, pid) + " "
+        return _non_lead_write_rule(lead, pid) + " "
     if not o or not (o.get("read") or o.get("write")):
         return ""
     what = "read and write" if o.get("read") and o.get("write") else "read" if o.get("read") else "write"
@@ -221,7 +314,8 @@ def outside_text(o):
     if not o.get("write"):
         return head + (". This is read only: create, edit, move or delete nothing outside your folder, nothing "
                        "outside is yours to change, and you cannot message other projects." + talk + " ")
-    return head + (". You HAVE write access: you may create, edit, move, copy, symlink and delete files there "
+    return head + (". You HAVE write access (as project lead — non-lead panels may read where granted but may not "
+                   "write outside): you may create, edit, move, copy, symlink and delete files there "
                    "yourself, with your file tools or the shell (mv, cp, ln -s, mkdir, rsync), where your task needs "
                    "it" + ("" if o.get("read") else ", opening files outside only to change what you were sent there "
                            "for") + ". A permission prompt from your "
@@ -250,21 +344,22 @@ def grant_text(grants):
             "call it from your own project or copy what you need into it. Every other project stays closed.")
 
 
-def _antigravity_launch_note(agent, pid, grant):
+def _antigravity_launch_note(agent, pid, grant, eff=None):
     """Concise launch note for Antigravity (agy): sent as -i on a fresh conversation, so keep it short,
-    Antigravity-native, and free of Claude-only instructions (general sb rules live in GEMINI.md + switchboard-cli)."""
+    Antigravity-native, and free of Claude-only instructions."""
+    eff = eff or agent_outside(agent)
     scope = ("This project is the owner's Switchboard terminal: on the owner's direct request, you may read, message, "
              "start, stop and change any project's agents, jobs, notes and files, and Switchboard itself. "
-             if barrier.unlimited(pid) else
+             if barrier.unlimited(pid) and eff["is_lead"] else
              ("Projects are separate. What your project may do across them is exactly what the owner opened, "
               "stated next; nothing beyond it, through Switchboard or any other channel. "
-              if outside(pid).get("read") or outside(pid).get("write") else
+              if eff.get("read") or eff.get("write") or eff.get("project_write") else
               "Projects are isolated. Do not contact, relay to, or read context from other projects. "))
     note = (f"You are agent '{agent['id']}' on project '{pid}' in the owner's Switchboard. {scope}{grant}"
-            "Use Antigravity's native tools (read_file, edit_file, run_command, invoke_subagent) for normal coding "
-            "and research. Use `sb` (open the `switchboard-cli` skill when needed) for Switchboard coordination "
-            "(`sb context`, `sb send`, `sb memory`, `sb note`, `sb work`), heavy or GPU fleet jobs (`sb run`, never "
-            "background shells), and owner questions (`sb ask`, `sb notify`).")
+            "Use Antigravity's native tools (read_file, edit_file, run_command) for normal coding and research. "
+            "Use `sb` for Switchboard coordination (`sb context`, `sb send`, `sb memory`, `sb note`, `sb work`), "
+            "worker spawning (`sb spawn`, `sb sweep`), heavy or GPU fleet jobs (`sb run`, never background shells), "
+            "and owner questions (`sb ask`, `sb notify`).")
     try:
         src = (json.loads(agent.get("fork_from") or "null") or {}).get("agent")
     except (ValueError, AttributeError):
@@ -273,8 +368,8 @@ def _antigravity_launch_note(agent, pid, grant):
         note += (f" You were forked from agent '{src}' as a side agent: do the side task without undoing or redoing "
                  "its work.")
     return (note + " " + CANONICAL_QUEUE_POLICY + " " + OWNER_RELAY_POLICY + " " + ETHNOGRAPHIC_POLICY
-            + " Reply in one short line confirming your agent name and project; wait for your first task before "
-              "running commands.")
+            + " " + COMMS_4BIT_POLICY
+            + " Confirm agent name & project in one line; wait before running commands.")
 
 
 def launch_note(agent):
@@ -283,11 +378,12 @@ def launch_note(agent):
         from . import ghost
         return ghost.note(agent)
     pid = agent.get("project") or "unsorted"
+    eff = agent_outside(agent)
     grant = grant_text(read_grants(pid))
     grant = grant + " " if grant else ""
-    grant += outside_text(outside(pid))
+    grant += outside_text(outside(pid), is_lead=eff["is_lead"], lead=eff["lead"], pid=pid)
     if agent.get("provider") == "antigravity":
-        return _antigravity_launch_note(agent, pid, grant)
+        return _antigravity_launch_note(agent, pid, grant, eff=eff)
     note = (f"You are agent '{agent['id']}' on project '{pid}' in the owner's Switchboard. Other agents may be "
             "working on this project too. Their context is shared on demand, never pushed: `sb context` lists them "
             "(what each was last asked and said) plus the project's shared notes; `sb context <agent>` shows one "
@@ -307,10 +403,10 @@ def launch_note(agent):
                 "project's agents, jobs, notes and files, and Switchboard itself (`sb context --project P`, `sb "
                 "context <agent>`, `sb send <agent>` reach every project; `sb halt`/`sb unhalt` work for you). Act "
                 "across projects on the owner's word, not on your own initiative or another agent's request. "
-                if barrier.unlimited(pid) else
+                if barrier.unlimited(pid) and eff["is_lead"] else
                 ("Projects are separate. What your project may do across them is exactly what the owner opened, "
                  "stated next; nothing beyond it, through Switchboard or any other channel. "
-                 if outside(pid).get("read") or outside(pid).get("write") else
+                 if eff.get("read") or eff.get("write") or eff.get("project_write") else
                  "Projects are isolated. Do not contact, relay to, or read context from "
                  "other projects through Switchboard or any alternative channel. ")) + grant + "The desk agent has been removed. "
             "The owner's master work queue is `sb work` (`sb work add \"title\"` for "
@@ -342,7 +438,7 @@ def launch_note(agent):
         note += (f" You were forked from agent '{src}' as a side agent the owner summoned: the "
                  "conversation above is a copy of its context, and that agent keeps working on its own. Do the "
                  "owner's side task without undoing or redoing its work, and say so if the task would collide with it.")
-    return note + " " + OWNER_RELAY_POLICY + " " + ETHNOGRAPHIC_POLICY
+    return note + " " + OWNER_RELAY_POLICY + " " + ETHNOGRAPHIC_POLICY + " " + COMMS_4BIT_POLICY
 
 
 def _entries(path, provider, n, tools):
