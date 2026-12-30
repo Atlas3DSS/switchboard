@@ -15,6 +15,7 @@ memory to track champions, in-flight runs, delayed/contested observations, shado
   from older regimes as `SCOUT_ELIGIBLE@<new_regime>` for bounded re-probe, while brine rules block blind repeats
   inside the same regime and protect `[T]`.
 """
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import math
@@ -99,12 +100,23 @@ ADVISORY_NO_SIDE_EFFECTS = {
     "raw_data_transfer": False,
 }
 
-# #1801 Scoped additive project-local owner-only attention escalation ("tattle" ping).
+# #1801 + #1822 Scoped additive project-local owner-only attention escalation ("tattle" + decision-reversal cues).
 TATTLE_SCHEMA = "sb_league_tattle_v1"
 TATTLE_TRIGGERS = (
     "verified_material_contradiction",
     "unreviewed_high_surprise",
     "stale_accepted_no_followthrough",
+    "decision_reversal_cue",
+    "both_choices_invalid_reframe",
+)
+DECISION_REVERSAL_SURFACES = (
+    "value_reversal",
+    "cheap_probe_dominates",
+    "brine_boundary",
+    "parity_or_decode_failure",
+    "scale_or_shortlist_miss",
+    "budget_or_cost_flip",
+    "scope_or_boundary_failure",
 )
 TATTLE_OWNER_CHOICES = ("review", "keep", "defer")
 TATTLE_STATUSES = ("OPEN", "REVIEW", "KEEP", "DEFER", "DISMISSED", "IGNORED", "EXPIRED")
@@ -113,6 +125,10 @@ TATTLE_HELPER_DEFAULTS = {
     "policy_origin": "helper_proposed_defaults",
     "fixed_owner_thresholds": False,
     "tattle_enabled": False,
+    "tattle_decision_reversal_enabled": False,  # #1822 opt-in default OFF for all projects
+    "tattle_value_info_lo": None,               # owner/policy must supply explicit valuation band (zero fabricated bounds)
+    "tattle_value_info_hi": None,
+    "tattle_value_info_unit": "",
     "tattle_grace_minutes": 120.0,
     "tattle_include_stale_accepted": False,  # FA-5 default: lead accept/defer/close suppresses tattle
     "tattle_stale_accepted_minutes": 240.0,
@@ -125,6 +141,9 @@ TATTLE_HELPER_DEFAULTS = {
 }
 TATTLE_BOUNDARIES = {
     "owner_only_inbox": True,
+    "review_only": True,
+    "permission_to_act": False,
+    "automatic_override": False,
     "non_blocking": True,
     "pause_dispatch": False,
     "auto_action": False,
@@ -137,6 +156,7 @@ TATTLE_BOUNDARIES = {
     "prose_probability_or_surprise_parsing": False,
     "agent_dismissal_blocked": True,
     "permanent_content_addressed_dedupe": True,
+    "decision_reversal_surfaces": list(DECISION_REVERSAL_SURFACES),
     "fa_guards": [
         "FA-1:numeric_net_paid_and_index_overhead_gt_0",
         "FA-2:belnap_T_distinct_receipts_numeric_costs",
@@ -146,9 +166,17 @@ TATTLE_BOUNDARIES = {
         "FA-6:permanent_content_addressed_dedupe_and_le1_unacked_cap",
         "FA-7:read_only_owner_inbox_attention_ping_only",
     ],
+    "dr_guards": [
+        "DR-1:policy_supplied_value_band_same_unit_uncertainty_robust_reversal",
+        "DR-2:both_choices_invalid_distinct_reframe_cue_no_auto_override",
+        "DR-3:review_only_strictly_separated_from_permission_to_act",
+    ],
     "owner_choices": list(TATTLE_OWNER_CHOICES),
 }
 TATTLE_NO_SIDE_EFFECTS = {
+    "review_only": True,
+    "permission_to_act": False,
+    "automatic_override": False,
     "auto_action": False,
     "auto_launch": False,
     "veto": False,
@@ -432,6 +460,7 @@ CREATE TABLE IF NOT EXISTS league_tattles (
   consequence TEXT NOT NULL DEFAULT '',
   cost_summary_json TEXT NOT NULL DEFAULT '{}',
   evidence_json TEXT NOT NULL DEFAULT '[]',
+  cue_json TEXT NOT NULL DEFAULT '{}',
   decision_id TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'OPEN',
   owner_choice TEXT NOT NULL DEFAULT '',
@@ -510,6 +539,10 @@ def ensure_schema(store):
                 ("last_corridor_sig", "TEXT NOT NULL DEFAULT ''"),
                 ("shortlist_scale_advisory", "INTEGER NOT NULL DEFAULT 0"),
                 ("tattle_enabled", "INTEGER NOT NULL DEFAULT 0"),
+                ("tattle_decision_reversal_enabled", "INTEGER NOT NULL DEFAULT 0"),
+                ("tattle_value_info_lo", "REAL"),
+                ("tattle_value_info_hi", "REAL"),
+                ("tattle_value_info_unit", "TEXT NOT NULL DEFAULT ''"),
                 ("tattle_grace_minutes", "REAL NOT NULL DEFAULT 120.0"),
                 ("tattle_include_stale_accepted", "INTEGER NOT NULL DEFAULT 0"),
                 ("tattle_stale_accepted_minutes", "REAL NOT NULL DEFAULT 240.0"),
@@ -520,6 +553,9 @@ def ensure_schema(store):
             ):
                 if col not in lcols:
                     store.db.execute(f"ALTER TABLE league_loop_config ADD COLUMN {col} {decl}")
+            tcols = {r[1] for r in store.db.execute("PRAGMA table_info(league_tattles)").fetchall()}
+            if "cue_json" not in tcols:
+                store.db.execute("ALTER TABLE league_tattles ADD COLUMN cue_json TEXT NOT NULL DEFAULT '{}'")
             pcols = {r[1] for r in store.db.execute("PRAGMA table_info(league_pockets)").fetchall()}
             if "tags_json" not in pcols:
                 store.db.execute("ALTER TABLE league_pockets ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'")
@@ -2000,6 +2036,9 @@ def upsert_entry(store, project, b, *, actor="owner"):
 
         if existing:
             merged_sec = _json_loads(existing.get("secondary_json"), {})
+            # Replacement receipt omitting `decision_reversal` must clear any stale triggered=true flag
+            if (rp or rsha or jid or aid) and "decision_reversal" not in sec:
+                merged_sec.pop("decision_reversal", None)
             merged_sec.update(sec)
             new_rp = rp or existing["receipt_path"]
             new_rsha = rsha or existing["receipt_sha256"]
@@ -2524,11 +2563,12 @@ def host_ingest_receipt(store, project, b, *, actor="system", hub=None):
             exclude_entry_id=(existing["id"] if existing else None), cfg=cfg,
         )
         from . import coprocessor_axiom as _cax
+        rcpt_obj = ev.get("receipt") if isinstance(ev.get("receipt"), dict) else (ev.get("receipt_obj") if isinstance(ev.get("receipt_obj"), dict) else {})
         ax_chk = _cax.enforce_promotion_gate(
             store, project, division=div_slug, name=name,
             receipt_path=rp, attest_id=aid, job_id=jid,
             axiom_cert_id=(b.get("axiom_cert_id") or b.get("axiom_cert") or ""),
-            receipt_obj=ev.get("receipt_obj"), raise_on_fail=False,
+            receipt_obj=rcpt_obj, raise_on_fail=False,
         )
         if not ax_chk["ok"]:
             ev["ok"] = False
@@ -2537,7 +2577,6 @@ def host_ingest_receipt(store, project, b, *, actor="system", hub=None):
         rsha = _sha256_file(rp) if (rp and os.path.isfile(rp)) else rsha_in
         eff_val = ev["primary_value"] if ev["primary_value"] is not None else pval_in
         sec = dict(b.get("secondary") if isinstance(b.get("secondary"), dict) else {})
-        rcpt_obj = ev.get("receipt_obj") if isinstance(ev.get("receipt_obj"), dict) else {}
         for rk in (
             "input_key", "harness_key", "missing_ref_job", "awaiting_ref_job", "ref_status", "ref_verified",
             "reference", "reference_id", "control_ref", "horizon", "family", "variant", "arm",
@@ -2553,6 +2592,14 @@ def host_ingest_receipt(store, project, b, *, actor="system", hub=None):
         ):
             if rk in rcpt_obj and rk not in sec:
                 sec[rk] = rcpt_obj[rk]
+        if isinstance(rcpt_obj.get("decision_reversal"), dict) and "decision_reversal" not in sec:
+            try:
+                _dr_raw = rcpt_obj["decision_reversal"]
+                _scan_advisory_boundaries(_dr_raw, path="decision_reversal")
+                if len(json.dumps(_dr_raw, sort_keys=True, default=str).encode("utf-8")) <= 2048:
+                    sec["decision_reversal"] = _dr_raw
+            except Exception:
+                pass
         sec["host_ingest"] = {"ok": ev["ok"], "hard_failure": ev["hard_failure"], "reasons": ev["reasons"][:8]}
         if jid:
             jrow = store.one("SELECT state, host, exit_code FROM jobs WHERE id=?", (jid,))
@@ -2568,6 +2615,9 @@ def host_ingest_receipt(store, project, b, *, actor="system", hub=None):
         if existing:
             eid = existing["id"]
             merged_sec = _json_loads(existing.get("secondary_json"), {})
+            # Replacement receipt omitting `decision_reversal` clears any stale triggered=true flag
+            if "decision_reversal" not in sec:
+                merged_sec.pop("decision_reversal", None)
             merged_sec.update(sec)
             new_obs = int(existing["obs_count"] or 0) + 1
             store.x(
@@ -3082,6 +3132,10 @@ def _loop_config_view(row, project):
             "last_corridor_sig": "",
             "shortlist_scale_advisory": False,
             "tattle_enabled": False,
+            "tattle_decision_reversal_enabled": False,
+            "tattle_value_info_lo": None,
+            "tattle_value_info_hi": None,
+            "tattle_value_info_unit": "",
             "tattle_grace_minutes": float(TATTLE_HELPER_DEFAULTS["tattle_grace_minutes"]),
             "tattle_include_stale_accepted": False,
             "tattle_stale_accepted_minutes": float(TATTLE_HELPER_DEFAULTS["tattle_stale_accepted_minutes"]),
@@ -3151,6 +3205,10 @@ def _loop_config_view(row, project):
         "last_corridor_sig": row.get("last_corridor_sig") or "",
         "shortlist_scale_advisory": bool(row.get("shortlist_scale_advisory")),
         "tattle_enabled": bool(row.get("tattle_enabled")),
+        "tattle_decision_reversal_enabled": bool(row.get("tattle_decision_reversal_enabled")),
+        "tattle_value_info_lo": (float(row["tattle_value_info_lo"]) if row.get("tattle_value_info_lo") is not None else None),
+        "tattle_value_info_hi": (float(row["tattle_value_info_hi"]) if row.get("tattle_value_info_hi") is not None else None),
+        "tattle_value_info_unit": (row.get("tattle_value_info_unit") or ""),
         "tattle_grace_minutes": float(row["tattle_grace_minutes"]) if row.get("tattle_grace_minutes") is not None else float(TATTLE_HELPER_DEFAULTS["tattle_grace_minutes"]),
         "tattle_include_stale_accepted": bool(row.get("tattle_include_stale_accepted")),
         "tattle_stale_accepted_minutes": float(row["tattle_stale_accepted_minutes"]) if row.get("tattle_stale_accepted_minutes") is not None else float(TATTLE_HELPER_DEFAULTS["tattle_stale_accepted_minutes"]),
@@ -3358,6 +3416,32 @@ def set_loop_config(store, project, b, *, actor="owner"):
             if "tattle_enabled" in b and b["tattle_enabled"] is not None
             else cur["tattle_enabled"]
         )
+        tattle_dr_en = (
+            bool(b["tattle_decision_reversal_enabled"])
+            if "tattle_decision_reversal_enabled" in b and b["tattle_decision_reversal_enabled"] is not None
+            else cur["tattle_decision_reversal_enabled"]
+        )
+        tattle_val_lo = cur.get("tattle_value_info_lo")
+        if "tattle_value_info_lo" in b:
+            raw_vlo = b.get("tattle_value_info_lo")
+            tattle_val_lo = None if raw_vlo in (None, "", "none", "off") else _norm_float(raw_vlo, "tattle_value_info_lo")
+        tattle_val_hi = cur.get("tattle_value_info_hi")
+        if "tattle_value_info_hi" in b:
+            raw_vhi = b.get("tattle_value_info_hi")
+            tattle_val_hi = None if raw_vhi in (None, "", "none", "off") else _norm_float(raw_vhi, "tattle_value_info_hi")
+        if tattle_val_lo is not None and tattle_val_lo < 0.0:
+            raise ValueError("tattle_value_info_lo must be >= 0")
+        if tattle_val_hi is not None and tattle_val_hi <= 0.0:
+            raise ValueError("tattle_value_info_hi must be > 0")
+        if tattle_val_lo is not None and tattle_val_hi is not None and not (tattle_val_lo < tattle_val_hi):
+            raise ValueError("tattle_value_info_lo must be strictly less than tattle_value_info_hi")
+        tattle_val_unit = (
+            " ".join(str(b["tattle_value_info_unit"]).split()).strip()[:40]
+            if "tattle_value_info_unit" in b and b["tattle_value_info_unit"] is not None
+            else (cur.get("tattle_value_info_unit") or "")
+        )
+        if tattle_val_unit.lower() in ("none", "off", "clear"):
+            tattle_val_unit = ""
         tattle_grace = _norm_float(b.get("tattle_grace_minutes"), "tattle_grace_minutes")
         tattle_grace = float(tattle_grace) if tattle_grace is not None else float(cur["tattle_grace_minutes"])
         if not (5.0 <= tattle_grace <= 2880.0):
@@ -3403,9 +3487,10 @@ def set_loop_config(store, project, b, *, actor="owner"):
             "private_hold_until,zero_hutter_guard,host_auto_ingest,"
             "publish_allow_public,publish_hook_cmd,publish_hook_pool,publish_hook_cwd,"
             "signal_only_inbox,digest_minutes,last_digest_at,last_corridor_sig,shortlist_scale_advisory,"
-            "tattle_enabled,tattle_grace_minutes,tattle_include_stale_accepted,tattle_stale_accepted_minutes,"
+            "tattle_enabled,tattle_decision_reversal_enabled,tattle_value_info_lo,tattle_value_info_hi,tattle_value_info_unit,"
+            "tattle_grace_minutes,tattle_include_stale_accepted,tattle_stale_accepted_minutes,"
             "tattle_cooldown_minutes,tattle_max_active,tattle_min_confidence,tattle_materiality_floor,actor,updated_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(project) DO UPDATE SET enabled=excluded.enabled, closed_game_mode=excluded.closed_game_mode, "
             "env_mode=excluded.env_mode, corridor_json=excluded.corridor_json, "
             "high_leverage_divisions_json=excluded.high_leverage_divisions_json, fast_lane_rule=excluded.fast_lane_rule, "
@@ -3430,7 +3515,9 @@ def set_loop_config(store, project, b, *, actor="owner"):
             "publish_hook_pool=excluded.publish_hook_pool, publish_hook_cwd=excluded.publish_hook_cwd, "
             "signal_only_inbox=excluded.signal_only_inbox, digest_minutes=excluded.digest_minutes, "
             "shortlist_scale_advisory=excluded.shortlist_scale_advisory, "
-            "tattle_enabled=excluded.tattle_enabled, tattle_grace_minutes=excluded.tattle_grace_minutes, "
+            "tattle_enabled=excluded.tattle_enabled, tattle_decision_reversal_enabled=excluded.tattle_decision_reversal_enabled, "
+            "tattle_value_info_lo=excluded.tattle_value_info_lo, tattle_value_info_hi=excluded.tattle_value_info_hi, "
+            "tattle_value_info_unit=excluded.tattle_value_info_unit, tattle_grace_minutes=excluded.tattle_grace_minutes, "
             "tattle_include_stale_accepted=excluded.tattle_include_stale_accepted, "
             "tattle_stale_accepted_minutes=excluded.tattle_stale_accepted_minutes, "
             "tattle_cooldown_minutes=excluded.tattle_cooldown_minutes, tattle_max_active=excluded.tattle_max_active, "
@@ -3443,7 +3530,8 @@ def set_loop_config(store, project, b, *, actor="owner"):
              int(tel_en), tel_min, tel_base, tel_max, tel_win, tel_reg, tel_rsn, tel_uat,
              int(strict_mono), int(req_att), max_err_c, int(sutton_gate), priv_hold, int(zero_hut), int(auto_ing),
              int(pub_allow), pub_hook, pub_pool, pub_cwd, int(sig_only), dig_m, last_dig, last_csig, int(shortlist_adv),
-             int(tattle_en), tattle_grace, int(tattle_inc_sa), tattle_stale_acc, tattle_cool, tattle_max,
+             int(tattle_en), int(tattle_dr_en), tattle_val_lo, tattle_val_hi, tattle_val_unit,
+             tattle_grace, int(tattle_inc_sa), tattle_stale_acc, tattle_cool, tattle_max,
              tattle_min_c, tattle_mat_fl, actor, ts),
         )
         _log_event(store, project, "*", "", "loop_config_set", actor=actor,
@@ -5164,6 +5252,15 @@ def _norm_decision_meta(item):
         if len(json.dumps(csum, sort_keys=True, default=str).encode("utf-8")) > 512:
             raise ValueError("cost_summary exceeds 512 bytes")
         meta["cost_summary"] = csum
+    # Optional #1822 structured decision-reversal / both-choices-invalid cue metadata (zero prose parsing)
+    dr = item.get("decision_reversal")
+    if dr is not None:
+        if not isinstance(dr, dict):
+            raise ValueError("decision_reversal must be a compact dict")
+        _scan_advisory_boundaries(dr, path="decision_reversal")
+        if len(json.dumps(dr, sort_keys=True, default=str).encode("utf-8")) > 2048:
+            raise ValueError("decision_reversal exceeds 2048 bytes")
+        meta["decision_reversal"] = dr
     return meta
 
 
@@ -5201,6 +5298,7 @@ def _advisory_view(row):
         "high_impact": bool(dm.get("high_impact")) if isinstance(dm.get("high_impact"), bool) else False,
         "consequence": dm.get("consequence") or "",
         "cost_summary": dm.get("cost_summary"),
+        "decision_reversal": dm.get("decision_reversal"),
         "next_check": row.get("next_check") or "",
         "stop_if": row.get("stop_if") or "",
         "price": row.get("price_note") or "",
@@ -6417,6 +6515,10 @@ def _tattle_config_summary(cfg):
         "policy_origin": "helper_proposed_defaults_unless_overridden",
         "fixed_owner_thresholds": False,
         "tattle_enabled": bool(cfg.get("tattle_enabled")),
+        "tattle_decision_reversal_enabled": bool(cfg.get("tattle_decision_reversal_enabled")),
+        "tattle_value_info_lo": (float(cfg["tattle_value_info_lo"]) if cfg.get("tattle_value_info_lo") is not None else None),
+        "tattle_value_info_hi": (float(cfg["tattle_value_info_hi"]) if cfg.get("tattle_value_info_hi") is not None else None),
+        "tattle_value_info_unit": (cfg.get("tattle_value_info_unit") or ""),
         "tattle_grace_minutes": float(cfg.get("tattle_grace_minutes") if cfg.get("tattle_grace_minutes") is not None else TATTLE_HELPER_DEFAULTS["tattle_grace_minutes"]),
         "tattle_include_stale_accepted": bool(cfg.get("tattle_include_stale_accepted")),
         "tattle_stale_accepted_minutes": float(cfg.get("tattle_stale_accepted_minutes") if cfg.get("tattle_stale_accepted_minutes") is not None else TATTLE_HELPER_DEFAULTS["tattle_stale_accepted_minutes"]),
@@ -6430,6 +6532,7 @@ def _tattle_config_summary(cfg):
 
 
 def _tattle_view(row):
+    cue = _json_loads(row.get("cue_json"), {})
     return {
         "schema": TATTLE_SCHEMA,
         "id": row["id"],
@@ -6445,6 +6548,9 @@ def _tattle_view(row):
         "consequence": row.get("consequence") or "",
         "cost_summary": _json_loads(row.get("cost_summary_json"), {}),
         "evidence": _json_loads(row.get("evidence_json"), []),
+        "cue": cue if isinstance(cue, dict) else {},
+        "review_only": True,
+        "permission_to_act": False,
         "decision_id": row.get("decision_id") or "",
         "status": row["status"],
         "owner_choice": row.get("owner_choice") or "",
@@ -7003,10 +7109,463 @@ def _tattle_suppressed_by_fingerprint(store, project, fp, now_ep):
     return ""
 
 
+def _resolve_distinct_verified_receipts(store, project, ref_ids):
+    """Resolve referenced IDs to alias-collapsed distinct verified host-receipted entries (`belnap IN ('T','F','B')`).
+
+    Used by #1822 decision-reversal & both-choices-invalid cues ("where it fails, not just brine"):
+    - Allows verified `[T]`, `[F]`, and `[B]` receipts with real host receipt backing (`_has_receipt`).
+    - HARD FAILS CLOSED on any provisional `[U]` entry (never reclassifies `[U]` to `[T]`).
+    - Collapses all receipt/attest/job/sha256/realpath aliases so duplicates NEVER double-count.
+    Returns `(distinct_verified_entries, unverified_u_entries, canonical_identity_keys)`.
+    """
+    clean_ids = [str(x or "").strip() for x in (ref_ids or ()) if str(x or "").strip()]
+    if not clean_ids:
+        return [], [], []
+    all_entries = store.q("SELECT * FROM league_entries WHERE project=?", (project,))
+    by_lookup = {}
+    for e in all_entries:
+        sec = _json_loads(e.get("secondary_json"), {})
+        rcpt_id = str(sec.get("receipt_id") or "").strip().lower() if isinstance(sec, dict) else ""
+        keys = [
+            e["id"].lower(),
+            (e.get("job_id") or "").strip().lower(),
+            (e.get("attest_id") or "").strip().lower(),
+            (e.get("receipt_sha256") or "").strip().lower(),
+            rcpt_id,
+        ]
+        if e.get("receipt_sha256"):
+            keys.append(f"sha:{e['receipt_sha256'][:12].lower()}")
+        if e.get("receipt_path"):
+            keys.append(os.path.realpath(e["receipt_path"]).lower())
+        for k in keys:
+            if k:
+                by_lookup.setdefault(k, []).append(e)
+
+    matched = {}
+    for rid in clean_ids:
+        rl = rid.lower()
+        for e in by_lookup.get(rl, ()):
+            matched[e["id"]] = e
+        if "/" in rid:
+            rp = os.path.realpath(rid).lower()
+            for e in by_lookup.get(rp, ()):
+                matched[e["id"]] = e
+
+    unverified_u = []
+    v_raw = []
+    for e in matched.values():
+        if e.get("belnap") == "U":
+            unverified_u.append(e)
+        elif e.get("belnap") in ("T", "F", "B") and _has_receipt(e):
+            v_raw.append(e)
+
+    clusters = []
+    for e in sorted(v_raw, key=lambda r: (r.get("created_at") or "", r["id"])):
+        etoks = _entry_identity_tokens(e)
+        merged = None
+        for idx, (ctoks, _rep) in enumerate(clusters):
+            if etoks & ctoks:
+                ctoks.update(etoks)
+                merged = idx
+                break
+        if merged is None:
+            clusters.append((set(etoks), e))
+
+    distinct_v = [rep for _toks, rep in clusters]
+    canon_keys = sorted(min(toks) for toks, _rep in clusters if toks)
+    return distinct_v, unverified_u, canon_keys
+
+
+def _parse_opt_decimal(val):
+    """Parse finite exact Decimal without IEEE-754 float drift at materiality boundaries; None if absent/invalid."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        if isinstance(val, Decimal):
+            d = val
+        elif isinstance(val, (int, float)):
+            if not math.isfinite(float(val)):
+                return None
+            d = Decimal(str(val))
+        elif isinstance(val, str):
+            s = val.strip()
+            if not s:
+                return None
+            d = Decimal(s)
+        else:
+            return None
+        return d if d.is_finite() else None
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+
+
+def _dec_str(d):
+    """Compact human-readable exact decimal string (strips trailing zeros cleanly)."""
+    if d is None:
+        return "none"
+    s = format(d.normalize(), "f")
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return "0" if s in ("", "-0") else s
+
+
+def _evaluate_decision_reversal_payload(
+    store, project, division, dr, *,
+    source_id, title_fallback, evidence_raw, tcfg, mat_floor, now_ep,
+    src_created_ep, grace_min, max_src_age_s, lead_disp_fn, advisory_id="",
+):
+    """Deterministic #1822 evaluator for `decision_reversal_cue` and `both_choices_invalid_reframe`.
+
+    Returns `(candidate_dict_or_None, suppress_reason_str)`.
+    Strict fail-closed contract:
+      - Separate explicit cue (NEVER bypasses #1801 verified-win rules).
+      - Uses exact `decimal.Decimal` arithmetic at all materiality boundaries (zero IEEE-754 rounding false cues).
+      - Edge case (`both_choices_violate_hard_bound=True`) routes EXCLUSIVELY to `both_choices_invalid_reframe`
+        (NEVER masquerades as `decision_reversal_cue`, NEVER acts as an automatic override) and resolves EACH
+        named violation ref individually to its own distinct, alias-collapsed, verified same-project receipt.
+      - Valuation-reversal cue requires owner/policy-supplied `[tattle_value_info_lo, tattle_value_info_hi]` in
+        the exact same `cost_unit`, finite bounded `p_avoid`, `avoidable_cost`, `check_cost`, and strict clearing
+        of `+-eff_floor` across measurement uncertainty at BOTH endpoints.
+      - Hard suppresses uncertainty alone, ties, prose-only, fabricated bounds, missing fields, non-reversible,
+        expired/resolved decisions, unverified `[U]` receipts, <2 alias-collapsed verified receipts, and FA-5 grace.
+    """
+    if not isinstance(dr, dict):
+        return None, "dr_not_structured_dict"
+    if dr.get("triggered") is not True:
+        return None, "dr_flag_not_true"
+    if "decision_resolved" in dr and dr["decision_resolved"] is not None:
+        if not isinstance(dr["decision_resolved"], bool):
+            return None, "dr_invalid_decision_resolved_type"
+        if dr["decision_resolved"] is True:
+            return None, "dr_decision_already_resolved"
+    for bk in ("both_choices_violate_hard_bound", "check_violates_bound", "proceed_violates_bound"):
+        if bk in dr and dr[bk] is not None and not isinstance(dr[bk], bool):
+            return None, f"dr_invalid_bool_field({bk})"
+
+    exp_raw = str(dr.get("expires_on") or "").strip()
+    if exp_raw:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", exp_raw):
+            exp_ep = epoch(exp_raw + "T23:59:59Z")
+        else:
+            exp_ep = epoch(exp_raw)
+        if exp_ep is None or now_ep > exp_ep:
+            return None, "dr_expired"
+
+    if src_created_ep is None or (now_ep - src_created_ep) > max_src_age_s:
+        return None, "dr_stale_source"
+    age_m = (now_ep - src_created_ep) / 60.0
+    if age_m < grace_min:
+        return None, f"fa5_within_lead_grace_window({age_m:.1f}m<{grace_min:g}m)"
+
+    decision_id = " ".join(str(dr.get("decision_id") or "").split()).strip()[:100]
+    if not decision_id:
+        return None, "dr_missing_decision_id"
+    disp_rsn = lead_disp_fn(division, decision_id, str(dr.get("violated_hard_bound") or dr.get("witness_ref") or ""))
+    if disp_rsn:
+        return None, disp_rsn
+
+    surface = str(dr.get("failure_surface") or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if surface not in DECISION_REVERSAL_SURFACES:
+        return None, f"dr_invalid_failure_surface({surface or 'empty'})"
+
+    check_action = " ".join(str(dr.get("check_action") or "").split()).strip()[:200]
+    proceed_action = " ".join(str(dr.get("proceed_action") or "").split()).strip()[:200]
+    if not check_action or not proceed_action or check_action.lower() == proceed_action.lower():
+        return None, "dr_missing_or_identical_check_vs_proceed"
+
+    cost_unit = " ".join(str(dr.get("cost_unit") or "").split()).strip()[:40]
+    if not cost_unit:
+        return None, "dr_missing_cost_unit"
+
+    third_frame = " ".join(str(dr.get("third_framing_option") or "").split()).strip()[:280]
+    default_silent = " ".join(str(dr.get("default_if_silent") or "").split()).strip()[:200]
+    crisp_q = " ".join(str(dr.get("crisp_question") or "").split()).strip()[:240]
+    if not third_frame or not default_silent or not crisp_q:
+        return None, "dr_missing_required_cue_framing_fields"
+
+    base_fl_d = _parse_opt_decimal(mat_floor)
+    item_fl_d = _parse_opt_decimal(dr.get("materiality_floor"))
+    if base_fl_d is None:
+        return None, "dr_non_positive_materiality_floor"
+    eff_floor_d = max(base_fl_d, item_fl_d) if (item_fl_d is not None and item_fl_d > 0) else base_fl_d
+    if eff_floor_d <= 0:
+        return None, "dr_non_positive_materiality_floor"
+
+    both_invalid = (dr.get("both_choices_violate_hard_bound") is True) or (
+        dr.get("check_violates_bound") is True and dr.get("proceed_violates_bound") is True
+    )
+
+    # Gather evidence links (including explicit violation / receipt refs) and verify >=2 alias-collapsed verified receipts
+    extra_ev = []
+    for k in ("evidence_refs", "backing_refs"):
+        if isinstance(dr.get(k), list):
+            extra_ev.extend(dr[k])
+    if both_invalid:
+        for rk, lbl in (("check_violation_ref", "check violates hard bound"), ("proceed_violation_ref", "proceed violates hard bound")):
+            rv = " ".join(str(dr.get(rk) or "").split()).strip()[:100]
+            if rv:
+                extra_ev.append({"id": rv, "label": lbl})
+    ev_links, backing_n = _extract_tattle_evidence(evidence_raw, extra=extra_ev)
+    if len(ev_links) < 3 or backing_n < 2:
+        return None, f"dr_insufficient_evidence(links={len(ev_links)},backing={backing_n})"
+
+    ref_ids = [ev["id"] for ev in ev_links]
+    for rk in ("check_violation_ref", "proceed_violation_ref", "witness_ref"):
+        rv = str(dr.get(rk) or "").strip()
+        if rv:
+            ref_ids.append(rv)
+    distinct_v, unverified_u, canon_keys = _resolve_distinct_verified_receipts(store, project, ref_ids)
+    if unverified_u:
+        bad = ",".join(f"{e['id']}[U]" for e in unverified_u[:3])
+        return None, f"dr_unverified_U_backing_entry({bad})"
+    if len(distinct_v) < 2:
+        return None, f"dr_need_2_distinct_verified_receipts(got={len(distinct_v)})"
+
+    # --- Branch B (Addendum Edge Case): BOTH check AND proceed violate the SAME hard bound -> distinct reframe cue ---
+    if both_invalid:
+        vbound = " ".join(str(dr.get("violated_hard_bound") or "").split()).strip()[:140]
+        c_bound = " ".join(str(dr.get("check_violation_bound") or "").split()).strip()[:140]
+        p_bound = " ".join(str(dr.get("proceed_violation_bound") or "").split()).strip()[:140]
+        c_ref = " ".join(str(dr.get("check_violation_ref") or "").split()).strip()[:100]
+        p_ref = " ".join(str(dr.get("proceed_violation_ref") or "").split()).strip()[:100]
+        if not vbound or not c_bound or not p_bound:
+            return None, "dr_both_invalid_missing_hard_bound"
+        if c_bound.lower() != vbound.lower() or p_bound.lower() != vbound.lower():
+            return None, "dr_both_invalid_mismatched_hard_bounds"
+        if not c_ref or not p_ref or c_ref.lower() == p_ref.lower():
+            return None, "dr_both_invalid_need_distinct_check_and_proceed_refs"
+        # Strict individual violation-ref binding: EACH named ref MUST resolve to its own distinct verified same-project receipt!
+        c_v, c_u, c_keys = _resolve_distinct_verified_receipts(store, project, [c_ref])
+        if c_u or len(c_v) < 1:
+            return None, f"dr_both_invalid_check_ref_unverified({c_ref})"
+        p_v, p_u, p_keys = _resolve_distinct_verified_receipts(store, project, [p_ref])
+        if p_u or len(p_v) < 1:
+            return None, f"dr_both_invalid_proceed_ref_unverified({p_ref})"
+        pair_v, pair_u, pair_keys = _resolve_distinct_verified_receipts(store, project, [c_ref, p_ref])
+        if pair_u or len(pair_v) < 2:
+            return None, f"dr_both_invalid_refs_alias_same_receipt({c_ref},{p_ref})"
+
+        cost_thr_d = _parse_opt_decimal(dr.get("cost_threshold"))
+        mat_imp_d = _parse_opt_decimal(dr.get("material_impact"))
+        if cost_thr_d is None or cost_thr_d <= 0:
+            return None, "dr_both_invalid_missing_positive_cost_threshold"
+        if mat_imp_d is None or not (mat_imp_d > eff_floor_d):
+            return None, f"dr_both_invalid_not_material(impact={_dec_str(mat_imp_d)},floor={_dec_str(eff_floor_d)})"
+
+        fp = hashlib.sha256(
+            f"tattle:v1:both_invalid:{project}:{division}:{decision_id.lower()}:{vbound.lower()}:{'|'.join(pair_keys)}".encode("utf-8")
+        ).hexdigest()[:24]
+        cue = {
+            "cue_kind": "both_choices_invalid_reframe",
+            "failure_surface": surface,
+            "decision_id": decision_id,
+            "check_action": check_action,
+            "proceed_action": proceed_action,
+            "violated_hard_bound": vbound,
+            "check_violation_ref": c_ref,
+            "proceed_violation_ref": p_ref,
+            "check_violation_entry_id": c_v[0]["id"],
+            "proceed_violation_entry_id": p_v[0]["id"],
+            "cost_threshold": float(cost_thr_d),
+            "cost_unit": cost_unit,
+            "material_impact": float(mat_imp_d),
+            "materiality_floor": float(eff_floor_d),
+            "third_framing_option": third_frame,
+            "default_if_silent": default_silent,
+            "crisp_question": crisp_q,
+            "distinct_verified_count": len(distinct_v),
+            "review_only": True,
+            "permission_to_act": False,
+            "automatic_override": False,
+        }
+        cs_dict = {
+            "unit": cost_unit,
+            "cost_threshold": float(cost_thr_d),
+            "material_impact": float(mat_imp_d),
+            "materiality_floor": float(eff_floor_d),
+            "unknown_fields": [],
+        }
+        cost_line = f"cost_threshold={_dec_str(cost_thr_d)} {cost_unit}; material_impact={_dec_str(mat_imp_d)} (>floor {_dec_str(eff_floor_d)}); default_if_silent={default_silent}"
+        conseq = " ".join(str(dr.get("consequence") or "").split()).strip()[:240] or (
+            f"Both check ({check_action}) and proceed ({proceed_action}) violate hard bound {vbound}; requires human reframe (0 automatic override)"
+        )
+        return {
+            "rank": (0, src_created_ep),
+            "project": project,
+            "division": division,
+            "trigger_kind": "both_choices_invalid_reframe",
+            "fingerprint": fp,
+            "advisory_id": advisory_id,
+            "target_id": decision_id,
+            "witness_ref": f"{c_v[0]['id']},{p_v[0]['id']}"[:120],
+            "title": (str(dr.get("title") or title_fallback or f"Both check and proceed violate {vbound}")).strip()[:200],
+            "why": f"Both check ({c_v[0]['id']}) and proceed ({p_v[0]['id']}) violate hard bound {vbound} on {surface} (impact={_dec_str(mat_imp_d)}>{_dec_str(eff_floor_d)} {cost_unit}; unreviewed {age_m:.0f}m>={grace_min:g}m)",
+            "consequence": conseq,
+            "cost_summary": cs_dict,
+            "cost_line": cost_line,
+            "evidence": ev_links,
+            "cue": cue,
+            "fa_metrics": {},
+        }, ""
+
+    # --- Branch A: Uncertainty-robust Valuation-Reversal Cue (exact Decimal arithmetic; zero float rounding drift!) ---
+    if dr.get("reversible") is not True:
+        return None, "dr_not_reversible"
+    what_misses = " ".join(str(dr.get("what_check_misses") or "").split()).strip()[:280]
+    if not what_misses:
+        return None, "dr_missing_what_check_misses"
+
+    # Policy-supplied valuation band ONLY (zero fabricated agent bounds; non-negative + exact unit match required!)
+    val_lo_d = _parse_opt_decimal(tcfg.get("tattle_value_info_lo"))
+    val_hi_d = _parse_opt_decimal(tcfg.get("tattle_value_info_hi"))
+    val_unit = str(tcfg.get("tattle_value_info_unit") or "").strip()
+    if val_lo_d is None or val_hi_d is None or not val_unit:
+        return None, "dr_policy_value_band_unconfigured"
+    if val_lo_d < Decimal("0") or not (val_lo_d < val_hi_d):
+        return None, f"dr_policy_value_band_invalid({_dec_str(val_lo_d)},{_dec_str(val_hi_d)})"
+    if val_unit.lower() != cost_unit.lower():
+        return None, f"dr_policy_unit_mismatch(policy={val_unit},item={cost_unit})"
+
+    p_lo_d = _parse_opt_decimal(dr.get("p_avoid_lo"))
+    p_hi_d = _parse_opt_decimal(dr.get("p_avoid_hi"))
+    av_lo_d = _parse_opt_decimal(dr.get("avoidable_cost_lo"))
+    av_hi_d = _parse_opt_decimal(dr.get("avoidable_cost_hi"))
+    ck_lo_d = _parse_opt_decimal(dr.get("check_cost_lo"))
+    ck_hi_d = _parse_opt_decimal(dr.get("check_cost_hi"))
+    if None in (p_lo_d, p_hi_d, av_lo_d, av_hi_d, ck_lo_d, ck_hi_d):
+        return None, "dr_missing_bounded_cost_or_prob"
+    if not (Decimal("0") <= p_lo_d <= p_hi_d <= Decimal("1")):
+        return None, f"dr_invalid_p_avoid_bounds({_dec_str(p_lo_d)},{_dec_str(p_hi_d)})"
+    if not (Decimal("0") < av_lo_d <= av_hi_d):
+        return None, f"dr_invalid_avoidable_cost_bounds({_dec_str(av_lo_d)},{_dec_str(av_hi_d)})"
+    if not (Decimal("0") <= ck_lo_d <= ck_hi_d):
+        return None, f"dr_invalid_check_cost_bounds({_dec_str(ck_lo_d)},{_dec_str(ck_hi_d)})"
+
+    # Exact Decimal bounded expected savings: E[savings] = p(avoid) * avoidable_cost - all_in_check_cost
+    exp_sav_lo_d = p_lo_d * av_lo_d - ck_hi_d
+    exp_sav_hi_d = p_hi_d * av_hi_d - ck_lo_d
+    net_low_hi_d = exp_sav_hi_d + val_lo_d   # strict < -eff_floor (exact equality suppresses!)
+    net_high_lo_d = exp_sav_lo_d + val_hi_d  # strict > +eff_floor (exact equality suppresses!)
+    if not (net_low_hi_d < -eff_floor_d and net_high_lo_d > eff_floor_d):
+        return None, (
+            f"dr_uncertainty_alone_or_below_floor("
+            f"low_hi={_dec_str(net_low_hi_d)},high_lo={_dec_str(net_high_lo_d)},floor={_dec_str(eff_floor_d)})"
+        )
+
+    be_lo_d = -exp_sav_hi_d
+    be_hi_d = -exp_sav_lo_d
+    if ck_hi_d < av_lo_d:
+        q2_cmp = "YES"
+    elif ck_lo_d >= av_hi_d:
+        q2_cmp = "NO"
+    else:
+        q2_cmp = "OVERLAP"
+
+    fp = hashlib.sha256(
+        f"tattle:v1:decision_reversal:{project}:{division}:{decision_id.lower()}:{surface}:{'|'.join(canon_keys)}".encode("utf-8")
+    ).hexdigest()[:24]
+    cue = {
+        "cue_kind": "decision_reversal_cue",
+        "failure_surface": surface,
+        "decision_id": decision_id,
+        "reversible": True,
+        "q1_cheapest_observation": check_action,
+        "next_operation": proceed_action,
+        "q2_observation_cheaper_than_operation": q2_cmp,
+        "p_avoid_range": [float(p_lo_d), float(p_hi_d)],
+        "avoidable_cost_range": [float(av_lo_d), float(av_hi_d)],
+        "check_cost_range": [float(ck_lo_d), float(ck_hi_d)],
+        "expected_savings_range": [float(exp_sav_lo_d), float(exp_sav_hi_d)],
+        "policy_value_band": [float(val_lo_d), float(val_hi_d)],
+        "breakeven_range": {"lo": float(be_lo_d), "hi": float(be_hi_d), "unit": cost_unit},
+        "net_under_low_hi": float(net_low_hi_d),
+        "net_under_high_lo": float(net_high_lo_d),
+        "materiality_floor": float(eff_floor_d),
+        "cost_unit": cost_unit,
+        "what_check_misses": what_misses,
+        "third_framing_option": third_frame,
+        "default_if_silent": default_silent,
+        "crisp_question": crisp_q,
+        "distinct_verified_count": len(distinct_v),
+        "review_only": True,
+        "permission_to_act": False,
+        "automatic_override": False,
+    }
+    cs_dict = {
+        "unit": cost_unit,
+        "expected_savings_lo": float(exp_sav_lo_d),
+        "expected_savings_hi": float(exp_sav_hi_d),
+        "breakeven_extra_value_lo": float(be_lo_d),
+        "breakeven_extra_value_hi": float(be_hi_d),
+        "policy_value_lo": float(val_lo_d),
+        "policy_value_hi": float(val_hi_d),
+        "materiality_floor": float(eff_floor_d),
+        "unknown_fields": [],
+    }
+    cost_line = (
+        f"unit={cost_unit}; check=[{_dec_str(ck_lo_d)},{_dec_str(ck_hi_d)}] vs avoidable_op=[{_dec_str(av_lo_d)},{_dec_str(av_hi_d)}]; "
+        f"E[savings]=[{_dec_str(exp_sav_lo_d)},{_dec_str(exp_sav_hi_d)}]; breakeven=[{_dec_str(be_lo_d)},{_dec_str(be_hi_d)}] "
+        f"in policy [{_dec_str(val_lo_d)},{_dec_str(val_hi_d)}] (floor>{_dec_str(eff_floor_d)})"
+    )
+    conseq = " ".join(str(dr.get("consequence") or "").split()).strip()[:240] or (
+        f"Low policy valuation ({_dec_str(val_lo_d)} {cost_unit}) favors proceed; high ({_dec_str(val_hi_d)} {cost_unit}) favors check ({check_action})"
+    )
+    return {
+        "rank": (1, src_created_ep),
+        "project": project,
+        "division": division,
+        "trigger_kind": "decision_reversal_cue",
+        "fingerprint": fp,
+        "advisory_id": advisory_id,
+        "target_id": decision_id,
+        "witness_ref": str(dr.get("witness_ref") or f"breakeven:[{_dec_str(be_lo_d)},{_dec_str(be_hi_d)}]{cost_unit}")[:120],
+        "title": (str(dr.get("title") or title_fallback or f"Valuation-reversal cue on {decision_id}")).strip()[:200],
+        "why": (
+            f"Policy valuation shift [{_dec_str(val_lo_d)},{_dec_str(val_hi_d)}] {cost_unit} crosses break-even "
+            f"[{_dec_str(be_lo_d)},{_dec_str(be_hi_d)}] across uncertainty (low_hi={_dec_str(net_low_hi_d)}<-{_dec_str(eff_floor_d)}, "
+            f"high_lo=+{_dec_str(net_high_lo_d)}>+{_dec_str(eff_floor_d)}; surface={surface}; unreviewed {age_m:.0f}m>={grace_min:g}m)"
+        ),
+        "consequence": conseq,
+        "cost_summary": cs_dict,
+        "cost_line": cost_line,
+        "evidence": ev_links,
+        "cue": cue,
+        "fa_metrics": {},
+    }, ""
+
+
 def _build_tattle_prompt(cand):
-    """Render concise human-readable 'Hey Human — Still what you want?' owner inbox text (3..5 evidence links)."""
+    """Render concise human-readable owner inbox text (leads with plain question, costs, break-even, framing, review-only)."""
     ev_parts = [f"{e['id']} ({e['label'][:64]})" if e.get("label") and e["label"] != e["id"] else e["id"]
                 for e in (cand.get("evidence") or [])[:5]]
+    tk = cand.get("trigger_kind") or ""
+    cue = cand.get("cue") if isinstance(cand.get("cue"), dict) else {}
+    if tk == "decision_reversal_cue" and cue:
+        be = cue.get("breakeven_range") or {}
+        pb = cue.get("policy_value_band") or [None, None]
+        ck_r = cue.get("check_cost_range") or [None, None]
+        av_r = cue.get("avoidable_cost_range") or [None, None]
+        u = cue.get("cost_unit") or ""
+        lines = [
+            f"[REVIEW ONLY; permission_to_act=false] {cand['project']}/{cand['division']} ({cue.get('failure_surface')}): {cue.get('crisp_question')}",
+            f"Costs ({u}): Q1 check={cue.get('q1_cheapest_observation')} [{ck_r[0]:g}..{ck_r[1]:g}] vs op={cue.get('next_operation')} [{av_r[0]:g}..{av_r[1]:g}] | Q2 cheaper? {cue.get('q2_observation_cheaper_than_operation')}",
+            f"Break-even extra value: [{be.get('lo'):g}..{be.get('hi'):g}] {u} inside policy [{pb[0]:g}..{pb[1]:g}] {u} (floor>{cue.get('materiality_floor'):g}) | Check misses: {cue.get('what_check_misses')}",
+            f"Default if silent: {cue.get('default_if_silent')} | Third framing (both wrong if): {cue.get('third_framing_option')}",
+            f"Evidence ({len(ev_parts)}): " + "; ".join(ev_parts),
+            "Choices (review-only cue; no permission to act, launch, spend, or veto): review | keep | defer",
+        ]
+        return "\n".join(lines)
+    if tk == "both_choices_invalid_reframe" and cue:
+        u = cue.get("cost_unit") or ""
+        lines = [
+            f"[REFRAME REQUIRED — REVIEW ONLY; permission_to_act=false; automatic_override=false] {cand['project']}/{cand['division']} ({cue.get('failure_surface')}): {cue.get('crisp_question')}",
+            f"Shared hard bound violated: {cue.get('violated_hard_bound')} | Cost threshold: {cue.get('cost_threshold'):g} {u} (impact={cue.get('material_impact'):g} > floor {cue.get('materiality_floor'):g})",
+            f"Both invalid: check ({cue.get('check_action')}, ref={cue.get('check_violation_ref')}) AND proceed ({cue.get('proceed_action')}, ref={cue.get('proceed_violation_ref')})",
+            f"Default if silent: {cue.get('default_if_silent')} | Third framing / reframe: {cue.get('third_framing_option')}",
+            f"Evidence ({len(ev_parts)}): " + "; ".join(ev_parts),
+            "Choices (review-only reframe cue; no automatic override, launch, spend, or veto): review | keep | defer",
+        ]
+        return "\n".join(lines)
     fa_m = cand.get("fa_metrics") or {}
     net_s = (
         f" | paid_improvement=+{fa_m['paid_improvement']:g} (>floor {fa_m['materiality_floor']:g}), "
@@ -7111,8 +7670,11 @@ def evaluate_owner_tattles(hub, project, *, dry_run=False, ignore_opt_in=False, 
             adm = _json_loads(da.get("decision_meta_json"), {})
             if not isinstance(adm, dict):
                 adm = {}
-            if t_low and str(adm.get("contradicts_entry_id") or "").strip().lower() == t_low:
-                if not w_low or str(adm.get("witness_ref") or "").strip().lower() == w_low:
+            if t_low and (
+                str(adm.get("contradicts_entry_id") or "").strip().lower() == t_low
+                or str((adm.get("decision_reversal") or {}).get("decision_id") or "").strip().lower() == t_low
+            ):
+                if not w_low or str(adm.get("witness_ref") or "").strip().lower() == w_low or str((adm.get("decision_reversal") or {}).get("violated_hard_bound") or "").strip().lower() == w_low:
                     return f"fa5_lead_disposition({da['status'].lower()}:{da['id']})"
         return ""
 
@@ -7263,6 +7825,33 @@ def evaluate_owner_tattles(hub, project, *, dry_run=False, ignore_opt_in=False, 
         ref_ids = [ev["id"] for ev in ev_links]
         if cand_eid:
             ref_ids.append(cand_eid)
+
+        # Trigger #1822 (advisory-backed): separate explicit decision-reversal / both-choices-invalid cue
+        dr_meta = dm.get("decision_reversal")
+        if isinstance(dr_meta, dict) and dr_meta.get("triggered") is True:
+            if st != "OPEN":
+                suppressed.append({"source": aid, "reason": f"fa5_lead_disposition({st.lower()}:{aid})"})
+                continue
+            dr_opt_in = bool(tcfg.get("tattle_decision_reversal_enabled")) or (dry_run and ignore_opt_in)
+            if not dr_opt_in:
+                suppressed.append({"source": aid, "reason": "dr_opt_in_disabled"})
+                continue
+            dr_cand, dr_rsn = _evaluate_decision_reversal_payload(
+                store, project, div, dr_meta,
+                source_id=aid, title_fallback=adv["title"], evidence_raw=traces,
+                tcfg=tcfg, mat_floor=mat_floor, now_ep=now_ep, src_created_ep=cre_ep,
+                grace_min=grace_min, max_src_age_s=max_src_age_s,
+                lead_disp_fn=_lead_disposition_covers, advisory_id=aid,
+            )
+            if not dr_cand:
+                suppressed.append({"source": aid, "reason": dr_rsn})
+                continue
+            if dr_cand["fingerprint"] in seen_fps:
+                suppressed.append({"source": aid, "fingerprint": dr_cand["fingerprint"], "reason": "duplicate_in_batch"})
+                continue
+            seen_fps.add(dr_cand["fingerprint"])
+            raw_candidates.append(dr_cand)
+            continue
 
         # Trigger (a2): Explicit verified material contradiction on an active decision (advisory-backed)
         if st == "OPEN" and dm.get("verified_contradiction") is True:
@@ -7421,6 +8010,48 @@ def evaluate_owner_tattles(hub, project, *, dry_run=False, ignore_opt_in=False, 
                 "fa_metrics": fa_metrics,
             })
 
+    # --- Trigger #1822 (receipt-backed): verified [T]/[F]/[B] entries carrying structured `decision_reversal` flag ---
+    # Works directly on failure/boundary receipts ("where it fails, not just brine") with zero agent recall.
+    dr_opt_in = bool(tcfg.get("tattle_decision_reversal_enabled")) or (dry_run and ignore_opt_in)
+    dr_entries = store.q(
+        "SELECT * FROM league_entries WHERE project=? AND belnap IN ('T','F','B') "
+        "AND secondary_json LIKE '%decision_reversal%' ORDER BY updated_at DESC LIMIT 40",
+        (project,),
+    )
+    for e in dr_entries:
+        if not _has_receipt(e):
+            continue
+        sec = _json_loads(e.get("secondary_json"), {})
+        if not isinstance(sec, dict):
+            continue
+        dr_meta = sec.get("decision_reversal")
+        if not isinstance(dr_meta, dict) or dr_meta.get("triggered") is not True:
+            continue
+        if not dr_opt_in:
+            suppressed.append({"source": e["id"], "reason": "dr_opt_in_disabled"})
+            continue
+        src_ep = epoch(e.get("updated_at") or e.get("created_at"))
+        ev_seed = [{"id": e["id"], "label": f"verified [{e['belnap']}] receipt {e['name']}"}]
+        if e.get("attest_id"):
+            ev_seed.append({"id": e["attest_id"], "label": "verified attest receipt"})
+        elif e.get("job_id"):
+            ev_seed.append({"id": e["job_id"], "label": "verified job"})
+        dr_cand, dr_rsn = _evaluate_decision_reversal_payload(
+            store, project, e["division"], dr_meta,
+            source_id=e["id"], title_fallback=f"{e['name']} ({e['id']})", evidence_raw=ev_seed,
+            tcfg=tcfg, mat_floor=mat_floor, now_ep=now_ep, src_created_ep=src_ep,
+            grace_min=grace_min, max_src_age_s=max_src_age_s,
+            lead_disp_fn=_lead_disposition_covers, advisory_id="",
+        )
+        if not dr_cand:
+            suppressed.append({"source": e["id"], "reason": dr_rsn})
+            continue
+        if dr_cand["fingerprint"] in seen_fps:
+            suppressed.append({"source": e["id"], "fingerprint": dr_cand["fingerprint"], "reason": "duplicate_in_batch"})
+            continue
+        seen_fps.add(dr_cand["fingerprint"])
+        raw_candidates.append(dr_cand)
+
     # Apply FA-6 permanent content-addressed fingerprint dedupe against persisted SQLite league_tattles
     eligible = []
     for cand in sorted(raw_candidates, key=lambda x: x["rank"]):
@@ -7473,14 +8104,15 @@ def evaluate_owner_tattles(hub, project, *, dry_run=False, ignore_opt_in=False, 
             )
             store.x(
                 "INSERT INTO league_tattles(id,project,division,trigger_kind,fingerprint,advisory_id,target_id,"
-                "witness_ref,title,summary,consequence,cost_summary_json,evidence_json,decision_id,status,"
-                "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'OPEN',?,?)",
+                "witness_ref,title,summary,consequence,cost_summary_json,evidence_json,cue_json,decision_id,status,"
+                "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'OPEN',?,?)",
                 (
                     tid, project, chosen["division"], chosen["trigger_kind"], chosen["fingerprint"],
                     chosen.get("advisory_id") or "", chosen.get("target_id") or "", chosen.get("witness_ref") or "",
                     chosen["title"], prompt, chosen["consequence"],
                     json.dumps(chosen["cost_summary"], sort_keys=True),
                     json.dumps(chosen["evidence"], sort_keys=True),
+                    json.dumps(chosen.get("cue") or {}, sort_keys=True),
                     did, ts, ts,
                 ),
             )
