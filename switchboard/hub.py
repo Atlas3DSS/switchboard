@@ -1064,6 +1064,7 @@ class Hub:
                 self.sync_observed = lambda: None
             for fn, every in ((self.refresh_usage, 30), (self.delivery, 1.5), (self.sync_observed, 30), (self.probe_sources, 180),
                               (self.terminal_tick, 1.0), (self.refresh_replies, 5), (accounts.poll, 120),
+                              (accounts.poll_if_changed, 15),
                               (lambda: credits.tick(self), credits.TTL_S),
                               (self.handoff.tick, 3), (self.gather_tick, 3), (self.quota_tick, 60),
                               (lambda: inbox.expire(self), 60), (self.omni.poll_watches, 1.5), (lambda: helpers.tick(self), 5),
