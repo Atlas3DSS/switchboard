@@ -7194,7 +7194,9 @@ def _parse_opt_decimal(val):
             d = Decimal(s)
         else:
             return None
-        return d if d.is_finite() else None
+        if not d.is_finite() or abs(d) > Decimal("1e300"):
+            return None
+        return d if math.isfinite(float(d)) else None
     except (InvalidOperation, ValueError, TypeError):
         return None
 
@@ -7284,12 +7286,14 @@ def _evaluate_decision_reversal_payload(
         return None, "dr_missing_required_cue_framing_fields"
 
     base_fl_d = _parse_opt_decimal(mat_floor)
-    item_fl_d = _parse_opt_decimal(dr.get("materiality_floor"))
-    if base_fl_d is None:
+    if base_fl_d is None or base_fl_d <= 0:
         return None, "dr_non_positive_materiality_floor"
-    eff_floor_d = max(base_fl_d, item_fl_d) if (item_fl_d is not None and item_fl_d > 0) else base_fl_d
-    if eff_floor_d <= 0:
-        return None, "dr_non_positive_materiality_floor"
+    item_fl_d = None
+    if "materiality_floor" in dr and dr["materiality_floor"] is not None:
+        item_fl_d = _parse_opt_decimal(dr["materiality_floor"])
+        if item_fl_d is None or item_fl_d <= 0:
+            return None, "dr_invalid_item_materiality_floor"
+    eff_floor_d = max(base_fl_d, item_fl_d) if item_fl_d is not None else base_fl_d
 
     both_invalid = (dr.get("both_choices_violate_hard_bound") is True) or (
         dr.get("check_violates_bound") is True and dr.get("proceed_violates_bound") is True
