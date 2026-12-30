@@ -7848,7 +7848,7 @@ def deliver_pending_pokes(hub, *, project=None, dry_run=False):
         if row.get("notify_owner") and hasattr(hub, "notify"):
             try:
                 hub.notify(
-                    lead_id, row["summary"], kind="notify", level="need",
+                    lead_id, row["summary"], kind="notify", level="info",
                     idem=f"league-sutton:{row['id']}", project=proj,
                 )
                 owner_notified = True

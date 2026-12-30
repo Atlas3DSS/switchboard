@@ -1463,7 +1463,7 @@ class VastManager:
                        f"was idle (<5% GPU, 0 active sb jobs) for {int(idle_min)} min >= cap {int(max_idle_min)} min -> "
                        f"{'DESTROYED' if ok else 'DESTROY FAILED (check vastai manually!)'}.")
                 if hasattr(self.hub, "notify"):
-                    self.hub.notify(owner_agent, msg, kind="vast", project=project or "switchboard",
+                    self.hub.notify(owner_agent, msg, kind="vast", level="info", project=project or "switchboard",
                                     idem=f"vast-ext-destroy:{iid}:{int(now_ep // 600)}")
                 for aid in targets:
                     try:
@@ -1483,7 +1483,7 @@ class VastManager:
                    f"${dph:.2f}/h, GPU util={gutil:.0f}%" + (f", label={lbl}" if lbl else "") + "): "
                    + "; ".join(why_bits) + ". " + action_hint)
             if hasattr(self.hub, "notify"):
-                self.hub.notify(owner_agent, msg, kind="vast", project=project or "switchboard",
+                self.hub.notify(owner_agent, msg, kind="vast", level="info", project=project or "switchboard",
                                 idem=f"vast-ext-orphan:{iid}:{bucket}")
             woken = []
             for aid in targets:

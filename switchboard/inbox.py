@@ -209,7 +209,7 @@ def expire(hub, now_s=None):
         if a and a.get("gone"):
             drop = True
         elif kind == "waiting":
-            if not a:
+            if not a or age >= NEED_TTL_S:
                 drop = True
             elif age >= WAITING_GRACE_S:
                 t = hub.t.term(aid) if hub.t.running(aid) else None
@@ -494,3 +494,19 @@ def done(hub, iid, answer=None, by="owner", quiet=False, cancel=False):
                                        "approved by it. Carry on; a decision you still need goes through sb ask.",
                                   frm=by, idem=f"ack:{iid}")
         return {"kind": "need", "id": iid, "state": "acked"}
+
+
+def clear_notices(hub, project=None, *, by="owner"):
+    """Quietly ack all open non-decision need notices (leaves open decisions untouched and wakes zero agents)."""
+    agents = {a["id"]: a for a in hub.s.agents(include_gone=True)}
+    rows = hub.s.q("SELECT id, project, agent, idem FROM notifications WHERE acked_at IS NULL AND level='need'")
+    cleared = []
+    for r in rows:
+        if (r["idem"] or "").startswith("decision:"):
+            continue
+        p = r["project"] or (agents.get(r["agent"]) or {}).get("project") or "unsorted"
+        if project and p != project:
+            continue
+        hub.ack(r["id"], actor=by)
+        cleared.append(r["id"])
+    return {"ok": True, "project": project, "cleared": len(cleared), "ids": cleared}

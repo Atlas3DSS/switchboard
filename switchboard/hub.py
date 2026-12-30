@@ -1375,6 +1375,7 @@ class Hub:
         (re.compile(r"/api/decisions/[^/]+"), "/api/decisions/<id>"),
         (re.compile(r"/api/decisions/[^/]+/answer"), "/api/decisions/<id>/answer"),
         (re.compile(r"/api/decisions/[^/]+/cancel"), "/api/decisions/<id>/cancel"),
+        (re.compile(r"/api/inbox/clear-notices"), "/api/inbox/clear-notices"),
         (re.compile(r"/api/inbox/[^/]+/done"), "/api/inbox/<id>/done"),
         (re.compile(r"/api/inbox/[^/]+/adopt"), "/api/inbox/<id>/adopt"),
         (re.compile(r"/api/jobs"), "/api/jobs"),
@@ -2317,7 +2318,7 @@ class Hub:
                 source = notice_source(source, text)
             if not project or project == "unsorted":
                 project = self.adopted_project(source, paths)
-            level = "info" if level == "info" else "need"
+            level = "need" if level == "need" else "info"
             with self.s.tx():
                 if idem:
                     existing = self.s.one("SELECT * FROM notifications WHERE idem=?", (idem,))
@@ -5188,6 +5189,9 @@ def make_handler(hub):
                     actor = self.viewer or b.get("from") or "owner"
                     collar.check_egress(hub, actor, "decision", byte_len=len(str(b.get("reason") or "").encode("utf-8")))
                     return 200, inbox.cancel_decision(hub, m.group(1), by=actor, reason=b.get("reason"))
+                if path == "/api/inbox/clear-notices":  # owner-only: quietly ack non-decision need notices
+                    proj = (b.get("project") or "").strip() or None
+                    return 200, inbox.clear_notices(hub, project=proj, by=self.viewer or "owner")
                 m = re.fullmatch(r"/api/inbox/([\w.-]+)/adopt", path)  # file an item with no project under one
                 if m:
                     return 200, hub.adopt(m.group(1), (b.get("project") or "").strip())

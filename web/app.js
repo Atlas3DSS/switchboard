@@ -3074,12 +3074,16 @@ function makeInbox() {
   const badge = $('#tb-inbox-n');
   const title = h('span', { class: 'ib-title' });
   const scopeEl = h('span', { class: 'ib-scope' });
+  const clearNoticesBtn = h('button', {
+    class: 'pbtn ib-clear-notices', type: 'button', text: 'Clear notices', hidden: true,
+    title: 'Quietly clear non-decision notices (keeps open questions untouched; wakes zero agents)',
+  });
   const close = h('button', { class: 'pbtn ib-close', type: 'button', text: '✕', title: 'Close (Esc)' });
   const list = h('div', { class: 'ib-list' });
   const rows = keyedList(list, (x) => x.key, (x) => (x.kind === 'group' ? inboxGroup() : inboxRow()));
   const empty = h('div', { class: 'muted small ib-empty' });
   const card = h('div', { class: 'inbox-card', id: 'inbox-card', role: 'dialog', 'aria-label': 'Inbox', hidden: true },
-    h('div', { class: 'ib-head' }, title, scopeEl, h('span', { class: 'spacer' }), close), list, empty);
+    h('div', { class: 'ib-head' }, title, scopeEl, h('span', { class: 'spacer' }), clearNoticesBtn, close), list, empty);
   document.body.append(card);
   let open = location.hash === '#/inbox' || lsGet('sb.inbox.open') === '1', pid = parseRoute().pid, data = null, inflight = false, dirty = false, last = 0, lastOv = null;
   const removed = new Set();  // ids crossed off locally so an in-flight GET never resurrects them
@@ -3132,6 +3136,9 @@ function makeInbox() {
     if (!data || data.project !== (pid || null)) { rows.sync([]); empty.hidden = true; setText(title, 'Inbox'); return; }
     const its = data.items || [];
     setText(title, `Inbox · ${its.length}`);
+    const needCount = its.filter((x) => x.kind === 'need').length;
+    clearNoticesBtn.hidden = needCount === 0;
+    setText(clearNoticesBtn, needCount ? `Clear notices (${needCount})` : 'Clear notices');
     const items = [];
     if (pid) for (const it of its) items.push({ ...it, kind: it.kind, key: it.id });
     else {
@@ -3154,6 +3161,25 @@ function makeInbox() {
   }
   btn.addEventListener('click', () => show(!open));
   close.addEventListener('click', () => show(false));
+  clearNoticesBtn.addEventListener('click', async () => {
+    clearNoticesBtn.disabled = true;
+    try {
+      const res = await api('POST', '/inbox/clear-notices', pid ? { project: pid } : {});
+      for (const id of (res.ids || [])) removed.add(id);
+      if (data && Array.isArray(data.items)) {
+        data.items = data.items.filter((x) => !removed.has(x.id));
+        data.count = data.items.length;
+        render();
+        syncBadge(data.items.length, data.items.length);
+      }
+      fetchItems(true);
+      if (typeof tick === 'function') tick();
+    } catch (e) {
+      toast('Clear notices failed: ' + e.message, 'err');
+    } finally {
+      clearNoticesBtn.disabled = false;
+    }
+  });
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && open && !e.defaultPrevented && (document.activeElement == null || !document.activeElement.closest('.ib-txt'))) show(false); });
   card.hidden = !open; setAttr(btn, 'aria-pressed', open ? 'true' : 'false');
   return {

@@ -819,7 +819,7 @@ def _notify_job_stopped(hub, job, kind, reason, log_p=None):
     log_note = f" Log saved at {log_p}." if log_p else ""
     msg = (f"Autopilot stopped job {jid} ({job.get('name')} on {job.get('host')}, owner={job.get('agent') or 'owner'}): "
            f"{reason}.{log_note}{vast_warn}")
-    hub.notify(job.get("agent"), msg, kind="autopilot", project=project, idem=f"autopilot-stop:{kind}:{jid}")
+    hub.notify(job.get("agent"), msg, kind="autopilot", level="info", project=project, idem=f"autopilot-stop:{kind}:{jid}")
     woken = []
     for aid in _wake_targets_for_job(hub, job):
         try:
