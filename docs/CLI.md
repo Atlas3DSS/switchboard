@@ -22,7 +22,7 @@ Conventions:
 | `sb projects` | List projects with their next step |
 | `sb whoami` | Who the calling agent is and what its project may reach |
 | `sb wiki [project] [--all] [--json]` | A project's wiki: goals, last deliverable, seats, sessions; `--all` prints one line per project |
-| `sb nodes [project]` | A project's seats (lead, architect, tasker, janitor) and who holds each |
+| `sb nodes [project] [--provision]` | A project's 3-floor seats (`lead` PM · Neon, `middle` Fat Middle · Carbon, `basement` Basement · Astra); `--provision` backfills missing default seats unstarted |
 | `sb summon <agent> "task" [--fork] [--model M] [--title T]` | Start a side agent beside another; `--fork` copies its conversation (Claude Code and Codex) |
 | `sb helper "task" [--minutes 10] [--model M] [--blind]` | Start a temporary helper on a smaller model of the caller's CLI; 1 to 60 minutes; at most two per agent; `--blind` opens under Blind Curtain |
 | `sb helpers` | The caller's helpers and where their results are |
@@ -146,6 +146,17 @@ path.
 | `sb autopilot [status] [--json]`, `sb autopilot results [--n 20] [--project P] [--json]`, `sb autopilot log` | Guard status; archived job results; the audit log |
 | `sb credits [--refresh] [--n 20] [--json]` | Antigravity extra usage credits: balance, burn rate, runway, turn/token efficiency and recent spend/top-up events |
 | `sb vast [status] [--json]` | The Vast.ai chainer's slots, spend and caps |
+
+## First-class League, Cantorian & Monkey Gym primitives
+
+| Command | What it does |
+|---|---|
+| `sb cantorian [list\|show\|create\|op] ...` | First-class symmetric two-pole comparison objects (`left`/`right`, `held_fixed`, `falsifier`, ops `split`/`compare`/`replay`/`defer`/`reopen`, zero pruning from proximity/silence/score) |
+| `sb gym [list\|status\|show\|create\|op\|link\|events\|independence] ...` | All 7 project-scoped Monkey Gym records (`question`, `cantorian`, `witness`, `claim`, `league_entry`, `run`, `boundary`) with `--expected-rev`, `--cmd-id`, explicit 4-way witness status (`measured_zero`, `silence`, `invalid`, `missing`), and evidence-root `independence` checks |
+| `sb league [status\|division\|receipt\|ingest\|nogood\|advisory\|index\|loop\|publish-check] ...` | First-class League Board: Belnap `T/F/B/U` tracking, cost separation (`raw`/`overhead`/`paid`/`unknown`), `Brine` nogoods, relational telescoping, `ranking_cannot_activate=True`, and cap-2 read-only advisories |
+| `sb profile [list\|show\|create\|preflight] ...` | Immutable named launch profiles pinning required env keys, flags, artifact paths/SHAs, and post-spawn liveness/child-crash watchers |
+| `sb axiom [status\|cert\|verify\|check] ...` | Fail-closed Axiom 0 coprocessor certification registry (formal boundary proof, NO-side falsifiers, Toggle-OFF parity, and verifiable receipts) |
+| `sb digest [--project P] [--json]` | Signal-only compact summary of completed work, best metrics, pending closeouts, and anomalies since last digest |
 
 ## Airlock, phase gates, subagent lock, and provider ban
 

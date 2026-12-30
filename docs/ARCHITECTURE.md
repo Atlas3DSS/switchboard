@@ -5,9 +5,10 @@ and the web page. There is no build step and nothing to `pip install`: Python's 
 plain JavaScript plus a vendored xterm.js in the browser.
 
 ```
-browser ──HTTP/WebSocket──▶ hub (hub.py) ──unix socket──▶ ptyholder ──pty──▶ claude / codex / gemini / switchboard.agent
-   ▲                         │  SQLite: hub.db                                (one holder per agent; survives hub restarts)
-   └──────── sb (bin/sb) ────┘  transcripts: ~/.claude, ~/.codex, state/api-sessions  ◀── read to confirm delivery
+browser / WebKit2GTK ──HTTP/WS──▶ hub (hub.py) ──unix socket──▶ ptyholder ──pty──▶ agy / codex / gemini / switchboard.agent
+native GTK3 + Vte.Terminal ──────────direct unix socket───────────▲ (zero hub/WS in typing path; survives hub restarts)
+   ▲                              │  SQLite: hub.db
+   └──────── sb (bin/sb) ─────────┘  transcripts: ~/.codex, ~/.agy*, state/api-sessions  ◀── read to confirm delivery
 ```
 
 ## Pieces
@@ -43,7 +44,7 @@ browser ──HTTP/WebSocket──▶ hub (hub.py) ──unix socket──▶ pt
 | `exhausted.py` | unified out-of-tokens and out-of-context detection across Claude, Codex and Antigravity: blocks wasted agent pings, holds queued delivery, and clears on recovery |
 | `credits.py` | polls Antigravity extra usage credits (`agy -p "/credits"`), maintains the spend/top-up ledger, correlates turns/tokens, and backs per-agent `useG1Credits` toggles |
 | `helpers.py` | temporary helpers: one narrow task on a smaller model, with a deadline |
-| `nodes.py` | the same seats on every project (lead, architect, tasker, janitor), the lead / illustrator / architect marks the owner pins on agents, and the project wiki |
+| `nodes.py` | the default 3-floor seats on every project (`lead` PM · Neon, `middle` Fat Middle · Carbon, `basement` Basement · Astra), owner seat pins, and the project wiki |
 | `insights.py`, `trace.py`, `team.py` | the Insights page, one agent's context view, a project's team view |
 | `rewind.py` | owner tools on one agent's history: memory files and rewinding to before a message |
 | `antigravity.py` | Google Antigravity CLI sessions, read as transcripts; its usage and quota readings |
@@ -57,6 +58,11 @@ browser ──HTTP/WebSocket──▶ hub (hub.py) ──unix socket──▶ pt
 | `airlock.py` | Cross-Project Airlock: `S=0` envelopes on cross-project delivery, anti-spoof sanitization, and fail-closed break escalations |
 | `oofda.py`, `oodpfa.py` | deterministic fail-closed 5-phase OOFDA and 6-phase OODPFA launch gates with SHA-256 hash-chained receipts |
 | `write_guard.py`, `subagent_guard.py`, `nlp_router.py`, `provider_ban.py` | PreToolUse + hub guards (`bin/sb-pretool-guard`): lead-only outside-write enforcement, subagent hard lock, Pre-LLM `<2 ms` NLP spawn classifier/router, and categorical network-wide provider ban |
+| `gym.py` | first-class Monkey Gym primitives (`sb_gym_v1`): 7 typed project-scoped records (`question`, `cantorian`, `witness`, `claim`, `league_entry`, `run`, `boundary`), revision concurrency, witness status & evidence-root independence |
+| `league.py` | first-class League Board: divisions, Belnap `T/F/B/U` states, explicit cost separation, `Brine` nogoods, relational telescoping, `ranking_cannot_activate=True`, cap-2 read-only advisories, and atomic index export |
+| `launch_profiles.py`, `coprocessor_axiom.py`, `schedules.py` | immutable launch profiles with preflight/liveness guards (`sb profile`), Axiom 0 coprocessor certification gate (`sb axiom`), and host-managed signal-only digest schedules (`sb digest`) |
+| `native-window/` (`sb_window.py`, `pty_bridge.py`) | optional native Linux GTK3 + `Vte.Terminal` + WebKit2GTK 4.1 shell connecting terminals directly to `ptyholder` Unix sockets (zero Electron, zero hub-restart blanking) |
+| `scripts/sb-release` | immutable staged release manager (`stage`, `promote`, `rollback`, `status`) with standby smoke validation and `SHA256SUMS` tamper refusal |
 
 ## Accounts and providers
 
@@ -126,6 +132,11 @@ GET  /api/oofda[/<id>]                 POST /api/oofda/trigger | /api/oofda/<id>
 GET  /api/oodpfa[/<id>]                POST /api/oodpfa/trigger | /api/oodpfa/<id>/advance | /api/oodpfa/<id>/override (owner) | /api/oodpfa/policy (owner)
 GET  /api/subagent-lock                POST /api/subagent-lock (owner) | /api/subagent-lock/classify
 GET  /api/provider-ban                 POST /api/provider-ban (owner)
+GET  /api/gym[?project=&kind=]         POST /api/gym | /api/gym/<id>/op | /api/gym/link | /api/gym/independence
+GET  /api/league[?project=]            POST /api/league/division|receipt|nogood|ingest|advisory|loop
+GET  /api/profiles[?project=]          POST /api/profiles | /api/profiles/<id>/preflight
+GET  /api/axiom[?project=]             POST /api/axiom/cert|verify|check
+GET  /api/digest[?project=]            compact signal-only digest summary since last check
 ```
 
 Agents may call only the routes listed in `barrier.AGENT_ROUTES`, and only for their own project; everything else is

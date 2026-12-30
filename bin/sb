@@ -1862,7 +1862,7 @@ def main():
     wk.add_argument("project", nargs="?")
     wk.add_argument("--all", action="store_true", help="one line per project")
     wk.add_argument("--json", action="store_true")
-    nd = sub.add_parser("nodes", help="a project's seats (lead, architect, tasker, janitor); --set changes one")
+    nd = sub.add_parser("nodes", help="a project's 3-floor seats (lead=PM Neon, middle=Fat Middle Carbon, basement=Basement Astra); --set/--provision changes them")
     nd.add_argument("project", nargs="?")
     nd.add_argument("--set", metavar="ROLE")
     nd.add_argument("--model")
@@ -1872,10 +1872,44 @@ def main():
     nd.add_argument("--reserve", metavar="AGENT", help="owner: keep this agent outside the seats (no seat fills itself with it)")
     nd.add_argument("--unreserve", metavar="AGENT", help="owner: let it hold a seat again")
     nd.add_argument("--default-provider", metavar="TYPE",
-                    help="owner: the account type every seat (and sb dispatch) starts on unless that seat has its own: "
-                         "claude, codex, antigravity, deepseek, hermes ('' goes back to each seat's built-in one)")
+                    help="owner: override the account type every seat starts on (antigravity, codex, deepseek, hermes; '' restores built-in PM Neon / Fat Middle Carbon / Basement Astra)")
+    nd.add_argument("--provision", action="store_true", help="owner: provision the 3 default unstarted agents (PM Neon, Fat Middle Carbon, Basement Astra)")
     nd.add_argument("--fold", action="store_true", help="retire the agents outside the seats; conversations go to memory, work to the lead")
     nd.add_argument("--pickup", metavar="ROLE", help="pick the seat back up: its session if used in the last 38 h, else a clean start")
+    for _gname, _ghelp in (
+        ("gym", "first-class Monkey Gym primitives (cantorian, question, gym_trial, checkpoint, witness, constraint, budget, review)"),
+        ("cantorian", "first-class Cantorian partitions & paired comparisons (versioned, expected-rev CAS, zero auto-pruning)"),
+    ):
+        gp = sub.add_parser(_gname, help=_ghelp)
+        gp.add_argument("action", nargs="?", default="list", choices=("list", "ls", "status", "show", "create", "op", "link", "events", "independence"))
+        gp.add_argument("arg1", nargs="?", default=None)
+        gp.add_argument("arg2", nargs="?", default=None)
+        gp.add_argument("arg3", nargs="?", default=None)
+        gp.add_argument("--project", default=None)
+        gp.add_argument("--kind", default=None)
+        gp.add_argument("--status", default=None)
+        gp.add_argument("--title", default=None)
+        gp.add_argument("--scope", default=None)
+        gp.add_argument("--units", default=None)
+        gp.add_argument("--horizon", default=None)
+        gp.add_argument("--left", default=None)
+        gp.add_argument("--right", default=None)
+        gp.add_argument("--held-fixed", default=None)
+        gp.add_argument("--change-set", default=None)
+        gp.add_argument("--falsifier", default=None)
+        gp.add_argument("--payload", default=None)
+        gp.add_argument("--patch", default=None)
+        gp.add_argument("--note", default=None)
+        gp.add_argument("--expected-rev", type=int, default=None)
+        gp.add_argument("--cmd-id", default=None)
+        gp.add_argument("--since", type=int, default=0)
+        gp.add_argument("--json", action="store_true")
+    lgp = sub.add_parser("league", help="project-scoped first-class League board (Belnap T/F/B/U, nogoods, advisories, owner tattles)")
+    lgp.add_argument("action", nargs="?", default="status", choices=("status", "nogoods", "advisories", "tattles", "index"))
+    lgp.add_argument("--project", default=None)
+    lgp.add_argument("--division", default=None)
+    lgp.add_argument("--all", action="store_true")
+    lgp.add_argument("--json", action="store_true")
     mm = sub.add_parser("memory")
     mm.add_argument("entry", nargs="?", type=int)
     mm.add_argument("--project")
@@ -2639,7 +2673,14 @@ def main():
             return 0
         if args.default_provider is not None:
             r = call("POST", "/api/nodes/default", {"provider": args.default_provider})
-            print(f"seats start on: {r['default_provider'] or 'their built-in account type (claude)'}")
+            print(f"seats start on: {r['default_provider'] or 'built-in 3-floor template (PM Neon / Fat Middle Carbon / Basement Astra)'}")
+            return 0
+        if getattr(args, "provision", False):
+            r = call("POST", f"/api/projects/{pid}/nodes/provision", {})
+            for c in r.get("created") or []:
+                print(f"provisioned {c['role']:<9} {c['agent']:<24} {c['title']} ({c['provider']}/{c['account']} {c['model']})")
+            for s in r.get("skipped") or []:
+                print(f"skipped     {s['role']:<9} {s.get('agent') or '-':<24} ({s.get('reason')})")
             return 0
         if args.fold:
             r = call("POST", f"/api/projects/{pid}/nodes/fold", {})
@@ -3529,6 +3570,79 @@ def main():
                 patch["reason"] = args.reason
             res = call("POST", "/api/provider-ban", patch)
             print(json.dumps(res, indent=1))
+    elif args.cmd in ("gym", "cantorian"):
+        pid = args.project or (call("GET", f"/api/context?{frm}&notes=0").get("project"))
+        act = args.action
+        is_cant = (args.cmd == "cantorian")
+        if act in ("list", "ls", "status"):
+            q = {}
+            kind = "cantorian" if is_cant else getattr(args, "kind", None)
+            if kind:
+                q["kind"] = kind
+            if getattr(args, "status", None):
+                q["status"] = args.status
+            qs = ("?" + urllib.parse.urlencode(q)) if q else ""
+            res = call("GET", f"/api/projects/{pid}/gym/records{qs}")
+            if args.json:
+                print(json.dumps(res, indent=1))
+            else:
+                recs = res.get("records") or []
+                print(f"{pid} gym primitives ({len(recs)} records, cursor #{res.get('cursor', 0)}):")
+                for r in recs:
+                    print(f"  {r['id']}  [{r['belnap']}]  {r['kind']:<10} rev={r['rev']:<2} {r['status']:<12} {r['title']}")
+        elif act == "show":
+            res = call("GET", f"/api/projects/{pid}/gym/records/{args.arg1}")
+            print(json.dumps(res, indent=1))
+        elif act == "create":
+            kind = "cantorian" if is_cant else (args.kind or args.arg1)
+            title = args.title or (args.arg1 if is_cant else args.arg2)
+            payload = json.loads(args.payload) if args.payload else {}
+            if args.scope:
+                payload["scope"] = args.scope
+            if args.units:
+                payload["units"] = args.units
+            if args.horizon:
+                payload["horizon"] = args.horizon
+            if is_cant and (args.left or args.right):
+                payload.setdefault("pairs", []).append({
+                    "pair_id": "pair-1", "left_ref": args.left or "incumbent", "right_ref": args.right or "candidate",
+                    "held_fixed": args.held_fixed or "", "change_set": args.change_set or "", "falsifier_ref": args.falsifier or "",
+                })
+            body = {"kind": kind, "title": title, "payload": payload, "from": me()}
+            if args.cmd_id:
+                body["cmd_id"] = args.cmd_id
+            res = call("POST", f"/api/projects/{pid}/gym/records", body)
+            print(json.dumps(res, indent=1) if args.json else f"CREATED {res['record']['id']} (rev={res['record']['rev']}, cursor=#{res.get('cursor', 0)})")
+        elif act == "op":
+            patch = json.loads(args.patch) if args.patch else {}
+            if args.note:
+                patch["note"] = args.note
+            body = {"op": args.arg2, "expected_rev": int(args.expected_rev), "patch": patch, "from": me()}
+            if args.cmd_id:
+                body["cmd_id"] = args.cmd_id
+            res = call("POST", f"/api/projects/{pid}/gym/records/{args.arg1}/op", body)
+            print(json.dumps(res, indent=1) if args.json else f"UPDATED {res['record']['id']} (rev={res['record']['rev']})")
+        elif act == "link":
+            res = call("POST", f"/api/projects/{pid}/gym/links", {"src_id": args.arg1, "rel": args.arg2, "dst_id": args.arg3, "from": me()})
+            print(json.dumps(res, indent=1) if args.json else f"LINKED {args.arg1} -[{args.arg2}]-> {args.arg3}")
+        elif act == "events":
+            res = call("GET", f"/api/projects/{pid}/gym/events?since={int(args.since or 0)}")
+            print(json.dumps(res, indent=1))
+        elif act == "independence":
+            ids = [x.strip() for x in (args.arg1 or "").split(",") if x.strip()]
+            print(json.dumps(call("POST", f"/api/projects/{pid}/gym/witnesses/independence", {"witness_ids": ids}), indent=1))
+    elif args.cmd == "league":
+        pid = args.project or (call("GET", f"/api/context?{frm}&notes=0").get("project"))
+        ep = {"status": f"/api/projects/{pid}/league", "nogoods": f"/api/projects/{pid}/league/nogoods",
+              "advisories": f"/api/projects/{pid}/league/advisories", "tattles": f"/api/projects/{pid}/league/tattles",
+              "index": f"/api/projects/{pid}/league/index"}[args.action]
+        q = {}
+        if args.division:
+            q["division"] = args.division
+        if args.all:
+            q["all"] = "1"
+        res = call("GET", ep + (("?" + urllib.parse.urlencode(q)) if q else ""))
+        print(json.dumps(res, indent=1))
     elif args.cmd == "status":
         print(json.dumps(call("GET", f"/api/messages/{args.id}"), indent=1))
     return 0

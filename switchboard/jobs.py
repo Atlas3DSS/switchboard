@@ -25,6 +25,8 @@ _launching, _launching_lock = set(), threading.Lock()  # jobs a launch_queued ca
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,40}$")
 UNIT_RE = re.compile(r"^[A-Za-z0-9_.@:\\-]+\.(service|scope)$")
+# Board lease errors where the queued board_id is dead/reaped (e.g. abandoned while held by RAM guard) and safe to re-submit.
+# Never includes leased/running so we never double-book a live lease.
 BOARD_DEAD_RE = re.compile(
     r"(?:is (?:cancelled|released|expired|completed|failed), not queued|unknown job |must be acquired from its target host)",
     re.I,
@@ -35,7 +37,7 @@ LOST_AFTER_S = 3 * hosts.PROBE_S + 10
 DEFAULT_HOURS = 12.0
 MAX_HOURS = 24 * 30
 # sb itself, for jobs that call `sb send` / `sb notify`: a unit gets the user manager's PATH, which lacks this
-# directory, so without it `sb` is "No such file or directory" inside every job.
+# directory, so `sb` was "No such file or directory" inside every job (mtp-update's wave_watch, 2026-11-02).
 SB_BIN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin")
 SLICE_DESCRIPTION = "Switchboard jobs: work launched with sb run (docs/FLEET.md)"
 
@@ -75,6 +77,19 @@ def view(r):
     v["exclude_hosts"] = json.loads(r.get("exclude_hosts") or "[]")
     v["board_id"], v["board_host"], v["lane"], v["placer"] = r.get("board_id"), r.get("board_host"), r.get("lane"), r.get("placer")
     v["gpu_pin"] = r.get("gpu_pin")
+    v["launch_profile"] = r.get("launch_profile") or ""
+    try:
+        v["env_keys"] = sorted(json.loads(r.get("env_json") or "{}").keys())
+    except ValueError:
+        v["env_keys"] = []
+    v["liveness_check_s"] = int(r["liveness_check_s"]) if r.get("liveness_check_s") is not None else 0
+    v["liveness_status"] = r.get("liveness_status") or ""
+    v["eta_cap_hours"] = float(r["eta_cap_hours"]) if r.get("eta_cap_hours") is not None else None
+    v["progress_regex"] = r.get("progress_regex") or ""
+    v["eta_alerted_at"] = r.get("eta_alerted_at") or ""
+    v["fail_regex"] = r.get("fail_regex") or ""
+    v["watch_children"] = bool(r.get("watch_children"))
+    v["fail_regex_alerted_at"] = r.get("fail_regex_alerted_at") or ""
     v["cpus"] = json.loads(r.get("cpus") or "null")
     v["argv"] = json.loads(r.get("argv") or "[]")
     v["open"] = r.get("state") in OPEN
@@ -188,17 +203,106 @@ def submit(hub, b):
                     raise ValueError(
                         f"statically infeasible: no eligible host ({', '.join(pnames)}) has a matching GPU{detail}"
                     )
+    # Immutable named launch profile preflight & pinned env injection (owner directive 2026-12-28 09:35 PST)
+    from . import launch_profiles as _lp
+    launch_profile = (b.get("launch_profile") or b.get("profile") or "").strip()
+    caller_env = _lp._norm_env(b.get("env"))
+    live_s_in = b.get("liveness_check_s")
+    if launch_profile:
+        pf = _lp.preflight(
+            hub.s, project or "*", launch_profile,
+            argv=argv, env=caller_env,
+            verify_local_files=(not host_pref or host_pref == "devbox"),
+            raise_on_fail=True,
+        )
+        merged_env = pf["merged_env"]
+        live_s = int(live_s_in) if live_s_in is not None else int(pf["liveness_check_s"])
+        prof_fail_rx = pf.get("fail_regex") or ""
+        prof_watch_ch = bool(pf.get("watch_children"))
+    else:
+        merged_env = caller_env
+        live_s = int(live_s_in) if live_s_in is not None else (15 if gpu_mib else 0)
+        prof_fail_rx = ""
+        prof_watch_ch = False
+    if not (0 <= live_s <= 120):
+        raise ValueError("liveness_check_s must be 0..120")
+
+    eta_cap_in = b.get("eta_cap_hours") if b.get("eta_cap_hours") is not None else b.get("eta_cap_h")
+    eta_cap_hours = None
+    if eta_cap_in is not None and str(eta_cap_in).strip() != "":
+        eta_cap_hours = float(eta_cap_in)
+        if eta_cap_hours <= 0 or eta_cap_hours > 10000:
+            raise ValueError("--eta-cap-h must be > 0 and <= 10000")
+    progress_regex = str(b.get("progress_regex") or "").strip()[:300]
+    if progress_regex:
+        try:
+            comp_pr = re.compile(progress_regex)
+        except re.error as e:
+            raise ValueError(f"invalid --progress-regex {progress_regex!r}: {e}")
+        if comp_pr.groups < 1:
+            raise ValueError("--progress-regex must contain at least one capturing group for progress percent")
+    fail_regex = str(b.get("fail_regex") if b.get("fail_regex") is not None else prof_fail_rx).strip()[:400]
+    if fail_regex:
+        try:
+            re.compile(fail_regex)
+        except re.error as e:
+            raise ValueError(f"invalid --fail-regex {fail_regex!r}: {e}")
+    watch_children = 1 if (bool(b.get("watch_children")) or prof_watch_ch) else 0
+
+    # Mandatory stack-wide Coprocessor Axiom 0 + Axiomatics + Axiom gate (NO EXCEPTIONS, even without league config)
+    from . import coprocessor_axiom as _cax
+    axiom_cert_id = (b.get("axiom_cert_id") or b.get("axiom_cert") or "").strip()
+    if not project:
+        _cax.enforce_launch_gate(
+            hub.s, "", name=name, argv=argv, division=(b.get("division") or ""),
+            axiom_cert_id=axiom_cert_id,
+            receipt_path=(b.get("receipt_path") or b.get("receipt") or ""),
+            attest_id=(b.get("attest_id") or b.get("attest") or ""),
+            env=merged_env, raise_on_fail=True,
+        )
+
+    # Fail-closed deterministic league launch gates (Axiom 0 coprocessor gate, Jan-7 private hold, zero-Hutter-leak, brine/nogoods, Sutton gate).
+    if project:
+        from . import barrier as _barrier, league as _league
+        is_priv = bool(b.get("_is_owner") or _barrier.unlimited(project))
+        _league.check_launch_gates(
+            hub.s, project, name=name, argv=argv, cwd=cwd,
+            division=(b.get("division") or None),
+            regime=(b.get("regime") or ""),
+            attest_id=(b.get("attest_id") or b.get("attest") or ""),
+            receipt_path=(b.get("receipt_path") or b.get("receipt") or ""),
+            axiom_cert_id=axiom_cert_id,
+            env=merged_env,
+            allow_nogood=bool(b.get("allow_nogood")),
+            allow_private_hold=bool(b.get("allow_private_hold")),
+            is_privileged=is_priv,
+            host_triggered=bool(b.get("_host_publish_trigger")),
+        )
     with collar._COLLAR_LOCK:
         collar.check_egress(hub, actor, "jobs", byte_len=len(json.dumps(b or {}, default=str).encode("utf-8")))
         jid = new_id("job")
         with hub.s.tx():
             hub.s.x("INSERT INTO jobs(id,name,project,agent,host,unit,cwd,argv,threads,mem_mib,gpu_mib,hours,state,reason,"
-                    "created_at,host_pref,lane,protected,gpu_pin,no_stall_kill,min_cc,exclude_hosts,strict_ram) "
-                    "VALUES(?,?,?,?,NULL,?,?,?,?,?,?,?,'queued','not placed yet',?,?,?,?,?,?,?,?,?)",
+                    "created_at,host_pref,lane,protected,gpu_pin,no_stall_kill,min_cc,exclude_hosts,strict_ram,"
+                    "launch_profile,env_json,liveness_check_s,liveness_status,eta_cap_hours,progress_regex,"
+                    "eta_alerted_at,fail_regex,watch_children,fail_regex_alerted_at) "
+                    "VALUES(?,?,?,?,NULL,?,?,?,?,?,?,?,'queued','not placed yet',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'',?,?,'')",
                     (jid, name, project, agent, f"sb-job-{jid}.service", cwd, json.dumps(argv), threads, mem_mib, gpu_mib,
-                     hours, now(), host_pref, lane, protected, gpu_pin, no_stall_kill, min_cc, json.dumps(exclude_hosts), strict_ram))
+                     hours, now(), host_pref, lane, protected, gpu_pin, no_stall_kill, min_cc, json.dumps(exclude_hosts), strict_ram,
+                     launch_profile, json.dumps(merged_env, sort_keys=True), live_s, ("pending" if live_s > 0 else ""),
+                     eta_cap_hours, progress_regex, fail_regex, watch_children))
     launch_queued(hub, cfg, only=jid)
-    return view(_row(hub, jid))
+    out = view(_row(hub, jid))
+    from . import league
+    lev = league.check_leverage_guard(
+        hub.s, project, name=name, argv=argv,
+        host=host_pref or out.get("host") or "", hours=hours, gpu_mib=gpu_mib,
+        division=b.get("division") or None,
+    )
+    if lev.get("flagged"):
+        out["warning"] = lev["warning"]
+        out["leverage_guard"] = lev
+    return out
 
 
 MEM_SETTLE_S = 20 * 60          # a job holds its full declared memory for its first 20 minutes
@@ -209,8 +313,8 @@ def mem_hold_mib(declared, peak, started_at, now=None):
     """RAM the hub books for a running job. Until it has run MEM_SETTLE_S: its declaration. After that: its observed
     peak (the unit's MemoryPeak) plus headroom (x1.25, at least 2 GiB), never above the declaration. The unit keeps
     MemoryMax = its declaration, so the job can still grow to it; MemAvailable is still checked live in place().
-    Why: a job that declares 96 GiB and peaks at 7.5 GiB would otherwise make a host with ~180 GiB available look
-    full, and its GPUs sit idle while other jobs wait."""
+    2026-11-03 (owner): chemistry-registry-ablation declared 96 GiB and peaked at 7.5 GiB; its declaration kept multi-GPU host
+    "12233 MiB free" with ~180 GiB available, and two V100s sat idle while steering cards waited."""
     if peak is None or not started_at:
         return declared
     if (time.time() if now is None else now) - epoch(started_at) < MEM_SETTLE_S:
@@ -225,8 +329,8 @@ GPU_HEADROOM, GPU_HEADROOM_MIB = 1.25, 2048
 
 
 def thread_hold(declared, cpu_s, started_at, now=None):
-    """Threads the hub books for a running job so an over-estimate is clawed back without
-    touching the process. Until CPU_SETTLE_S: its
+    """Threads the hub books for a running job (owner 2026-11-19: "over allocation that the agent doesn't use ... claw
+    back without killing a process that isn't fully using what it originally estimated"). Until CPU_SETTLE_S: its
     declaration. After that: its average use since start (the unit's CPUUsageNSec / run time) x1.25, rounded up, at
     least 1, never above the declaration. Nothing is changed on the unit: its AllowedCPUs/limits stay, so it can still
     use what it declared; live load is still counted in place(), and fleet-priority freezes lower tiers on contention."""
@@ -261,9 +365,9 @@ def reserved(hub, host, doc=None):
     probe (declared minus the unit's measured memory, declared minus the card's measured VRAM).
 
     VRAM is realized per card, not per pid: a job's VRAM usually sits in a child of the unit's main pid, and
-    nvidia-smi on Windows/WSL attributes nothing to any pid, so matching the job's pid found 0 MiB realized,
+    Windows WSL host (Windows nvidia-smi) attributes nothing to any pid, so matching the job's pid found 0 MiB realized,
     the whole lease stayed 'unrealized' on top of the real usage, and every request on that card was refused
-    with VRAM physically free. Realized on a card = the VRAM of procs
+    with VRAM physically free (atlas-labels-mike on Mike, 2026-11-02). Realized on a card = the VRAM of procs
     that match a job pid, or, when none match, the card's measured use, capped at what the jobs hold."""
     res = {"threads": 0, "mem_mib": 0, "mem_unrealized_mib": 0, "gpu": {}, "gpu_unrealized": {}}
     vram_by_pid, used_by_card = {}, {}
@@ -329,7 +433,7 @@ def pinned_cpus(doc, but=None):
 def disjoint_cpus(hub, host, nthreads, advised, want, doc=None):
     """The CPU set a job is pinned to: cpu-run's advice when none of it is held by another running sb job on the
     host, else the lowest free CPUs. cpu-run's dry run is an advisory snapshot that sees live load, not the hub's
-    pins, so every 2-thread job it advised landed on CPUs 0,1 (the shared-affinity trap). When the
+    pins, so every 2-thread job it advised landed on CPUs 0,1 (the owner's affinity trap, 2026-11-02). When the
     host has too few free CPUs the advice stands: the inventory already found the threads."""
     taken = set()
     seen = {p.get("unit") for p in (doc or {}).get("pins") or []}
@@ -338,7 +442,7 @@ def disjoint_cpus(hub, host, nthreads, advised, want, doc=None):
         if r["unit"] not in seen:  # a job the probe has seen is counted where it really is, not where it was told
             taken.update(json.loads(r["cpus"]) or [])
     # ... and whatever is really on a CPU, tracked or not: a GPU job records no CPUs and a command may pin itself
-    # somewhere other than its label
+    # somewhere other than its label (owner, 2026-11-18: a job was advised onto the CPUs a chemistry run was using)
     taken |= pinned_cpus(doc)
     if advised and not taken.intersection(advised):
         return advised
@@ -373,16 +477,17 @@ OTHER_TIER = 99
 
 
 def tier(cfg, project):
-    """A project's rank: its place in hosts.json jobs.priority_projects; 0 is first. Everything else ranks after the list."""
+    """Owner 2026-11-19: "Prio work should be Atlas, Chemistry, Neuropedia, everything else" = the order of
+    hosts.json jobs.priority_projects; 0 is first. Everything else ranks after the list."""
     order = cfg.get("jobs", {}).get("priority_projects") or []
     return order.index(project) if project in order else OTHER_TIER
 
 
 def cuts_in(cfg, job):
-    """Why a job goes ahead of the queue and past the thread gate, or None. Two kinds:
-    a priority project's job (hosts.json jobs.priority_projects; none by default), and a tiny job from any
+    """Why a job goes ahead of the queue and past the thread gate, or None. Two kinds (owner, 2026-11-07):
+    a priority project's job (hosts.json jobs.priority_projects; atlas-ops by default), and a tiny job from any
     project (1 thread, no GPU, at most TINY_HOURS). The thread gate counts live load, so a box oversubscribed by
-    long runs would hold an hourly 1-CPU-second job for minutes each hour. Cutting in is graceful: nothing
+    long runs held an hourly 1-CPU-second atlas capture for minutes each hour. Cutting in is graceful: nothing
     running is stopped, the kernel shares the CPUs, and memory, VRAM, HALT and budgets still apply."""
     if job.get("project") in (cfg.get("jobs", {}).get("priority_projects") or []):
         return "priority project"
@@ -390,6 +495,43 @@ def cuts_in(cfg, job):
             and job["hours"] <= TINY_HOURS:
         return "tiny job"
     return None
+
+
+def active_gpu_uuids(hub, h, cap, *, exclude_job_id=None):
+    """Set of GPU UUIDs currently running compute on host `h` (both Switchboard-tracked jobs and live probe activity).
+
+    Used by the per-host GPU co-scheduling guard (`max_active_gpus`, e.g., `devbox: max_active_gpus=1`) so
+    two high-TDP GPUs on the same host (RTX 3090 + RTX PRO 6000 Blackwell) never hit simultaneous power/PCIe peak.
+    """
+    active = set()
+    sql = "SELECT DISTINCT gpu_uuid FROM jobs WHERE host=? AND state IN ('running','stopping') AND gpu_uuid IS NOT NULL"
+    args = [h["name"]]
+    if exclude_job_id:
+        sql += " AND id<>?"
+        args.append(exclude_job_id)
+    for r in hub.s.q(sql, args):
+        if r.get("gpu_uuid"):
+            active.add(r["gpu_uuid"])
+    util_bar = int(h.get("gpu_busy_util_pct", 20))
+    power_bar = float(h.get("gpu_busy_power_w", 120.0))
+    vram_bar = int(h.get("gpu_busy_vram_mib", 512))
+    for g in (cap or {}).get("gpus") or []:
+        uuid = g.get("uuid")
+        if not uuid:
+            continue
+        if (g.get("util") or 0) >= util_bar:
+            active.add(uuid)
+            continue
+        if g.get("power_w") is not None and float(g["power_w"]) >= power_bar:
+            active.add(uuid)
+            continue
+        for p in g.get("procs") or []:
+            if (p.get("name") or "") in hosts.DESKTOP_COMMS:
+                continue
+            if (p.get("vram_mib") or 0) >= vram_bar:
+                active.add(uuid)
+                break
+    return active
 
 
 def place(hub, cfg, job, rows, board=False):
@@ -407,7 +549,7 @@ def _place(hub, cfg, job, rows, board, cut):
 
     board: the gpu-workboard is in use. An interactive-lane job then reaches the board even when the inventory
     says every card is full, because the board's interactive lane can checkpoint a preemptible batch job to make
-    room; the inventory alone would keep such a job queued forever behind the batch job. The
+    room; the inventory alone would keep such a job queued forever behind the batch job (VR, 2026-11-02). The
     pick is provisional (job["board_only"] says why) and the board's lease decides the card."""
     over = budget_check(hub, cfg, job)
     if over:
@@ -421,6 +563,7 @@ def _place(hub, cfg, job, rows, board, cut):
     candidates = [h for h in cfg["hosts"]
                   if (not job["host_pref"] or h["name"] == job["host_pref"]) and h["name"] not in excl_set]
     reasons = []
+    # Ranked fallback slots so clean (non-display + reserve-clear RAM) always beats reserve-dipping or display GPUs.
     ram_fallback = None      # (h, card, ram_warn)
     disp_fallback = None     # (h, card, ram_warn)
     board_fallback = None    # (h, card, ram_warn, board_only_why)
@@ -455,6 +598,8 @@ def _place(hub, cfg, job, rows, board, cut):
         host_ram_warn = None
         if free_mem < job["mem_mib"]:
             short = f"{h['name']}: RAM {int(free_mem)} MiB free, need {job['mem_mib']}"
+            # owner 2026-11-19: "atlas work must never be blocked by a lack of resources": the first-tier project
+            # places anyway; its launch asks fleet-priority on that host to stop lower tiers until the RAM is there
             if not job["gpu_mib"] and tier(cfg, job.get("project")) == 0 and \
                     (cap["ram_available_gib"] or 0) * 1024 >= job["mem_mib"] * 0.25:
                 job["ram_warn"] = "warning (fleet-priority frees RAM): " + short
@@ -462,6 +607,9 @@ def _place(hub, cfg, job, rows, board, cut):
             if not job["gpu_mib"]:
                 reasons.append(short)
                 continue
+            # owner 2026-12-04 (updating 2026-11-08 rule): GPU jobs may still dip into the desktop reserve with a
+            # warning, UNLESS (a) raw physical MemAvailable < job.mem_mib (hard OOM floor, except tier-0 Atlas >=25%),
+            # or (b) --strict-ram is set. Even when allowed, prefer any other host with reserve-clear RAM first.
             if strict_ram:
                 reasons.append(f"{h['name']}: RAM {int(free_mem)} MiB free (strict), need {job['mem_mib']}")
                 continue
@@ -479,9 +627,21 @@ def _place(hub, cfg, job, rows, board, cut):
         if pin and pin not in [g["uuid"] for g in cap["gpus"]]:
             reasons.append(f"{h['name']}: no card {pin}")
             continue
+        # Per-host GPU co-scheduling guard (e.g. devbox max_active_gpus=1: never slam both GPUs simultaneously).
+        max_active = h.get("max_active_gpus")
+        active_cards = active_gpu_uuids(hub, h, cap, exclude_job_id=job.get("id")) if max_active else set()
+        cosched_cap_hit = bool(max_active and len(active_cards) >= int(max_active))
+        if cosched_cap_hit and pin and pin not in active_cards:
+            reasons.append(
+                f"{h['name']}: GPU co-scheduling guard (max_active_gpus={max_active}; "
+                f"active={','.join(sorted(u[:12] for u in active_cards))})"
+            )
+            continue
         cc_ok = lambda g: not min_cc or (g.get("compute_cap") or 0) >= min_cc
+        cosched_ok = lambda g: (not cosched_cap_hit) or (g["uuid"] in active_cards)
         cards = [g for g in cap["gpus"] if g["vram_free_mib"] is not None and (not pin or g["uuid"] == pin)
-                 and cc_ok(g) and g["vram_free_mib"] - held["gpu_unrealized"].get(g["uuid"], 0) >= job["gpu_mib"]]
+                 and cc_ok(g) and cosched_ok(g)
+                 and g["vram_free_mib"] - held["gpu_unrealized"].get(g["uuid"], 0) >= job["gpu_mib"]]
         if cfg["jobs"]["display_gpu"] == "never":
             cards = [g for g in cards if not g["display"]]
         cards.sort(key=lambda g: -(g["vram_free_mib"] - held["gpu_unrealized"].get(g["uuid"], 0)))
@@ -493,13 +653,17 @@ def _place(hub, cfg, job, rows, board, cut):
         if cards and not plain and disp_fallback is None:
             disp_fallback = (h, cards[0], host_ram_warn)
         cc_note = f"sm>={min_cc} and " if min_cc else ""
-        why = f"{h['name']}: " + (f"card {pin} lacks" if pin else "no " + ("non-display " if cards else "") + "GPU with") \
-            + f" {cc_note}{job['gpu_mib']} MiB free"
+        if cosched_cap_hit and not cards:
+            why = (f"{h['name']}: GPU co-scheduling guard (max_active_gpus={max_active}; "
+                   f"active={','.join(sorted(u[:12] for u in active_cards))})")
+        else:
+            why = f"{h['name']}: " + (f"card {pin} lacks" if pin else "no " + ("non-display " if cards else "") + "GPU with") \
+                + f" {cc_note}{job['gpu_mib']} MiB free"
         if not plain:
             reasons.append(why)
         if board and (job.get("lane") == "interactive" or cuts_in(cfg, job) == "priority project") and board_fallback is None:
             pool = [g for g in cap["gpus"] if g["vram_free_mib"] is not None and (not pin or g["uuid"] == pin)
-                    and cc_ok(g) and (cfg["jobs"]["display_gpu"] != "never" or not g["display"])]
+                    and cc_ok(g) and cosched_ok(g) and (cfg["jobs"]["display_gpu"] != "never" or not g["display"])]
             if pool:
                 pool.sort(key=lambda g: (g["display"], -(g["vram_free_mib"] - held["gpu_unrealized"].get(g["uuid"], 0))))
                 board_fallback = (h, pool[0], host_ram_warn, why)
@@ -519,7 +683,7 @@ def _place(hub, cfg, job, rows, board, cut):
 def _launch_script(cfg, h, doc, job, gpu):
     weight = cfg["jobs"]["slice_cpu_weight"] if h["desktop"] else 100
     rank = tier(cfg, job.get("project"))
-    # priority work must not run below every desktop service; per-tier niceness and unit weight
+    # owner 2026-11-19: priority work must not run below every desktop service; per-tier niceness and unit weight
     nice, unit_weight = {0: (0, 1000), 1: (4, 400), 2: (7, 200)}.get(rank, (10, weight))
     total = ((doc.get("memory") or {}).get("total_mib")) or 0
     high = max(1024, int(total - h["reserve"]["ram_gib"] * 1024)) if total else None
@@ -541,6 +705,15 @@ def _launch_script(cfg, h, doc, job, gpu):
         env += ["-E", f"CUDA_VISIBLE_DEVICES={gpu['uuid']}", "-E", f"SB_GPU={gpu['uuid']}"]
     if job.get("board_id"):
         env += ["-E", f"SB_WORKBOARD_JOB={job['board_id']}"]
+    if job.get("launch_profile"):
+        env += ["-E", f"SB_LAUNCH_PROFILE={job['launch_profile']}"]
+    try:
+        pinned_env = json.loads(job.get("env_json") or "{}")
+    except ValueError:
+        pinned_env = {}
+    if isinstance(pinned_env, dict):
+        for ek, ev in sorted(pinned_env.items()):
+            env += ["-E", f"{ek}={ev}"]
     cpus = json.loads(job.get("cpus") or "null")
     argv = json.loads(job["argv"])
     if cpus:
@@ -568,10 +741,10 @@ def _launch_script(cfg, h, doc, job, gpu):
         '  printf %s "$SLICE" > "$D/$SN" && systemctl --user daemon-reload && echo "slice written"',
         "fi",
     ] + ([
-        # ask fleet-priority (an optional per-host daemon that reads this folder) on this host to free the job's RAM from lower tiers for its first
+        # owner 2026-11-19: ask fleet-priority on this host to free the job's RAM from lower tiers for its first
         # 20 minutes (after that the job holds what it took, and MemAvailable no longer shows the need)
         'F="$HOME/.local/state/fleet-priority/demand"; mkdir -p "$F" && printf %s ' + shlex.quote(json.dumps({
-            "tier": "first", "ram_gib": round(job["mem_mib"] / 1024, 1), "why": f"sb job {job['name']}"}))
+            "tier": "atlas", "ram_gib": round(job["mem_mib"] / 1024, 1), "why": f"sb job {job['name']}"}))
         + f' | python3 -c "import json,sys,time; d=json.load(sys.stdin); d[\'until\']=time.time()+{min(int(job["hours"] * 3600), CPU_SETTLE_S)};'
         + f' print(json.dumps(d))" > "$F/sb-{job["id"]}.json" || true',
     ] if rank == 0 else []) + [
@@ -607,6 +780,8 @@ def _launch_one(hub, cfg, job, rows, avail, hostmap, launched):
         _set(hub, job["id"], reason=why)
         return
     if gpu and avail["gpu_workboard"] and job.get("adopted", 0) == 0:
+        # Cross-host spill: if an unpinned GPU job is queued on another host's workboard and a different eligible host
+        # now has immediate free VRAM + RAM, cancel the stale queued board entry and re-submit on the idle host.
         old_host_name = job.get("board_host")
         if (job.get("board_id") and old_host_name and old_host_name != h["name"]
                 and not job.get("host_pref") and not job.get("gpu_pin") and not job.get("board_only")):
@@ -634,6 +809,8 @@ def _launch_one(hub, cfg, job, rows, avail, hostmap, launched):
         if job.get("board_id"):
             ok, assigned, why = placers.wb_acquire(h, cfg, job["board_id"])
             if not ok and BOARD_DEAD_RE.search(why or ""):
+                # The queued board entry was reaped/cancelled (e.g. 5-min abandon while held by RAM guard) or belongs to
+                # another host: drop the dead board_id and re-submit once now that placement cleared.
                 job["board_id"], job["board_host"] = None, None
                 _set(hub, job["id"], board_id=None, board_host=None)
                 bid, sub_why = placers.wb_submit(h, cfg, job, job.get("gpu_pin"))
@@ -652,6 +829,16 @@ def _launch_one(hub, cfg, job, rows, avail, hostmap, launched):
                 placers.wb_finish(h, cfg, job["board_id"], "released", why)
                 _set(hub, job["id"], state="failed", reason=why, finished_at=now(), collect=1)
                 return
+            max_active = h.get("max_active_gpus")
+            if max_active:
+                cap_chk = hosts.capacity(h, json.loads(rows[h["name"]]["doc"]))
+                act_now = active_gpu_uuids(hub, h, cap_chk, exclude_job_id=job.get("id"))
+                if len(act_now) >= int(max_active) and assigned not in act_now:
+                    why = (f"{h['name']}: GPU co-scheduling guard blocked board assignment {assigned[:12]} "
+                           f"(max_active_gpus={max_active}; active={','.join(sorted(u[:12] for u in act_now))})")
+                    placers.wb_finish(h, cfg, job["board_id"], "released", why)
+                    _set(hub, job["id"], board_id=None, board_host=None, reason=why)
+                    return
             if assigned != gpu["uuid"]:  # the lease decides the card, CUDA_VISIBLE_DEVICES and the hold
                 cap = hosts.capacity(h, json.loads(rows[h["name"]]["doc"]))
                 gpu = next((g for g in cap["gpus"] if g["uuid"] == assigned), {**gpu, "uuid": assigned})
@@ -677,8 +864,95 @@ def _launch_one(hub, cfg, job, rows, avail, hostmap, launched):
         if job.get("board_id"):
             placers.wb_start(h, cfg, job["board_id"], job["unit"], pid)
         launched.append(job["id"])
+        if int(job.get("liveness_check_s") or 0) > 0 and not getattr(hub, "_no_liveness_timer", False):
+            _schedule_liveness_check(hub, cfg, h, job)
     if job.get("board_id") and hub.s.one("SELECT state FROM jobs WHERE id=?", (job["id"],))["state"] in FINAL:
         placers.wb_finish(h, cfg, job["board_id"], "released", "did not start")
+
+
+def _check_post_spawn_liveness(hub, cfg, h, job_id, *, run_on_fn=None):
+    """Automatic T+15s post-spawn liveness & exit-0 check: immediately flags instant crashes & frees idle GPUs."""
+    j = hub.s.one("SELECT * FROM jobs WHERE id=?", (job_id,))
+    if not j or j["state"] in FINAL:
+        return None
+    runner = run_on_fn or hosts.run_on
+    unit_q = shlex.quote(j["unit"])
+    script = (
+        f"systemctl --user show -p ActiveState,SubState,Result,ExecMainStatus,MainPID -- {unit_q}\n"
+        f"echo ___JOURNAL_TAIL___\n"
+        f"journalctl --user -u {unit_q} -n 12 --no-pager -o cat 2>/dev/null || true\n"
+    )
+    try:
+        rc, out, _err = runner(h, script, timeout=20)
+    except Exception:
+        return None
+    if rc != 0 and not out:
+        return None
+    head, _, tail = out.partition("___JOURNAL_TAIL___")
+    props = dict(l.split("=", 1) for l in head.splitlines() if "=" in l)
+    active = props.get("ActiveState", "")
+    sub = props.get("SubState", "")
+    result = props.get("Result", "")
+    ex_raw = props.get("ExecMainStatus", "")
+    ex_code = int(ex_raw) if ex_raw.lstrip("-").isdigit() else None
+    live_s = int(j.get("liveness_check_s") or 15)
+    ts = now()
+
+    if active in ("active", "activating", "reloading") and sub != "exited":
+        _set(hub, job_id, liveness_status="alive", last_seen=ts)
+        return {"job_id": job_id, "liveness_status": "alive", "active": active, "sub": sub}
+
+    if result == "success" and (ex_code in (0, None)):
+        _set(hub, job_id, liveness_status="exited_ok", state="finished", exit_code=0,
+             finished_at=ts, last_seen=ts, collect=1)
+        if j.get("board_id"):
+            try:
+                placers.wb_finish(h, cfg, j["board_id"], "completed", f"exited 0 within {live_s}s liveness check")
+            except Exception:
+                pass
+        return {"job_id": job_id, "liveness_status": "exited_ok", "exit_code": 0}
+
+    # Silent instant crash detected! Immediately mark failed, free GPU lease, and alert owning agent/lead.
+    reason = f"{live_s}s liveness check: instant crash ({result or active or 'exited'}, exit={ex_code})"
+    _set(hub, job_id, liveness_status="instant_crash", state="failed", exit_code=ex_code,
+         reason=reason, finished_at=ts, last_seen=ts, collect=1)
+    if j.get("board_id"):
+        try:
+            placers.wb_finish(h, cfg, j["board_id"], "failed", reason)
+        except Exception:
+            pass
+    tail_lines = [ln.strip() for ln in tail.splitlines() if ln.strip()][-6:]
+    tail_s = " | ".join(tail_lines)[:260]
+    prof_s = f" profile={j['launch_profile']}" if j.get("launch_profile") else ""
+    msg = (
+        f"[INSTANT_CRASH_{live_s}S] {j['id']} {j['name']} on {h['name']}{prof_s}: "
+        f"died within {live_s}s ({result or active}, exit={ex_code}); GPU/slot released immediately."
+        + (f" Tail: {tail_s}" if tail_s else "")
+    )
+    targets = []
+    if j.get("agent") and j["agent"] not in ("owner", "system"):
+        targets.append(j["agent"])
+    if j.get("project") and hasattr(hub, "lead_of"):
+        try:
+            ld = hub.lead_of(j["project"])
+            if ld and ld not in targets:
+                targets.append(ld)
+        except Exception:
+            pass
+    for aid in targets:
+        try:
+            hub.s.enqueue(aid, msg, frm="system", idem=f"liveness-crash:{job_id}:{aid}")
+        except Exception:
+            pass
+    return {"job_id": job_id, "liveness_status": "instant_crash", "exit_code": ex_code, "reason": reason, "tail": tail_s}
+
+
+def _schedule_liveness_check(hub, cfg, h, job):
+    delay = max(1, min(int(job.get("liveness_check_s") or 15), 120))
+    t = threading.Timer(delay, _check_post_spawn_liveness, args=(hub, cfg, h, job["id"]))
+    t.daemon = True
+    t.name = f"sb-live-{job['id']}"
+    t.start()
 
 
 def launch_queued(hub, cfg=None, only=None):
@@ -694,7 +968,7 @@ def launch_queued(hub, cfg=None, only=None):
     avail = placers.available(cfg)
     hostmap = placers.cpu_run_hostmap(cfg)
     queue = [dict(r) for r in hub.s.q(q, (only,) if only else ())]
-    # priority projects in their order, then tiny jobs, then oldest first
+    # priority projects in owner order (atlas-ops, chemistry, neuropedia), then tiny jobs, then oldest first
     queue.sort(key=lambda r: (tier(cfg, r.get("project")), cuts_in(cfg, r) is None, r["created_at"]))
     for snapshot in [r["id"] for r in queue]:
         with _launching_lock:  # the tick and sb run both land here; one job has one launcher at a time
@@ -818,11 +1092,15 @@ def collect(hub, cfg=None):
             for j in js:
                 _set(hub, j["id"], collect=0)
             continue
-        # a finished remain-after-exit unit leaves on stop; a failed one leaves on reset-failed
-        script = "\n".join((f"systemctl --user reset-failed -- {shlex.quote(j['unit'])} 2>/dev/null; "
-                            if j["state"] in ("failed", "lost", "refused", "preempted") else
-                            f"systemctl --user stop -- {shlex.quote(j['unit'])} 2>/dev/null; ") + f"echo done {j['id']}"
-                           for j in js) + "\n"
+        # a finished remain-after-exit unit leaves on stop; a failed one leaves on reset-failed; remove any runtime-extend drop-in dir
+        script = "\n".join(
+            (f"systemctl --user reset-failed -- {shlex.quote(j['unit'])} 2>/dev/null; "
+             if j["state"] in ("failed", "lost", "refused", "preempted") else
+             f"systemctl --user stop -- {shlex.quote(j['unit'])} 2>/dev/null; ")
+            + f"rm -rf \"/run/user/$(id -u)/systemd/transient/{j['unit']}.d\" 2>/dev/null || true; "
+            + f"echo done {j['id']}"
+            for j in js
+        ) + "\n"
         rc, out, err = hosts.run_on(h, script, timeout=60)
         for j in js:
             if f"done {j['id']}" in out:
@@ -891,6 +1169,97 @@ def stop(hub, jid, who, reason=""):
     else:
         _set(hub, jid, reason=f"stop requested by {who}; host said: {(err or out).strip()[-200:]}")
     return view(_row(hub, jid))
+
+
+def extend(hub, jid, add_minutes, *, actor="owner", reason="", max_total_hours=72.0, record_grace=True):
+    """Sanctioned live runtime extension for a running transient sb job via systemd drop-in + daemon-reload.
+
+    Never restarts or signals the running MainPID; updates both systemd RuntimeMaxSec and `jobs.hours` atomically
+    and preserves original `init_hours` in autopilot grace tracking.
+    """
+    try:
+        mins = float(add_minutes)
+    except (TypeError, ValueError):
+        raise ValueError("minutes must be a positive number")
+    if not math.isfinite(mins) or mins <= 0 or mins > 720:
+        raise ValueError("minutes must be finite and between 0 and 720 (12h per extend)")
+    blen = len(str(reason or "").encode("utf-8"))
+    with collar._COLLAR_LOCK:
+        collar.check_egress(hub, actor, "jobs", byte_len=blen)
+        job = _row(hub, jid)
+        if job["state"] != "running":
+            raise ValueError(f"{jid} is {job['state']}, not running")
+        if job.get("adopted"):
+            raise ValueError(f"{jid} is adopted; Switchboard does not mutate external unit limits")
+        if not job.get("host") or not job.get("unit"):
+            raise ValueError(f"{jid} has no host/unit assigned")
+        if not UNIT_RE.match(job["unit"]):
+            raise ValueError(f"invalid unit name {job['unit']!r}")
+        if actor and actor not in ("owner", "system", "autopilot"):
+            ag = hub.s.agent(actor)
+            if ag and ag.get("project") and ag["project"] != job.get("project"):
+                from . import barrier
+                if not barrier.unlimited(ag["project"]):
+                    raise PermissionError(f"{actor} on project {ag['project']} cannot extend job {jid} on {job.get('project')}")
+
+    old_hours = float(job.get("hours") or DEFAULT_HOURS)
+    add_s = max(60, int(round(mins * 60.0)))
+    old_s = max(60, int(round(old_hours * 3600.0)))
+    new_s = old_s + add_s
+    new_hours = round(new_s / 3600.0, 4)
+    if new_hours > float(max_total_hours):
+        raise ValueError(f"extended runtime {new_hours:g}h exceeds max_total_hours ({max_total_hours:g}h)")
+
+    cfg = hosts.load_config()
+    h = hosts.host(cfg, job["host"])
+    unit_q = shlex.quote(job["unit"])
+    script = "\n".join([
+        "set -eu",
+        f"UNIT={unit_q}",
+        'ACTIVE=$(systemctl --user show -p ActiveState --value -- "$UNIT")',
+        'if [ "$ACTIVE" != "active" ] && [ "$ACTIVE" != "activating" ]; then',
+        '  echo "ERROR: unit $UNIT is $ACTIVE"; exit 1',
+        "fi",
+        'FP=$(systemctl --user show -p FragmentPath --value -- "$UNIT")',
+        'case "$FP" in',
+        '  /run/user/*.service|/home/*/.config/systemd/user/*.service|/tmp/*.service) ;;',
+        '  *) echo "ERROR: unexpected FragmentPath $FP"; exit 1 ;;',
+        "esac",
+        'mkdir -p "${FP}.d"',
+        'TMP="${FP}.d/.99-sb-extend.conf.tmp.$$"',
+        f'printf "[Service]\\nRuntimeMaxSec=%s\\n" {new_s} > "$TMP"',
+        'mv -f "$TMP" "${FP}.d/99-sb-extend.conf"',
+        "systemctl --user daemon-reload",
+        'systemctl --user show -p ActiveState,SubState,MainPID,RuntimeMaxUSec -- "$UNIT"',
+        f'echo "extended {new_s}"',
+    ]) + "\n"
+    rc, out, err = hosts.run_on(h, script, timeout=45)
+    if rc != 0 or f"extended {new_s}" not in out:
+        raise RuntimeError(f"live RuntimeMaxSec extend failed on {job['host']} (rc={rc}): {(err or out).strip()[-300:]}")
+    props = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
+
+    if record_grace:
+        try:
+            from . import autopilot
+            autopilot.record_manual_extension(hub.s, job, old_hours, new_hours, round(add_s / 60.0, 2),
+                                              actor=actor, reason=reason)
+        except Exception:
+            pass
+
+    _set(hub, jid, hours=new_hours)
+    note = (f"extended job {jid} ({job['name']} on {job['host']}) by +{round(add_s / 60.0, 2):g}m "
+            f"({old_hours:g}h -> {new_hours:g}h, RuntimeMaxSec={new_s}s, {props.get('RuntimeMaxUSec') or ''}) "
+            f"by {actor}" + (f": {reason}" if reason else ""))
+    hub.s.event(job.get("agent") if job.get("agent") not in ("owner", "system") else None, "system", note)
+    return {
+        "ok": True,
+        "job": view(_row(hub, jid)),
+        "old_hours": old_hours,
+        "new_hours": new_hours,
+        "added_minutes": round(add_s / 60.0, 2),
+        "runtime_max_sec": new_s,
+        "unit_props": props,
+    }
 
 
 def adopt(hub, b):

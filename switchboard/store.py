@@ -151,9 +151,15 @@ class Store:
                           ("pid_start", "INTEGER"), ("brief_meta", "TEXT"), ("airlock_meta", "TEXT")):
             if col not in cols:
                 self.db.execute(f"ALTER TABLE messages ADD COLUMN {col} {decl}")
-        from . import airlock as _airlock
+        from . import airlock as _airlock, claims as _claims, coprocessor_axiom as _cax, gym as _gym, launch_profiles as _lp, league as _league
+        self.db.execute(_claims.ATTESTS)
+        self.db.execute(_claims.SCHEMA)
         self.db.execute(_airlock.BREAKS_SCHEMA)
         self.db.execute(_airlock.BREAKS_INDEX)
+        _league.ensure_schema(self)
+        _gym.ensure_schema(self)
+        _lp.ensure_schema(self)
+        _cax.ensure_schema(self)
         self.db.execute("CREATE INDEX IF NOT EXISTS messages_idem_scope ON messages(from_agent, to_agent, client_idem)")
         pcols = {r[1] for r in self.db.execute("PRAGMA table_info(projects)")}
         if "paused" not in pcols:
@@ -172,7 +178,17 @@ class Store:
                           ("protected", "INTEGER DEFAULT 0"), ("lane", "TEXT"), ("placer", "TEXT"),
                           ("gpu_pin", "TEXT"), ("no_stall_kill", "INTEGER DEFAULT 0"),
                           ("min_cc", "INTEGER"), ("exclude_hosts", "TEXT DEFAULT '[]'"),
-                          ("strict_ram", "INTEGER DEFAULT 0")):
+                          ("strict_ram", "INTEGER DEFAULT 0"),
+                          ("launch_profile", "TEXT DEFAULT ''"),
+                          ("env_json", "TEXT DEFAULT '{}'"),
+                          ("liveness_check_s", "INTEGER DEFAULT 15"),
+                          ("liveness_status", "TEXT DEFAULT ''"),
+                          ("eta_cap_hours", "REAL"),
+                          ("progress_regex", "TEXT DEFAULT ''"),
+                          ("eta_alerted_at", "TEXT DEFAULT ''"),
+                          ("fail_regex", "TEXT DEFAULT ''"),
+                          ("watch_children", "INTEGER DEFAULT 0"),
+                          ("fail_regex_alerted_at", "TEXT DEFAULT ''")):
             if col not in jcols:
                 self.db.execute(f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
         for table, adds in (("memory_sessions", (("outline", "TEXT"), ("messages", "INTEGER"), ("last_tail", "TEXT"))),

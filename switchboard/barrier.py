@@ -30,6 +30,18 @@ _ROUTES = {
         /api/context /api/projects/{_ID} /api/projects/{_ID}/context /api/memory
         /api/memory/\d+ /api/projects/{_ID}/memory /api/wiki /api/projects/{_ID}/(?:wiki|nodes|queue)
         /api/projects/{_ID}/queue/(?:next|\d+) /api/queue/lull /api/seal /api/seal/receipt /api/fieldnotes
+        /api/projects/{_ID}/league /api/projects/{_ID}/league/nogoods /api/projects/{_ID}/league/birds
+        /api/league/index /api/league/index/relate
+        /api/projects/{_ID}/league/pending /api/projects/{_ID}/league/loop /api/projects/{_ID}/league/poker
+        /api/projects/{_ID}/league/corridor /api/projects/{_ID}/league/pockets /api/projects/{_ID}/league/publish /api/projects/{_ID}/league/publish-check
+        /api/projects/{_ID}/league/advisories /api/projects/{_ID}/league/advisories/{_ID}
+        /api/projects/{_ID}/league/tattles /api/projects/{_ID}/league/index /api/projects/{_ID}/league/index/relate
+        /api/projects/{_ID}/gym/records /api/projects/{_ID}/gym/records/{_ID}
+        /api/projects/{_ID}/gym/links /api/projects/{_ID}/gym/events
+        /api/projects/{_ID}/profiles /api/projects/{_ID}/profiles/{_ID}
+        /api/axiom/status /api/axiom/schema /api/axiom/certs /api/axiom/certs/{_ID}
+        /api/projects/{_ID}/axiom/status /api/projects/{_ID}/axiom/check /api/projects/{_ID}/axiom/certs/{_ID}
+        /api/schedules /api/schedules/{_ID}
         /api/tokenrate /api/quota /api/accounts /api/sweeps /api/sweeps/{_ID} /api/collapse /api/collapse/stale /api/agents
         /api/airlock /api/airlock/breaks /api/airlock/breaks/{_ID}
         /api/oofda /api/oofda/{_ID}
@@ -47,11 +59,25 @@ _ROUTES = {
         /api/subagent-lock/classify
         /api/projects/{_ID}/queue /api/projects/{_ID}/queue/claim /api/queue/lull
         /api/projects/{_ID}/queue/\d+/(?:start|heartbeat|done|fail|cancel|pause|resume|release|retry)
+        /api/projects/{_ID}/league/(?:divisions|entries|nogoods|import|closeout|loop|corridor|pockets|ingest|publish-check|advisories)
+        /api/projects/{_ID}/league/advisories/{_ID}/(?:accept-for-review|defer)
+        /api/projects/{_ID}/league/tattles/dry-run
+        /api/projects/{_ID}/league/index/sync /api/projects/{_ID}/league/pockets/rebase
+        /api/projects/{_ID}/league/pockets/{_ID}/(?:merge|falsify|activate)
+        /api/projects/{_ID}/league/poker/(?:watch|unwatch|prune-watches|ack|reset|tick|noah)
+        /api/projects/{_ID}/league/divisions/{_ID}/regime
+        /api/projects/{_ID}/league/entries/{_ID}/(?:observe|promote|reject|shadow)
+        /api/projects/{_ID}/league/birds/{_ID}/flea /api/projects/{_ID}/league/nogoods/{_ID}/retire
+        /api/projects/{_ID}/gym/records /api/projects/{_ID}/gym/records/{_ID}/op
+        /api/projects/{_ID}/gym/links /api/projects/{_ID}/gym/witnesses/independence
+        /api/projects/{_ID}/profiles /api/projects/{_ID}/profiles/{_ID}/(?:retire|preflight)
+        /api/projects/{_ID}/axiom/(?:verify|check) /api/projects/{_ID}/axiom/certs/{_ID}/revoke
+        /api/schedules /api/schedules/{_ID}/(?:pause|resume|run)
         /api/agents /api/dispatch /api/notifications /api/notes /api/fieldnotes /api/quota/(?:plan|lease|release|report-429) /api/spawn /api/sweeps /api/sweeps/{_ID}/cancel /api/collapse/wake /api/summon
         /api/helpers /api/attest /api/decisions /api/decisions/{_ID}/cancel /api/inbox/{_ID}/done /api/reply
         /api/agents/{_ID}/(?:interrupt|clear|compact|relaunch|start|stop|account)""",
     "PATCH": rf"/api/work/\d+ /api/projects/{_ID} /api/projects/{_ID}/queue/\d+ /api/agents/{_ID}",
-    "DELETE": rf"/api/work/\d+ /api/agents/{_ID}",
+    "DELETE": rf"/api/work/\d+ /api/agents/{_ID} /api/schedules/{_ID}",
 }
 AGENT_ROUTES = {m: [re.compile(r) for r in rs.split()] for m, rs in _ROUTES.items()}
 # Routes strictly reserved for the human owner (never callable by any agent, including MAINTAINERS).
@@ -73,6 +99,7 @@ _OWNER_ONLY_NEVER_AGENT = {
         re.compile(r"/api/focus"),
         re.compile(r"/api/notifications/ack-all"),
         re.compile(rf"/api/notifications/{_ID}/ack"),
+        re.compile(rf"/api/projects/{_ID}/league/tattles/{_ID}/decide"),
     ],
     "DELETE": [
         re.compile(rf"/api/accounts/{_ID}"),
@@ -85,6 +112,10 @@ ANONYMOUS_READ_ROUTES = {
         r"/api/seal",
         r"/api/seal/receipt",
         r"/api/omni/health",
+        r"/api/axiom/status",
+        r"/api/axiom/schema",
+        rf"/api/projects/{_ID}/axiom/status",
+        rf"/api/projects/{_ID}/axiom/check",
     )],
 }
 # The owner's own project: Switchboard's agents are the owner's terminal on the whole

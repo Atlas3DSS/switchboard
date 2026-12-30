@@ -45,7 +45,7 @@ from .store import STATE, iso_from_epoch, now, private_dir
 WRITERS = ("antigravity", "codex", "claude")
 DEFAULTS = {"enabled": True, "model": "claude-haiku-5-5", "daily_cap": None, "idle_hours": 2, "versions": 10,
             "writers": ["antigravity", "codex"],
-            "writer_models": {"antigravity": "gemini-3.8-flash-medium", "codex": "gpt-6.1-terra"}}
+            "writer_models": {"antigravity": "gemini-helium-medium", "codex": "gpt-6.1-terra"}}
 NO_ACCESS = re.compile(r"authenticat|OAuth|log ?in|credential|subscription|billing|payment|unauthori[sz]ed|\b40[13]\b",
                        re.I)
 WORKDIR = os.path.join(STATE, "memory")

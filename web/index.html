@@ -17,6 +17,8 @@
     </a>
     <span class="tb-sum" id="tb-sum"></span>
     <button class="pbtn tb-inbox" id="tb-inbox" type="button" aria-pressed="false" title="Requests agents filed for you: questions to answer and needs to acknowledge">Inbox<span class="badge" id="tb-inbox-n" hidden></span></button>
+    <a class="pbtn" id="tb-league" href="#/league" title="First-class League: divisions, champions, Belnap T/F/B/U, paired diffs, receipts, advisories and rollback targets">League</a>
+    <a class="pbtn" id="tb-gym" href="#/gym" title="First-class Monkey Gym primitives: Cantorians, Questions, Trials, Checkpoints, Witnesses, Constraints, Budgets and Reviews">Gym</a>
     <a class="pbtn" id="tb-insights" href="#/insights" title="Usage across every agent: tokens, cost, activity, tools">Insights</a>
     <button class="pbtn" id="tb-setup" type="button" title="Your AI subscriptions and API keys">Setup</button>
     <button class="pbtn" id="tb-shell" type="button" title="Open a plain shell (for example to log in to a CLI)">Shell</button>
@@ -38,7 +40,10 @@
     <option value="gemini-4-carbon-high">
     <option value="gemini-4-hydrogen-high">
     <option value="gemini-4-argon-high">
-    <option value="gemini-3.8-flash-medium">
+    <option value="gemini-helium-xhigh">
+    <option value="gemini-helium-high">
+    <option value="gemini-helium-medium">
+    <option value="gemini-helium-low">
   </datalist>
   <script src="vendor/xterm.js"></script>
   <script src="vendor/addon-fit.js"></script>
@@ -46,6 +51,7 @@
   <script src="setup.js"></script>
   <script src="viz.js"></script>
   <script src="omni.js"></script>
+  <script src="league_gym.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

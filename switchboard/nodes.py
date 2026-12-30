@@ -1,24 +1,22 @@
-"""Every project has the same nodes, so picking a project back up costs no relearning:
+"""Every project has the same 3-floor default agent template (owner, 2026-12-30), so spinning up or picking a project
+back up costs no relearning:
 
-  lead       Lead Opus    Opus             the one the owner and every outside agent talk to; routes, splits, reports
-  architect  Architect    Fable (or Astra) the smartest seat: design, the hard problems, review
-  tasker     Tasker       Haiku (or Terra) carries out well-specified work
-  janitor    Janitor      Haiku (or Terra) keeps the queue, notes and compute tidy
-  wiki       Live Wiki    no model         a page kept by the hub: last deliverable, goals, sessions
-
-Sonnet is allowed in any seat; the rule of thumb is Opus when Haiku cannot handle it.
+  lead      PM (Top Floor)       Neon   (antigravity / gemini-4-neon-xhigh)    owner & cross-project lead, routing, priorities
+  middle    Fat Middle (Carbon)  Carbon (antigravity / gemini-4-carbon-high)   high-throughput builder, experiments, integration
+  basement  Basement (Astra)     Astra  (codex / gpt-6.3-astra)                deep architecture, systems engineering, S=0 audits
+  wiki      Live Wiki            no model                                      a page kept by the hub: last deliverable, goals, sessions
 
 A node is a seat, not a process: a project that is idle holds its seats and runs nothing. Each model seat names an
-account type and model the owner can swap (claude, codex, deepseek, hermes). A seat is filled by an agent of the
+account type and model the owner can swap (antigravity, codex, deepseek, hermes). A seat is filled by an agent of the
 project: the one the owner put there, else the best fit among the project's agents. An agent active in the last
 INHERIT_HOURS keeps its session when the seat is picked up; an older or empty seat starts clean, from brief(): the
 role, and what the wiki says about the project.
 
 The wiki is a page, agent-first in flow, form and structure: dense, facts first, the same shape for every project,
-so a program can route a question through it and a person can still read it.
+so a program (the owner's front end) can route a question through it and a person can still read it.
 
-Seats are read and recorded here; an agent is only started, cleared or retired by pickup() and fold(), which the
-owner triggers.
+Seats are read and recorded here; an agent is only started, cleared or retired by pickup(), provision_defaults(),
+standardize(), and fold(), which the owner triggers.
 """
 import json
 import time
@@ -29,38 +27,72 @@ from .store import epoch
 INHERIT_HOURS = 38
 SETTING = "nodes"
 ROLES = {
-    "lead": {"title": "Lead Opus", "provider": "claude", "model": "claude-opus-5-5",
-             "job": "You are the one the owner and every agent outside this project talk to. Keep the project's goal "
-                    "and next step true, take hard design questions to the Architect, hand well-specified work to "
-                    "the Tasker and chores to the Janitor, and report in plain words."},
-    "architect": {"title": "Architect", "provider": "claude", "model": "claude-fable-5-2",
-                  "job": "You are the project's strongest model. You design, solve the problems the others cannot, "
-                         "and review what matters. The Lead brings you questions; give decisions and specifications "
-                         "the Tasker can carry out, not long-running chores."},
-    "tasker": {"title": "Tasker", "provider": "claude", "model": "claude-haiku-5-5",
-               "job": "You carry out the well-specified work the Lead hands you, end to end, and report back to the "
-                      "Lead with what was done and what was verified. If a task needs more than you can give it, "
-                      "say so to the Lead at once instead of guessing."},
-    "janitor": {"title": "Janitor", "provider": "claude", "model": "claude-haiku-5-5",
-                "job": "You keep the project tidy: close or note stale work items, give back compute nobody is "
-                       "using, keep notes and the wiki's facts current. You change no code and start no heavy job."},
+    "lead": {
+        "title": "PM (Top Floor)",
+        "provider": "antigravity",
+        "model": "gemini-4-neon-xhigh",
+        "slug": "pm",
+        "job": (
+            "You are the PM (Top Floor) and project Lead — the one the owner and every agent outside this project "
+            "talk to. Keep the project's goals, priorities, and next step true; delegate structured implementation "
+            "and integration to Fat Middle (Carbon) and deep architecture, hard systems engineering, or S=0 audits "
+            "to Basement (Astra); report concisely with verified receipts."
+        ),
+    },
+    "middle": {
+        "title": "Fat Middle (Carbon)",
+        "provider": "antigravity",
+        "model": "gemini-4-carbon-high",
+        "slug": "middle",
+        "job": (
+            "You are the Fat Middle of this project — the high-throughput builder, experimenter, and integrator "
+            "between PM (Top Floor) and Basement (Astra). Carry out well-scoped implementation and verification "
+            "end to end; escalate deep foundational or systems-level problems to Basement (Astra) and report "
+            "verified results back to PM (Top Floor)."
+        ),
+    },
+    "basement": {
+        "title": "Basement (Astra)",
+        "provider": "codex",
+        "model": "gpt-6.3-astra",
+        "slug": "basement",
+        "job": (
+            "You are the Basement of this project — deep systems architecture, hard engineering, formal "
+            "verification, and S=0 falsification. Tackle the hardest problems, audit critical invariants, and "
+            "hand crisp specifications and verified artifacts back to PM (Top Floor) and Fat Middle."
+        ),
+    },
 }
 SEATS = tuple(ROLES)
+ROLE_ALIASES = {
+    "pm": "lead",
+    "top_floor": "lead",
+    "top-floor": "lead",
+    "topfloor": "lead",
+    "fat_middle": "middle",
+    "fat-middle": "middle",
+    "fatmiddle": "middle",
+    "tasker": "middle",
+    "architect": "basement",
+    "janitor": "basement",
+}
 # A seat's provider is an account type. Each maps to the CLI that runs it and the model a seat gets when it lands
 # there because its own type had no room (None: that CLI's own default). DeepSeek has no CLI of its own here: it
 # runs in Hermes with a DeepSeek model.
 PROVIDERS = {
-    "claude": {"cli": "claude", "models": {r: ROLES[r]["model"] for r in ROLES}},
-    "codex": {"cli": "codex", "models": {"lead": "gpt-6.3-astra", "architect": "gpt-6.3-astra", "tasker": "gpt-6.1-terra",
-                                         "janitor": "gpt-6.1-terra"}},
-    "antigravity": {"cli": "antigravity", "models": {"lead": "gemini-pro-orchestrator-neon",
-                                                     "architect": "gemini-4-neon-high",
-                                                     "tasker": "gemini-4-hydrogen-high",
-                                                     "janitor": "gemini-3.8-flash-medium"}},
+    "antigravity": {"cli": "antigravity", "models": {"lead": "gemini-4-neon-xhigh",
+                                                     "middle": "gemini-4-carbon-high",
+                                                     "basement": "gemini-4-neon-high"}},
+    "codex": {"cli": "codex", "models": {"lead": "gpt-6.3-astra",
+                                         "middle": "gpt-6.2-sol",
+                                         "basement": "gpt-6.3-astra"}},
     "deepseek": {"cli": "hermes", "models": {r: "deepseek/deepseek-v4-pro" for r in ROLES}},
     "hermes": {"cli": "hermes", "models": {}},
+    "claude": {"cli": "claude", "models": {"lead": "claude-opus-5-5",
+                                           "middle": "claude-sonnet-5-5",
+                                           "basement": "claude-fable-5-2"}},
 }
-FALLBACK = ("claude", "codex", "antigravity", "deepseek", "hermes")  # setting "node_fallback" replaces this order
+FALLBACK = ("antigravity", "codex", "deepseek", "hermes", "claude")  # setting "node_fallback" replaces this order
 BRIEF_CAP = {"claude": 60000, "codex": 30000, "antigravity": 30000, "deepseek": 12000, "hermes": 8000}
 RESERVE = "_reserve"  # in a project's stored seats: the agents kept outside them
 ILLUSTRATOR = "_illustrator"  # in a project's stored seats: the agent the owner marked as its illustrator
@@ -86,17 +118,32 @@ def set_default_provider(hub, provider):
     return {"default_provider": default_provider(hub)}
 
 
+def norm_role(role):
+    """Map canonical seat names and legacy/friendly aliases (`pm`, `fat-middle`, `architect`, `tasker`) to SEATS."""
+    key = (role or "").strip().lower()
+    if key in ROLES:
+        return key
+    if key in ROLE_ALIASES:
+        return ROLE_ALIASES[key]
+    raise ValueError(f"{role} is not a seat ({', '.join(SEATS)})")
+
+
 def seat_title(role, model):
-    """A seat's name. The lead is named after the model it runs on (Lead Opus, Lead Carbon, Lead Astra): the seat is
-    the same on any provider."""
-    if role != "lead":
-        return ROLES[role]["title"]
+    """A seat's display title reflects its floor and running model (PM (Top Floor) · Neon, Fat Middle (Carbon), Basement (Astra))."""
+    role = norm_role(role)
     word = _model_word(model)
-    return f"Lead {word}" if word else "Lead"
+    if role == "lead":
+        return f"PM (Top Floor) · {word}" if word else "PM (Top Floor)"
+    if role == "middle":
+        return f"Fat Middle ({word})" if word else "Fat Middle"
+    if role == "basement":
+        return f"Basement ({word})" if word else "Basement"
+    return ROLES[role]["title"]
 
 
 def seat_default(hub, role):
     """(provider, model) a seat starts on when the owner chose nothing for it."""
+    role = norm_role(role)
     d, base = ROLES[role], default_provider(hub)
     if base and base != d["provider"] and PROVIDERS[base]["models"].get(role):
         return base, PROVIDERS[base]["models"][role]
@@ -104,7 +151,7 @@ def seat_default(hub, role):
 
 
 def deepseek_key():
-    """DeepSeek comes through Hermes, from OpenRouter or DeepSeek's own API: is a key there?"""
+    """DeepSeek comes through Hermes, from OpenRouter or DeepSeek's own API (owner, 2026-11-10): is a key there?"""
     import os
     names = ("OPENROUTER_API_KEY", "DEEPSEEK_API_KEY")
     if any(os.environ.get(n) for n in names):
@@ -146,6 +193,7 @@ def pick_account(hub, provider, model, use=None):
 def place(hub, role, provider, model, use=None):
     """(provider, model, account) for a seat that starts: its own type if an account there has room, else the next
     type in the fallback order, with that type's model for the role."""
+    role = norm_role(role)
     order = [provider] + [p for p in (hub.s.setting("node_fallback") or FALLBACK) if p != provider and p in PROVIDERS]
     for i, prov in enumerate(order):
         m = model if i == 0 else PROVIDERS[prov]["models"].get(role)
@@ -168,8 +216,20 @@ def _usable(a):
         and a.get("mode") != "observed" and not a.get("ghost")
 
 
+def _seat_cfg(stored, role):
+    """Read stored config for `role`, falling back to legacy keys (`architect` -> `basement`, `tasker` -> `middle`)."""
+    if isinstance(stored.get(role), dict):
+        return stored[role]
+    legacy = {"basement": ("architect", "janitor"), "middle": ("tasker",)}.get(role, ())
+    for k in legacy:
+        if isinstance(stored.get(k), dict):
+            return stored[k]
+    return {}
+
+
 def seats(hub, pid, now=None, agents=None, stored_all=None, proj=None, def_prov=...):
-    """The three model seats of a project, each with who fills it and whether that session would be inherited."""
+    """The 3 default floor seats of a project (PM Top Floor / Neon, Fat Middle / Carbon, Basement / Astra), each with
+    who fills it and whether that session would be inherited."""
     now = now or time.time()
     stored = (stored_all.get(pid) or {}) if stored_all is not None else _stored(hub, pid)
     pool = agents if agents is not None else hub.s.agents()
@@ -178,29 +238,31 @@ def seats(hub, pid, now=None, agents=None, stored_all=None, proj=None, def_prov=
     taken, picked = set(), {}
 
     def kind(a):
-        """Which seats an agent's model suits: architect (Fable, Astra), lead (Opus), small (Haiku, Sonnet, Terra)."""
+        """Which floor seat an agent's model suits: lead (Neon/Orchestrator/Opus), middle (Carbon/Hydrogen/Sol/Terra/Sonnet/Haiku/Helium), basement (Astra/Fable/Mythos)."""
         m = (a.get("model") or "").lower()
-        if "fable" in m or "mythos" in m or "astra" in m:
-            return "architect"
-        if "opus" in m:
+        if "astra" in m or "fable" in m or "mythos" in m:
+            return "basement"
+        if "carbon" in m or "hydrogen" in m or "sol" in m or "terra" in m or "sonnet" in m or "haiku" in m or "helium" in m:
+            return "middle"
+        if "neon" in m or "orchestrator" in m or "opus" in m or "argon" in m:
             return "lead"
-        if helpers.rank(m) or "terra" in m:
-            return "small"
+        if a.get("provider") == "codex":
+            return "basement"
         return None  # model not recorded: no seat is guessed for it
 
     held_back = set(stored.get(RESERVE) or ())  # agents the owner keeps outside the seats (sb nodes --reserve)
     illus = stored.get(ILLUSTRATOR) if stored.get(ILLUSTRATOR) in mine else None  # no seat fills itself with it
 
-    def give(role, aid, share=False):  # share: the owner's lead may also be the owner's architect
+    def give(role, aid, share=False):  # share: the owner's lead may also be pinned as basement/architect
         if aid in mine and (share or aid not in taken) and aid not in held_back and role not in picked:
             picked[role] = aid
             taken.add(aid)
 
-    for role in SEATS:  # the owner's own choices first
-        give(role, (stored.get(role) or {}).get("agent"), share=role in ("lead", "architect"))
+    for role in SEATS:  # the owner's own choices first (incl. legacy architect/tasker stored keys)
+        give(role, _seat_cfg(stored, role).get("agent"), share=role in ("lead", "basement"))
     p = proj if proj is not None else hub.s.project(pid)
     give("lead", (p or {}).get("lead"), share=True)  # the lead set on the project card
-    for role, want in (("architect", "architect"), ("lead", "lead"), ("tasker", "small"), ("janitor", "small")):
+    for role, want in (("basement", "basement"), ("lead", "lead"), ("middle", "middle")):
         fit = [a for a in mine.values() if a["id"] not in taken and a["id"] not in held_back and a["id"] != illus
                and kind(a) == want]
         if fit:
@@ -208,7 +270,7 @@ def seats(hub, pid, now=None, agents=None, stored_all=None, proj=None, def_prov=
     base_prov = default_provider(hub) if def_prov is ... else def_prov
     out = []
     for role in SEATS:
-        d, cfg, a = ROLES[role], stored.get(role) or {}, mine.get(picked.get(role))
+        d, cfg, a = ROLES[role], _seat_cfg(stored, role), mine.get(picked.get(role))
         idle_h = (now - epoch(a["last_activity"])) / 3600 if a and a.get("last_activity") else None
         state = "empty" if not a else "live" if idle_h is not None and idle_h <= INHERIT_HOURS else "stale"
         if base_prov and base_prov != d["provider"] and PROVIDERS[base_prov]["models"].get(role):
@@ -233,8 +295,7 @@ def seats(hub, pid, now=None, agents=None, stored_all=None, proj=None, def_prov=
 
 
 def marks(hub, pid, st=None, lead=..., proj=None, stored_all=None):
-    """Per agent, the marks the owner sees on its pane: lead (where a message to the project lands), architect and
-    illustrator. 'on' is the owner's own choice; 'auto' is one the hub made because nobody was chosen."""
+    """Per agent, the marks the owner sees on its pane: lead (PM Top Floor), architect (Basement), and illustrator."""
     p = proj if proj is not None else hub.s.project(pid)
     if not p:
         return {}
@@ -243,9 +304,9 @@ def marks(hub, pid, st=None, lead=..., proj=None, stored_all=None):
     out = {}
     lead = hub.lead_of(pid) if lead is ... else lead
     if lead:
-        pinned = p.get("lead") == lead or (stored.get("lead") or {}).get("agent") == lead
+        pinned = p.get("lead") == lead or _seat_cfg(stored, "lead").get("agent") == lead
         out.setdefault(lead, {})["lead"] = "on" if pinned else "auto"
-    arch = next((x for x in st["seats"] if x["role"] == "architect" and x["agent"]), None)
+    arch = next((x for x in st["seats"] if x["role"] == "basement" and x["agent"]), None)
     if arch:
         out.setdefault(arch["agent"], {})["architect"] = "on" if arch["chosen"] else "auto"
     if st.get("illustrator"):
@@ -254,11 +315,8 @@ def marks(hub, pid, st=None, lead=..., proj=None, stored_all=None):
 
 
 def set_mark(hub, pid, role, agent, on=True):
-    """The owner pins or unpins a mark on an agent. Lead: the agent messages to the project go to (the project's
-    lead and its lead seat together, so routing and the seats agree). Architect: the architect seat. Illustrator:
-    a mark only; the agent keeps out of the seats that fill themselves and is not retired by a fold. One agent may
-    be both lead and architect; a pin takes it out of the tasker and janitor seats. Unpinning leaves the hub's own
-    choice in place, shown as 'auto'."""
+    """The owner pins or unpins a mark on an agent. Lead -> PM (Top Floor) seat; Architect -> Basement seat;
+    Illustrator -> outside the seats and preserved by fold."""
     if role not in MARKS:
         raise ValueError(f"{role} is not a mark ({', '.join(MARKS)})")
     p = hub.s.project(pid)
@@ -276,21 +334,26 @@ def set_mark(hub, pid, role, agent, on=True):
             if not cur[r]:
                 cur.pop(r)
 
+    target_seat = "basement" if role == "architect" else role
     if role == "illustrator":
         if on:
             cur[ILLUSTRATOR] = agent
         elif cur.get(ILLUSTRATOR) == agent:
             cur.pop(ILLUSTRATOR)
     elif on:
-        for r in ("tasker", "janitor"):
+        for r in ("middle", "tasker", "janitor"):
             unseat(r)
-        cur[role] = {**(cur.get(role) or {}), "agent": agent}
+        if role == "architect":
+            unseat("architect")
+        cur[target_seat] = {**(cur.get(target_seat) or {}), "agent": agent}
         if agent in (cur.get(RESERVE) or ()):  # a held-back agent cannot hold a seat
             cur[RESERVE] = [x for x in cur[RESERVE] if x != agent]
             if not cur[RESERVE]:
                 cur.pop(RESERVE)
     else:
-        unseat(role)
+        unseat(target_seat)
+        if role == "architect":
+            unseat("architect")
     prev_lead = hub.lead_of(pid) if role == "lead" and hasattr(hub, "lead_of") else None
     if role == "lead":
         if on:
@@ -301,6 +364,7 @@ def set_mark(hub, pid, role, agent, on=True):
     hub.s.set_setting(SETTING, {k: v for k, v in every.items() if v})
     new_lead = hub.lead_of(pid)
     if role == "lead" and new_lead != prev_lead and hasattr(hub, "t") and hasattr(hub.t, "running"):
+        # Sync idle Claude/Codex terminals whose lead status changed so CLI write/sandbox flags stay aligned.
         for aid_sync in {x for x in (prev_lead, new_lead) if x}:
             ag = hub.s.agent(aid_sync)
             if ag and not ag.get("gone") and ag.get("provider") in ("claude", "codex") and ag.get("mode") == "terminal" and hub.t.running(aid_sync):
@@ -338,12 +402,11 @@ def set_reserve(hub, pid, agent, on=True):
 
 def set_seat(hub, pid, role, b):
     """The owner's choice for one seat: model, provider, agent ('' clears the choice and the seat fills itself)."""
-    if role not in ROLES:
-        raise ValueError(f"{role} is not a seat ({', '.join(SEATS)})")
+    role = norm_role(role)
     if not hub.s.project(pid):
         raise LookupError(pid)
     every = hub.s.setting(SETTING, {}) or {}
-    cur = dict((every.get(pid) or {}).get(role) or {})
+    cur = dict(_seat_cfg(every.get(pid) or {}, role))
     for k in ("model", "provider", "agent"):
         if k in b:
             v = (b[k] or "").strip()
@@ -358,8 +421,13 @@ def set_seat(hub, pid, role, b):
             else:
                 cur.pop(k, None)
     every.setdefault(pid, {})[role] = cur
+    if role == "basement":
+        every[pid].pop("architect", None)
+        every[pid].pop("janitor", None)
+    elif role == "middle":
+        every[pid].pop("tasker", None)
     if not cur:
-        every[pid].pop(role)
+        every[pid].pop(role, None)
     hub.s.set_setting(SETTING, {p: v for p, v in every.items() if v})
     return seats(hub, pid)
 
@@ -483,12 +551,8 @@ def markdown(w):
 
 
 def brief(hub, pid, role, viewer=None, provider=None, *, viewer_verified=False):
-    """What a seat that starts clean is told: its role, then the project as the wiki has it. The same facts for
-    every account type, shaped for the one that will read it: Claude gets the page whole inside tags, Codex gets
-    headed sections with its rules as a list, and the smaller-context types (DeepSeek, Hermes) get the page cut to
-    goals, last deliverable, nodes and the top of the open work."""
-    if role not in ROLES:
-        raise ValueError(f"{role} is not a seat ({', '.join(SEATS)})")
+    """What a seat that starts clean is told: its role, then the project as the wiki has it."""
+    role = norm_role(role)
     d = ROLES[role]
     w = wiki(hub, pid, viewer, viewer_verified=viewer_verified)
     provider = provider or next(n["provider"] for n in w["nodes"] if n["role"] == role)
@@ -650,8 +714,7 @@ def pickup(hub, pid, role, by="owner"):
     """The owner picks a seat back up. Used in the last INHERIT_HOURS: its agent and session as they are. Older:
     the same agent with its conversation cleared (Claude) and the brief. Empty: a new agent on the seat's account
     type and model, on whichever account has room, started with the brief."""
-    if role not in ROLES:
-        raise ValueError(f"{role} is not a seat ({', '.join(SEATS)})")
+    role = norm_role(role)
     if not hub.s.project(pid):
         raise LookupError(pid)
     seat = next(s for s in seats(hub, pid)["seats"] if s["role"] == role)
@@ -677,38 +740,78 @@ def pickup(hub, pid, role, by="owner"):
     prov, model, acct = place(hub, role, seat["provider"], seat["model"])
     if not acct:
         raise ValueError(f"no account of any type has room for the {seat['title']} seat right now")
+    slug = ROLES[role].get("slug") or role
     with collar._COLLAR_LOCK:
         start_prompt, start_meta = brief_with_provenance(
             hub, pid, role, viewer=None, provider=prov, viewer_verified=False,
         )
         made = hub.create_agent({"provider": PROVIDERS[prov]["cli"], "project": pid, "title": seat_title(role, model),
-                                 "id": f"{pid}-{role}", "model": model, "account": acct, "permission_mode": "auto",
+                                 "id": f"{pid}-{slug}", "model": model, "account": acct, "permission_mode": "auto",
                                  "prompt": start_prompt, "brief_meta": start_meta, "from": by,
                                  "idem": f"node-start:{pid}:{role}:{stamp}"})
     set_seat(hub, pid, role, {"agent": made["id"]})
+    if role == "lead":
+        hub.s.upsert_project({"id": pid, "lead": made["id"]})
     return {"project": pid, "role": role, "agent": made["id"], "action": "started", "provider": prov, "model": model,
             "account": acct, "moved": prov != seat["provider"]}
 
 
+def provision_defaults(hub, pid, by="owner"):
+    """Provision the 3 default unstarted agent rows for a project:
+      1. PM (Top Floor) · Neon   (<pid>-pm,       antigravity / gemini-4-neon-xhigh)
+      2. Fat Middle (Carbon)     (<pid>-middle,   antigravity / gemini-4-carbon-high)
+      3. Basement (Astra)        (<pid>-basement, codex       / gpt-6.3-astra)
+    Rows start idle with last_activity=None (0 processes, 0 tokens) and receive their brief on first contact."""
+    p = hub.s.project(pid)
+    if not p:
+        raise LookupError(pid)
+    st = seats(hub, pid)
+    created, skipped = [], []
+    use = accounts.usage()
+    for seat in st["seats"]:
+        role = seat["role"]
+        if seat["agent"]:
+            skipped.append({"role": role, "agent": seat["agent"], "reason": "already_seated"})
+            continue
+        prov, model, acct = place(hub, role, seat["provider"], seat["model"], use=use)
+        if not acct:
+            skipped.append({"role": role, "reason": f"no_account_for_{seat['provider']}"})
+            continue
+        slug = ROLES[role].get("slug") or role
+        aid = f"{pid}-{slug}"
+        if hub.s.agent(aid):
+            aid = f"{pid}-{slug}-{int(time.time()) % 10000}"
+        made = hub.create_agent({
+            "provider": PROVIDERS[prov]["cli"], "project": pid, "id": aid,
+            "title": seat_title(role, model), "model": model, "account": acct,
+            "permission_mode": "auto", "from": by,
+        })
+        hub.s.set_agent(made["id"], last_activity=None)  # unstarted: first message triggers brief_if_new()
+        set_seat(hub, pid, role, {"agent": made["id"]})
+        if role == "lead" and not p.get("lead"):
+            hub.s.upsert_project({"id": pid, "lead": made["id"]})
+            p = hub.s.project(pid)
+        created.append({"role": role, "agent": made["id"], "title": seat_title(role, model),
+                        "provider": prov, "model": model, "account": acct})
+    return {"project": pid, "created": created, "skipped": skipped, "seats": seats(hub, pid)["seats"]}
+
+
 def _model_word(model):
     m = (model or "").lower()
-    return next((w.capitalize() for w in ("fable", "mythos", "opus", "sonnet", "haiku", "astra", "terra", "luna", "sol", "argon", "carbon", "hydrogen", "neon",
+    return next((w.capitalize() for w in ("fable", "mythos", "opus", "sonnet", "haiku", "astra", "terra", "luna", "sol", "helium", "argon", "carbon", "hydrogen", "neon",
                                           "deepseek") if w in m), None)
 
 
 def standardize(hub, pid, by="owner"):
-    """Name a project's panels after their seats and models, and give it a Lead Opus if it has none.
-    Nothing here touches a conversation: only the display title changes (the agent's id, session,
-    queue, jobs and work items all hang off the id, which stays), each seat is pinned to the agent that holds it
-    so it no longer moves with recency, and a new Lead Opus is a row with no process and no message: it costs
-    nothing until someone opens it or writes to the project, and it is briefed then."""
+    """Name a project's panels after the 3-floor template (PM Top Floor / Fat Middle / Basement) and ensure all 3
+    default seats have unpinged rows ready (0 processes until opened or messaged)."""
     p = hub.s.project(pid)
     if not p:
         raise LookupError(pid)
-    out = {"project": pid, "renamed": [], "created": None, "note": None}
+    out = {"project": pid, "renamed": [], "created": None, "provisioned": [], "note": None}
     cur = hub.s.agent(p.get("lead")) if p.get("lead") else None
     if cur and _model_word(cur.get("model")) in ("Fable", "Mythos", "Astra"):
-        hub.s.upsert_project({"id": pid, "lead": ""})  # a Fable lead is the Architect; the Lead seat is Opus
+        hub.s.upsert_project({"id": pid, "lead": ""})  # Astra/Fable belongs in Basement; PM (Top Floor) is Neon
     st = seats(hub, pid)
     for seat in st["seats"]:
         if not seat["agent"]:
@@ -718,22 +821,23 @@ def standardize(hub, pid, by="owner"):
         set_seat(hub, pid, seat["role"], {"agent": a["id"]})
         if not word:
             continue
-        title = f"{ROLES[seat['role']]['title'].split()[0]} {word}"
+        title = seat_title(seat["role"], a.get("model"))
         if a["title"] != title:
             hub.s.set_agent(a["id"], title=title)
             hub.s.event(a["id"], "system", f"renamed from '{a['title']}' to '{title}' by {by}: it holds the {seat['role']} seat")
             out["renamed"].append({"agent": a["id"], "was": a["title"], "now": title, "seat": seat["role"]})
     lead = next(s for s in st["seats"] if s["role"] == "lead")
-    if not lead["agent"] and any(s["agent"] for s in st["seats"]) or (not lead["agent"] and st["extras"]):
+    if not lead["agent"] and (any(s["agent"] for s in st["seats"]) or st["extras"]):
         prov, model, acct = place(hub, "lead", lead["provider"], lead["model"])
         if not acct:
-            out["note"] = "no account has room for a Lead Opus right now"
+            out["note"] = "no account has room for PM (Top Floor) right now"
         else:
-            made = hub.create_agent({"provider": PROVIDERS[prov]["cli"], "project": pid, "id": f"{pid}-lead",
-                                     "title": f"Lead {_model_word(model) or 'Opus'}", "model": model, "account": acct,
+            made = hub.create_agent({"provider": PROVIDERS[prov]["cli"], "project": pid, "id": f"{pid}-pm",
+                                     "title": seat_title("lead", model), "model": model, "account": acct,
                                      "permission_mode": "auto", "from": by})
             hub.s.set_agent(made["id"], last_activity=None)  # never used: its first contact brings the brief
             set_seat(hub, pid, "lead", {"agent": made["id"]})
+            hub.s.upsert_project({"id": pid, "lead": made["id"]})
             out["created"] = {"agent": made["id"], "provider": prov, "model": model, "account": acct}
     return out
 
@@ -761,7 +865,7 @@ def brief_if_new(hub, agent, by="owner"):
 
 
 def fold(hub, pid, by="owner"):
-    """Bring a project back to its seats without losing anything (extra panels came from mixing
+    """Bring a project back to its seats without losing anything (owner, 2026-11-10: extra panels came from mixing
     orchestration, tasking and janitorial work). Every agent outside the seats that is not in the middle of a turn
     is retired: its conversation is queued for an outline in the project's memory (so the wiki carries it), its
     open work items pass to the lead, and its transcript stays on disk (`sb sessions`, `sb resume`). Its jobs keep

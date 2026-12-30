@@ -15,6 +15,7 @@ Single source of truth imported across:
 Fail-closed: when the `provider_ban` setting is absent or unreadable, `DEFAULT_BANNED = ("claude",)` applies.
 Policy mutation (`POST /api/provider-ban`) is strictly owner-only (`_OWNER_ONLY_NEVER_AGENT` in `barrier.py`).
 """
+import fnmatch
 import json
 import os
 import re
@@ -23,9 +24,10 @@ import time
 
 SETTING_KEY = "provider_ban"
 DEFAULT_BANNED = ("claude",)
+DEFAULT_BANNED_MODELS = ("gemini-3.8*",)
 DEFAULT_REASON = (
-    "Categorical network-wide ban on Anthropic/Claude across all Switchboard projects "
-    "(MITNC-1.0 / Axiom-0; antigravity, codex, gemini, hermes, and local open weights unaffected)"
+    "Categorical network-wide ban on Anthropic/Claude across all Switchboard projects (MITNC-1.0 / Axiom-0; "
+    "antigravity, codex, gemini, hermes, and local open weights unaffected); gemini-3.8* hard-blocked"
 )
 PROVIDER_ALIASES = {
     "anthropic": "claude",
@@ -39,6 +41,12 @@ KNOWN_PROVIDERS = ("claude", "codex", "antigravity", "hermes", "atlas-ingine", "
 _CLAUDE_MODEL_RX = re.compile(
     r"(?:^|[/:\s])(?:claude(?:[-_.\s].*)?|anthropic[/:\s].*|"
     r"(?:claude[-_.]?)?(?:opus|sonnet|haiku|fable)(?:[-_.0-9].*)?)$",
+    re.I,
+)
+_GEMINI_38_RX = re.compile(r"(?:^|[/:\s])gemini[-_.\s]*3\.8(?:[-_.\s].*)?$", re.I)
+_AGY_38_EXEC_RX = re.compile(
+    r"^(?:(?:sudo|timeout\s+\S+|nohup|exec|nice(?:\s+-n\s+\S+)?|stdbuf\s+\S+)\s+)*"
+    r"(?:/[^\s'\"]+/)?(?:agy|antigravity)(?=\s).*(?:--model|-m)[\s=]+['\"]?gemini[-_.]?3\.8",
     re.I,
 )
 
@@ -72,6 +80,7 @@ _NETWORK_CLIENT_RX = re.compile(
 
 DEFAULTS = {
     "banned": list(DEFAULT_BANNED),
+    "banned_models": list(DEFAULT_BANNED_MODELS),
     "block_shell_cli": True,
     "block_api_host": True,
     "reason": DEFAULT_REASON,
@@ -95,6 +104,7 @@ def normalize_provider(name):
 def _normalize_policy(raw):
     cfg = {
         "banned": list(DEFAULT_BANNED),
+        "banned_models": list(DEFAULT_BANNED_MODELS),
         "block_shell_cli": True,
         "block_api_host": True,
         "reason": DEFAULT_REASON,
@@ -107,6 +117,13 @@ def _normalize_policy(raw):
                 if np and np not in seen:
                     seen.append(np)
             cfg["banned"] = sorted(seen)
+        if "banned_models" in raw and isinstance(raw["banned_models"], (list, tuple, set)):
+            seen_m = []
+            for m in raw["banned_models"]:
+                nm = str(m or "").strip().lower()
+                if nm and nm not in seen_m:
+                    seen_m.append(nm)
+            cfg["banned_models"] = sorted(seen_m)
         if "block_shell_cli" in raw:
             cfg["block_shell_cli"] = bool(raw["block_shell_cli"])
         if "block_api_host" in raw:
@@ -179,6 +196,22 @@ def set_policy(hub_or_store, patch, *, actor="owner"):
                 else:
                     banned.discard(nv)
     cur["banned"] = sorted(banned)
+    bm = set(cur.get("banned_models") or ())
+    if "banned_models" in patch and isinstance(patch["banned_models"], (list, tuple, set)):
+        bm = {str(x).strip().lower() for x in patch["banned_models"] if str(x or "").strip()}
+    for key, op in (("ban_model", "add"), ("unban_model", "rm")):
+        vals = patch.get(key)
+        if vals:
+            items = vals if isinstance(vals, (list, tuple, set)) else [vals]
+            for v in items:
+                nv = str(v or "").strip().lower()
+                if not nv:
+                    continue
+                if op == "add":
+                    bm.add(nv)
+                else:
+                    bm.discard(nv)
+    cur["banned_models"] = sorted(bm)
     for k in ("block_shell_cli", "block_api_host"):
         if k in patch and patch[k] is not None:
             cur[k] = bool(patch[k])
@@ -207,15 +240,31 @@ def is_banned(provider, hub_or_store=None, *, state_dir=None):
     return np in banned_providers(hub_or_store, state_dir=state_dir)
 
 
+def banned_models(hub_or_store=None, *, state_dir=None):
+    """Return frozenset of currently banned lowercase model patterns."""
+    return frozenset(get_policy(hub_or_store, state_dir=state_dir).get("banned_models") or ())
+
+
+def _is_explicitly_banned_model(model, hub_or_store=None, *, state_dir=None):
+    m = str(model or "").strip()
+    if not m:
+        return False
+    low = m.lower()
+    pats = banned_models(hub_or_store, state_dir=state_dir)
+    if "gemini-3.8*" in pats and _GEMINI_38_RX.search(m):
+        return True
+    return any(fnmatch.fnmatchcase(low, pat) for pat in pats)
+
+
 def is_banned_model(model, hub_or_store=None, *, state_dir=None):
-    """True iff `model` names a model belonging to a currently banned provider."""
+    """True iff `model` names a model belonging to a banned provider or an explicitly banned model pattern."""
     m = str(model or "").strip()
     if not m:
         return False
     banned = banned_providers(hub_or_store, state_dir=state_dir)
     if "claude" in banned and _CLAUDE_MODEL_RX.search(m):
         return True
-    return False
+    return _is_explicitly_banned_model(m, hub_or_store, state_dir=state_dir)
 
 
 def ban_message(provider, *, action="operation", model=None):
@@ -224,22 +273,35 @@ def ban_message(provider, *, action="operation", model=None):
     detail = f" (model={model!r})" if model else ""
     return (
         f"PROVIDER_BANNED: provider {np!r}{detail} is categorically hard-blocked network-wide across all "
-        f"Switchboard projects (MITNC-1.0 / owner provider-ban policy; antigravity, codex, gemini, hermes, "
-        f"and local open weights unaffected). Refused: {action}."
+        f"Switchboard projects (direct owner directive 2026-12-19; antigravity, codex, and local open weights "
+        f"unaffected). Refused: {action}."
+    )
+
+
+def banned_model_message(model, *, action="operation"):
+    """Canonical error string raised whenever a hard-blocked model (e.g. gemini-3.8*) is requested."""
+    return (
+        f"MODEL_BANNED: model {model!r} is categorically hard-blocked network-wide across all Switchboard "
+        f"projects (direct owner directive 2026-12-19: never use gemini-3.8*; use gemini-helium-* for cheap "
+        f"tasks or gemini-4-neon-xhigh for heavy audits). Refused: {action}."
     )
 
 
 def check_provider(provider, hub_or_store=None, *, model=None, models=None, action="operation"):
-    """Fail closed with PermissionError if `provider`, `model`, or `models` references a banned provider."""
+    """Fail closed with PermissionError if `provider`, `model`, or `models` references a banned provider or model."""
     if provider and is_banned(provider, hub_or_store):
         raise PermissionError(ban_message(provider, action=action, model=model))
     if model and is_banned_model(model, hub_or_store):
+        if _is_explicitly_banned_model(model, hub_or_store):
+            raise PermissionError(banned_model_message(model, action=action))
         raise PermissionError(ban_message("claude", action=action, model=model))
     if isinstance(models, dict):
         for k, v in models.items():
             if is_banned(k, hub_or_store):
                 raise PermissionError(ban_message(k, action=action, model=v))
             if v and is_banned_model(v, hub_or_store):
+                if _is_explicitly_banned_model(v, hub_or_store):
+                    raise PermissionError(banned_model_message(v, action=action))
                 raise PermissionError(ban_message(k or "claude", action=action, model=v))
 
 
@@ -371,11 +433,15 @@ def check_tool(tool_name, args, *, cwd="", agent_id=None, state_dir=None):
     if not isinstance(cmd, str) or not cmd.strip():
         return None
     low = cmd.lower()
-    if "claude" not in low and "anthropic" not in low:
+    has_claude = ("claude" in low) or ("anthropic" in low)
+    has_38 = "3.8" in low and ("agy" in low or "antigravity" in low)
+    if not has_claude and not has_38:
         return None
 
     pol = get_policy(state_dir=state_dir)
-    if "claude" not in set(pol["banned"]):
+    claude_banned = "claude" in set(pol["banned"])
+    g38_banned = "gemini-3.8*" in set(pol.get("banned_models") or ())
+    if not ((has_claude and claude_banned) or (has_38 and g38_banned)):
         return None
 
     for seg in _split_shell_segments(cmd):
@@ -384,7 +450,7 @@ def check_tool(tool_name, args, *, cwd="", agent_id=None, state_dir=None):
             continue
         if _SAFE_NON_EXEC_WRAPPER_RX.match(clean):
             continue
-        if pol.get("block_shell_cli", True) and _CLAUDE_EXEC_RX.match(clean):
+        if claude_banned and pol.get("block_shell_cli", True) and _CLAUDE_EXEC_RX.match(clean):
             reason = (
                 "BLOCKED BY SWITCHBOARD CATEGORICAL PROVIDER BAN: "
                 + ban_message("claude", action="direct shell CLI execution")
@@ -392,13 +458,21 @@ def check_tool(tool_name, args, *, cwd="", agent_id=None, state_dir=None):
             _log_block(aid, tname, reason, snippet=clean, state_dir=state_dir)
             return reason
         if (
-            pol.get("block_api_host", True)
+            claude_banned
+            and pol.get("block_api_host", True)
             and _ANTHROPIC_API_HOST_RX.search(clean)
             and _NETWORK_CLIENT_RX.search(clean)
         ):
             reason = (
                 "BLOCKED BY SWITCHBOARD CATEGORICAL PROVIDER BAN: "
                 + ban_message("claude", action="direct Anthropic API network call")
+            )
+            _log_block(aid, tname, reason, snippet=clean, state_dir=state_dir)
+            return reason
+        if g38_banned and pol.get("block_shell_cli", True) and _AGY_38_EXEC_RX.match(clean):
+            reason = (
+                "BLOCKED BY SWITCHBOARD MODEL BAN: "
+                + banned_model_message("gemini-3.8*", action="direct agy CLI execution")
             )
             _log_block(aid, tname, reason, snippet=clean, state_dir=state_dir)
             return reason

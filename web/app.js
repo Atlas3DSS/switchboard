@@ -5,6 +5,72 @@
 
 let winActive = !document.hidden && (typeof document.hasFocus !== 'function' || document.hasFocus());
 const LIVE_PANES = new Set();
+const NATIVE_VTE = Boolean(window.__SB_NATIVE_VTE) || new URLSearchParams(location.search).get('native_vte') === '1';
+
+/* Native GTK3 + Vte.Terminal bridge (active ONLY when hosted inside native-window/sb_window.py). */
+const NATIVE_BRIDGE = (() => {
+  const slots = new Map();
+  let focusSlot = null, selectOpen = false, rafId = 0, lastSig = '', viewFocusFn = null;
+  function isOccluded() {
+    if (selectOpen || document.querySelector('dialog[open]')) return true;
+    const inbox = document.getElementById('inbox-card');
+    if (inbox && !inbox.hidden) return true;
+    const omni = document.getElementById('omni-shell');
+    if (omni && !omni.hidden) return true;
+    if (document.querySelector('.tmenu:not([hidden])') || document.querySelector('#owner-auth-bar:not([hidden])')) return true;
+    return false;
+  }
+  function post(payload) {
+    if (NATIVE_VTE && typeof window.__sbNativePost === 'function') window.__sbNativePost(payload);
+  }
+  function flush(force = false) {
+    rafId = 0;
+    if (!NATIVE_VTE) return;
+    const payload = {
+      type: 'layout', occluded: isOccluded(), focus_slot: focusSlot,
+      vw: document.documentElement.clientWidth || window.innerWidth || 0,
+      vh: document.documentElement.clientHeight || window.innerHeight || 0,
+      slots: [...slots.values()].map((rec) => rec.describe()),
+    };
+    const sig = JSON.stringify(payload);
+    if (!force && sig === lastSig) return;
+    lastSig = sig;
+    post(payload);
+  }
+  function sync(force = false) {
+    if (!NATIVE_VTE) return;
+    if (force) { if (rafId) { cancelAnimationFrame(rafId); rafId = 0; } flush(true); return; }
+    if (!rafId) rafId = requestAnimationFrame(() => flush(false));
+  }
+  if (NATIVE_VTE) {
+    window.addEventListener('resize', () => sync(false));
+    window.addEventListener('scroll', () => sync(false), true);
+    document.addEventListener('mousedown', (e) => { if (e.target && e.target.tagName === 'SELECT') { selectOpen = true; sync(true); } }, true);
+    document.addEventListener('change', (e) => { if (e.target && e.target.tagName === 'SELECT' && selectOpen) { selectOpen = false; sync(true); } }, true);
+    document.addEventListener('blur', (e) => { if (e.target && e.target.tagName === 'SELECT' && selectOpen) { selectOpen = false; sync(true); } }, true);
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && selectOpen) { selectOpen = false; sync(true); } }, true);
+    const mo = new MutationObserver(() => sync(false));
+    const startMo = () => { if (document.body) mo.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['open', 'hidden', 'class', 'style'] }); };
+    if (document.body) startMo(); else document.addEventListener('DOMContentLoaded', startMo, { once: true });
+    window.__sbNativeSync = () => sync(true);
+    window.__sbNativePaneState = (slot, aid, state, detail) => { const rec = slots.get(Number(slot)); if (rec && rec.onState) rec.onState(aid, state, detail); };
+    window.__sbNativePaneFocused = (slot) => { focusSlot = Number(slot); if (viewFocusFn) viewFocusFn(Number(slot)); };
+  }
+  return {
+    register(idx, rec) { slots.set(idx, rec); sync(false); },
+    unregister(idx) { slots.delete(idx); sync(true); },
+    setFocus(idx, pushFocus = false) {
+      focusSlot = idx;
+      const ae = document.activeElement;
+      const inWebInput = ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT' || ae.isContentEditable);
+      if (pushFocus && NATIVE_VTE && !isOccluded() && !inWebInput) post({ type: 'focus', slot: idx });
+      else sync(false);
+    },
+    setViewFocusCallback(fn) { viewFocusFn = fn; },
+    redraw(idx) { post({ type: 'redraw', slot: idx }); },
+    sync,
+  };
+})();
 function setWinActive(on) {
   const next = Boolean(on) && !document.hidden;
   if (next === winActive) return;
@@ -942,15 +1008,21 @@ function projectCard(p0) {
   const addBtn = h('button', { class: 'btn ghost small', type: 'button' });  // folds the agents outside the seats
   const nodeBox = h('div', { class: 'pc-nodes' });
   const seatBtn = {};
-  for (const [role, short] of [['lead', 'Lead'], ['architect', 'Architect'], ['tasker', 'Tasker'], ['janitor', 'Janitor']]) {
+  for (const [role, short] of [['lead', 'PM (Neon)'], ['middle', 'Fat Middle (Carbon)'], ['basement', 'Basement (Astra)']]) {
     const b = h('button', { class: 'pc-node', type: 'button' });
+    let armTimer = null;
     b.addEventListener('click', async (e) => {
       e.stopPropagation();
       const n = b._seat; if (!n) return;
       if (n.state === 'live') { location.hash = `#/p/${enc(pid)}/${enc(n.agent)}`; return; }
-      const what = n.agent ? `${n.agent} has been idle ${n.idle_hours ?? '?'} h. Clear its conversation and brief it as ${short}?`
-        : `Start a clean ${short} on ${n.provider} ${n.model}?`;
-      if (!confirm(what)) return;
+      if (!b._armed) {
+        b._armed = true;
+        setText(b, n.agent ? `Click to rebrief ${short}` : `Click to start ${short}`);
+        clearTimeout(armTimer);
+        armTimer = setTimeout(() => { b._armed = false; if (b._seat) setText(b, `${short}: ${b._seat.agent || 'empty'}`); }, 4500);
+        return;
+      }
+      clearTimeout(armTimer); b._armed = false;
       try { const r = await api('POST', `/projects/${enc(pid)}/nodes/${role}/pickup`, {}); toast(`${short}: ${r.action} ${r.agent}`); tick(); location.hash = `#/p/${enc(pid)}/${enc(r.agent)}`; }
       catch (err) { toast(err.message, 'err'); }
     });
@@ -1610,12 +1682,9 @@ function agentPicker(pid) {
   };
 }
 
-const PANE_DRAFTS = new Map();  // agentId -> unsent text in the pane composer bar
-
 function makePane(idx, pid, view) {
   let id = null;
   let cur = null;
-  let composeOpen = lsGet('sb.compose') !== '0';
   const dot = stateDot();
   const picker = agentPicker(pid);
   const st = h('span', { class: 'pn-state' });
@@ -1628,7 +1697,6 @@ function makePane(idx, pid, view) {
   memBtn.onclick = () => { const a = id && S.agents.get(id); if (a) openMemFiles(a.project, id); };
   const rewBtn = h('button', { class: 'pbtn', type: 'button', text: 'Transcript', title: 'Rewind this agent to the moment before one of its messages, or edit any entry of its transcript', hidden: true });
   rewBtn.onclick = () => { if (id) openRewind(id); };
-  const compBtn = h('button', { class: 'pbtn', type: 'button', text: 'Input', title: 'Show or hide the editable input bar (Select, Copy, Cut, Paste, Delete before Enter)', hidden: true });
   const rdrBtn = h('button', { class: 'pbtn', type: 'button', text: '↻', title: 'Force-redraw this terminal (clears display glitches without interrupting the agent)', hidden: true });
   rdrBtn.onclick = () => redrawPane();
   const blindBtn = h('button', { class: 'pbtn blind-btn', type: 'button', text: 'Blind', title: 'Blind Curtain: mask all PTY & transcript text and show only owner-required interactive prompts', hidden: true });
@@ -1646,7 +1714,7 @@ function makePane(idx, pid, view) {
   const mks = markSet(true);
   const renBtn = h('button', { class: 'pbtn rn-btn', type: 'button', text: '✎', title: 'Rename this panel (no relaunch; the id other agents write to stays the same)', hidden: true });
   renBtn.onclick = () => renameInline(picker.el, cur);
-  const hdr = h('div', { class: 'pn-h' }, num, dot, picker.el, renBtn, mks.el, st, conn, queueBtn, note, h('span', { class: 'spacer' }), meta, blindBtn, attLbl, ctxBtn, memBtn, rewBtn, compBtn, rdrBtn);
+  const hdr = h('div', { class: 'pn-h' }, num, dot, picker.el, renBtn, mks.el, st, conn, queueBtn, note, h('span', { class: 'spacer' }), meta, blindBtn, attLbl, ctxBtn, memBtn, rewBtn, rdrBtn);
   const rcHead = h('span', { class: 'rc-head' });
   const rcBody = h('div', { class: 'rc-body', hidden: true });
   const rcMore = h('button', { class: 'pbtn', type: 'button', text: 'Details' });
@@ -1702,20 +1770,14 @@ function makePane(idx, pid, view) {
     h('div', { class: 'bc-card' },
       h('div', { class: 'bc-badge', text: 'BLIND CURTAIN · ACTION-ONLY' }),
       bcStatus, bcPrompt, bcActions, bcUnmask));
-  const compIn = h('textarea', {
-    class: 'pn-in', rows: '1', spellcheck: 'true',
-    'aria-label': 'Compose message for terminal',
-    placeholder: 'Type or paste here (Select · Copy · Cut · Delete · Shift+Enter newline · Enter sends)',
-  });
-  const compSend = h('button', { class: 'pbtn primary pn-send', type: 'button', text: 'Send', title: 'Send to terminal (Enter)' });
-  const compBar = h('div', { class: 'pn-comp', hidden: true }, compIn, compSend);
-  const el = h('section', { class: 'pane', hidden: true }, hdr, recap, h('div', { class: 'termwrap' }, box, omniBox, overlay, blindCurtain), compBar);
+  const el = h('section', { class: 'pane', hidden: true }, hdr, recap, h('div', { class: 'termwrap' }, box, omniBox, overlay, blindCurtain));
   el.addEventListener('mousedown', () => view.setFocus(idx));
   el.addEventListener('focusin', () => view.setFocus(idx));
   picker.el.addEventListener('change', () => { if (picker.el.value) view.pick(idx, picker.el.value); });
 
   let term = null, fit = null, ws = null, omniPane = null, visible = false, halted = false, retry = 0, retryTimer = null, refused = 0;
   let ro = null, fitTimer = null, ovKind = null, lastSize = '', killed = false, unmaskPending = false, bcSig = '';
+  let hasConnectedOnce = false, pendingInput = [], pendingBytes = 0;
   const isOmniAgent = (a) => !!(a && (a.provider === 'atlas-ingine' || a.mode === 'omni'));
   const urlBlind = () => {
     const q = new URLSearchParams(location.search).get('blind');
@@ -1837,13 +1899,23 @@ function makePane(idx, pid, view) {
     return true;
   }
 
-  function sendJ(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
+  function sendJ(o) {
+    if (ws && ws.readyState === 1) { ws.send(JSON.stringify(o)); return; }
+    if (o && o.t === 'i' && typeof o.d === 'string' && pendingBytes < 65536) { pendingInput.push(o.d); pendingBytes += o.d.length; }
+  }
+  function flushPendingInput() {
+    if (!ws || ws.readyState !== 1 || !pendingInput.length) return;
+    const batch = pendingInput.splice(0, pendingInput.length);
+    pendingBytes = 0;
+    for (const d of batch) ws.send(JSON.stringify({ t: 'i', d }));
+  }
   function sendSize(force) {
     if (!term) return;
     const s = term.cols + 'x' + term.rows;
     if (force || s !== lastSize) { lastSize = s; sendJ({ t: 'r', cols: term.cols, rows: term.rows }); }
   }
   function fitNow(force) {
+    if (NATIVE_VTE) { NATIVE_BRIDGE.sync(Boolean(force)); return; }
     if (!term || !visible || box.clientWidth < 20 || box.clientHeight < 20) return;
     try { fit.fit(); } catch (e) { /* not measurable yet */ }
     sendSize(force);
@@ -1852,8 +1924,9 @@ function makePane(idx, pid, view) {
     }
   }
   function redrawPane() {
-    if (!term || !id || isOmniAgent(cur)) return;
-    term.reset();
+    if (!id || isOmniAgent(cur)) return;
+    if (NATIVE_VTE) { NATIVE_BRIDGE.redraw(idx); return; }
+    if (!term) return;
     fitNow(true);
     sendJ({ t: 'redraw', cols: term.cols, rows: term.rows });
     term.focus();
@@ -1864,122 +1937,27 @@ function makePane(idx, pid, view) {
     ovKind = kind; setText(ovMsg, msg); setText(ovBtn, btnText || ''); ovBtn.hidden = !btnText;
     ovBtn.onclick = async () => { ovBtn.disabled = true; try { await fn(); } catch (e) { toast(e.message, 'err'); } finally { ovBtn.disabled = false; } };
     overlay.hidden = false;
+    if (NATIVE_VTE) NATIVE_BRIDGE.sync(true);
   }
-  function hideOverlay() { ovKind = null; overlay.hidden = true; }
+  function hideOverlay() { ovKind = null; overlay.hidden = true; if (NATIVE_VTE) NATIVE_BRIDGE.sync(true); }
   async function startAndConnect() { await api('POST', `/agents/${enc(id)}/start`, {}); reconnect(); tick(); }
   function setConn(s) { setText(conn, s); setCls(conn, 'pn-conn ' + s.replace(/\W.*/, '')); }
-
-  let compHeight = 0;
-  function fitCompose() {
-    if (compBar.hidden) return;
-    compIn.style.height = 'auto';
-    const next = Math.min(180, Math.max(30, compIn.scrollHeight));
-    compIn.style.height = next + 'px';
-    if (next !== compHeight) { compHeight = next; scheduleFit(); }
-  }
-  function syncCompose() {
-    const canShow = Boolean(id && !isBlind() && !isOmniAgent(cur));
-    compBtn.hidden = !canShow;
-    setAttr(compBtn, 'aria-pressed', composeOpen ? 'true' : 'false');
-    const shouldHide = !(canShow && composeOpen);
-    if (compBar.hidden !== shouldHide) {
-      compBar.hidden = shouldHide;
-      compHeight = 0;
-      if (!shouldHide) fitCompose();
-      scheduleFit();
-    }
-  }
-  compBtn.onclick = () => {
-    composeOpen = !composeOpen;
-    lsSet('sb.compose', composeOpen ? '1' : '0');
-    syncCompose();
-    if (composeOpen && !compBar.hidden) compIn.focus();
-    else if (term) term.focus();
-  };
 
   function bracketedPasteReady() {
     return Boolean((term && term.modes && term.modes.bracketedPasteMode) ||
       (cur && AGENT_CLIS.includes(cur.provider) && !isOmniAgent(cur)));
   }
   function sanitizePaste(raw) {
-    // Strip embedded CSI 200~/201~ so clipboard content can never break out of bracketed paste and submit early.
     return String(raw || '').replace(/\x1b\[20[01]~/g, '').replace(/\r\n?/g, '\n');
   }
   function pasteText(raw) {
     const clean = sanitizePaste(raw);
     if (!clean) return;
-    if (bracketedPasteReady()) {
-      sendJ({ t: 'i', d: '\x1b[200~' + clean + '\x1b[201~' });
-      return;
-    }
-    // Program has bracketed paste off: never emit bare CR/LF from a paste so returns cannot force-send.
+    if (bracketedPasteReady()) { sendJ({ t: 'i', d: '\x1b[200~' + clean + '\x1b[201~' }); return; }
     let safe = clean.replace(/\n+$/, '');
-    if (safe.includes('\n')) {
-      safe = safe.replace(/\n+/g, ' ');
-      toast('Newlines flattened (bracketed paste off) — press Enter to send');
-    }
+    if (safe.includes('\n')) { safe = safe.replace(/\n+/g, ' '); toast('Newlines flattened (bracketed paste off) — press Enter to send'); }
     if (safe) sendJ({ t: 'i', d: safe });
   }
-  function sendComposer() {
-    const raw = compIn.value;
-    if (!raw || !raw.trim()) return;
-    if (!ws || ws.readyState !== 1) { toast('Terminal is not connected', 'err'); return; }
-    const clean = sanitizePaste(raw);
-    const targetSock = ws;
-    const targetId = id;
-    compIn.value = '';
-    if (id) PANE_DRAFTS.delete(id);
-    fitCompose();
-    if (bracketedPasteReady()) {
-      sendJ({ t: 'i', d: '\x1b[200~' + clean + '\x1b[201~' });
-      const settleMs = (clean.includes('\n') || clean.length > 200) ? 250 : 80;
-      setTimeout(() => {
-        if (ws === targetSock && id === targetId && ws && ws.readyState === 1) sendJ({ t: 'i', d: '\r' });
-      }, settleMs);
-    } else {
-      sendJ({ t: 'i', d: clean.replace(/\n/g, '\r') + '\r' });
-    }
-    compIn.focus();
-  }
-  function copyToCompose(text) {
-    if (!text) return;
-    if (!composeOpen) { composeOpen = true; lsSet('sb.compose', '1'); syncCompose(); }
-    if (compBar.hidden) return;
-    insertAtCursor(compIn, text);
-    if (id) PANE_DRAFTS.set(id, compIn.value);
-    fitCompose();
-  }
-  compIn.addEventListener('input', () => {
-    if (id) { if (compIn.value) PANE_DRAFTS.set(id, compIn.value); else PANE_DRAFTS.delete(id); }
-    fitCompose();
-  });
-  compIn.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.altKey && !e.metaKey && !e.isComposing) {
-      e.preventDefault();
-      sendComposer();
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      compIn.blur();
-      if (term) term.focus();
-    }
-  });
-  compIn.addEventListener('paste', (e) => {
-    const items = e.clipboardData ? [...e.clipboardData.items] : [];
-    const img = items.find((it) => it.kind === 'file' && /^image\//.test(it.type));
-    if (!img) return;  // text pastes natively into textarea without sending
-    e.preventDefault();
-    const file = img.getAsFile();
-    if (!file) return;
-    if (file.size > 20 * 1024 * 1024) { toast('Image is over 20 MB', 'err'); return; }
-    api('POST', '/uploads', undefined, file).then((r) => {
-      if (!r || !r.path) throw new Error('upload returned no path');
-      insertAtCursor(compIn, r.path);
-      if (id) PANE_DRAFTS.set(id, compIn.value);
-      fitCompose();
-    }).catch((err) => toast('Image paste failed: ' + err.message, 'err'));
-  });
-  compIn.addEventListener('contextmenu', (e) => { e.preventDefault(); inputMenu(e.clientX, e.clientY, compIn); });
-  compSend.onclick = sendComposer;
 
   function onPaste(e) {
     const items = e.clipboardData ? [...e.clipboardData.items] : [];
@@ -2010,6 +1988,10 @@ function makePane(idx, pid, view) {
   }
 
   function ensureTerm() {
+    if (NATIVE_VTE) {
+      if (!ro) { ro = new ResizeObserver(() => NATIVE_BRIDGE.sync(false)); ro.observe(box); }
+      return;
+    }
     if (term) return;
     term = new Terminal({
       fontFamily: '"JetBrains Mono", "DejaVu Sans Mono", monospace', fontSize: 13, lineHeight: 1.0,
@@ -2059,7 +2041,7 @@ function makePane(idx, pid, view) {
       return true;
     });
     box.addEventListener('paste', onPaste, true);
-    box.addEventListener('contextmenu', (e) => { e.preventDefault(); termMenu(e.clientX, e.clientY, term, redrawPane, pasteText, copyToCompose); });
+    box.addEventListener('contextmenu', (e) => { e.preventDefault(); termMenu(e.clientX, e.clientY, term, redrawPane, pasteText); });
     ro = new ResizeObserver(scheduleFit);
     ro.observe(box);
     if (id) window.__sbTerms[id] = term;
@@ -2094,6 +2076,14 @@ function makePane(idx, pid, view) {
   };
 
   function connect() {
+    if (NATIVE_VTE) {
+      if (!visible || killed || !id || isBlind()) { NATIVE_BRIDGE.sync(false); return; }
+      if (ovKind === 'offline' || ovKind === 'empty') hideOverlay();
+      if (cur && !cur.running && cur.held) showOverlay('stopped', 'You stopped this CLI. It stays stopped until you start it (or a message arrives for it).', 'Start', startAndConnect);
+      else setConn('direct');
+      NATIVE_BRIDGE.sync(true);
+      return;
+    }
     clearTimeout(retryTimer);
     clearRx();
     if (!visible || ws || killed || !id || isBlind()) return;
@@ -2109,9 +2099,10 @@ function makePane(idx, pid, view) {
     sock.onopen = () => {
       if (sock !== ws) return;
       opened = true; retry = 0; refused = 0; setConn('live');
-      term.reset();                       // the hub replays scrollback on every open
-      term._sbReplay = true;              // until the status line that follows the replay (OSC 52 handler)
+      if (!hasConnectedOnce) { term.reset(); hasConnectedOnce = true; }
+      term._sbReplay = true;
       fitNow(true);
+      flushPendingInput();
       if (!winActive) sendJ({ t: 'vis', active: false });
     };
     sock.onmessage = (ev) => {
@@ -2159,8 +2150,28 @@ function makePane(idx, pid, view) {
     LIVE_PANES.delete(liveHandle);
     if (ws) { const s = ws; ws = null; try { s.close(); } catch (e) { /* ignore */ } }
     halted = false; retry = 0; refused = 0; setConn('');
+    if (NATIVE_VTE) NATIVE_BRIDGE.sync(false);
   }
   function reconnect() { disconnect(); hideOverlay(); connect(); }
+
+  if (NATIVE_VTE) {
+    NATIVE_BRIDGE.register(idx, {
+      describe() {
+        const r = box.getBoundingClientRect();
+        const bl = isBlind(), omni = isOmniAgent(cur);
+        const showNative = Boolean(visible && !killed && id && !bl && !omni && overlay.hidden && r.width >= 20 && r.height >= 20);
+        return { slot: idx, agent_id: (visible && !killed && !bl && !omni) ? id : null, visible: showNative, blind: bl, omni, autostart: Boolean(showNative && cur && !cur.running && !cur.held), rect: { x: r.left, y: r.top, w: r.width, h: r.height } };
+      },
+      onState(aid, state, detail) {
+        if (aid && aid !== id) return;
+        if (state === 'live') { if (ovKind === 'stopped' || ovKind === 'exit' || ovKind === 'offline') hideOverlay(); setConn('direct'); }
+        else if (state === 'waiting_pty') setConn(cur && cur.held ? 'stopped' : 'starting…');
+        else if (state === 'reconnecting') setConn('reconnecting…');
+        else if (state === 'exited') { setConn('exited'); showOverlay('exit', `The CLI exited${detail ? ' (code ' + detail + ')' : ''}.`, 'Start', startAndConnect); }
+        else if (state === 'empty') setConn('');
+      },
+    });
+  }
 
   function onStatus(m) {
     if (m.t === 'resync') {
@@ -2210,7 +2221,6 @@ function makePane(idx, pid, view) {
     setText(note, bits.join(' · ')); setAttr(note, 'title', bits.join('\n'));
     paintRecap(id && !bl ? a.recap : null);
     syncBlindCurtain();
-    syncCompose();
     setText(meta, !id ? '' : [a.account, a.model ? a.model.replace(/^claude-/, '') : '', a.project !== pid && a.project ? projName(a.project) : ''].filter(Boolean).join(' · '));
   }
 
@@ -2221,21 +2231,18 @@ function makePane(idx, pid, view) {
     setAgent(newId) {
       newId = newId || null;
       if (newId === id) return;
-      if (id) {
-        if (compIn.value) PANE_DRAFTS.set(id, compIn.value); else PANE_DRAFTS.delete(id);
-      }
       disconnect(); teardownOmni(); hideOverlay();
       if (id && window.__sbTerms[id] === term) delete window.__sbTerms[id];
       id = newId;
+      hasConnectedOnce = false; pendingInput = []; pendingBytes = 0;
       cur = id ? (S.agents.get(id) || { id, state: 'stopped' }) : null;
-      compIn.value = id ? (PANE_DRAFTS.get(id) || '') : '';
       if (term) { term.reset(); if (id && !isOmniAgent(cur)) window.__sbTerms[id] = term; }
       picker.fill(id); paintState();
-      fitCompose();
       if (!id) showOverlay('empty', 'Pick an agent for this pane.', '', null);
       if (visible && !isBlind()) {
         if (!mountOmniIfNeeded()) { ensureTerm(); connect(); }
       }
+      if (NATIVE_VTE) NATIVE_BRIDGE.sync(true);
     },
     update() {
       const wasBlind = isBlind();
@@ -2252,35 +2259,30 @@ function makePane(idx, pid, view) {
         }
       }
       picker.fill(id); paintState();
+      if (NATIVE_VTE) NATIVE_BRIDGE.sync(false);
     },
     show() {
       el.hidden = false;
       const was = visible;
       visible = true;
-      if (isBlind()) {
-        syncBlindCurtain();
-        return;
-      }
-      if (id && isOmniAgent(cur)) {
-        mountOmniIfNeeded();
-        return;
-      }
+      if (isBlind()) { syncBlindCurtain(); if (NATIVE_VTE) NATIVE_BRIDGE.sync(true); return; }
+      if (id && isOmniAgent(cur)) { mountOmniIfNeeded(); if (NATIVE_VTE) NATIVE_BRIDGE.sync(true); return; }
       ensureTerm();
       if (!was) { if (id) connect(); else showOverlay('empty', 'Pick an agent for this pane.', '', null); }
       requestAnimationFrame(() => {
-        fitCompose();
         fitNow(false);
         if (term && term.rows > 0) {
           try { term.refresh(0, term.rows - 1); } catch (e) { /* ignore */ }
         }
       });
     },
-    hide() { el.hidden = true; visible = false; disconnect(); teardownOmni(); },
-    focus() { if (omniPane) omniPane.focus(); else if (term) term.focus(); },
+    hide() { el.hidden = true; visible = false; disconnect(); teardownOmni(); if (NATIVE_VTE) NATIVE_BRIDGE.sync(true); },
+    focus() { if (omniPane) omniPane.focus(); else if (NATIVE_VTE) NATIVE_BRIDGE.setFocus(idx, true); else if (term) term.focus(); },
     setFocused(on) { el.classList.toggle('focus', on); },
     destroy() {
       killed = true; visible = false; disconnect(); teardownOmni(); clearTimeout(fitTimer);
       if (ro) ro.disconnect();
+      if (NATIVE_VTE) NATIVE_BRIDGE.unregister(idx);
       if (id && window.__sbTerms[id] === term) delete window.__sbTerms[id];
       if (term) { term.dispose(); term = null; }
     },
@@ -2585,6 +2587,8 @@ function projectView(pid, initialAgent) {
   const summonBtn = h('button', { class: 'pbtn', type: 'button', text: 'Summon', title: 'Side agent beside the focused agent: a much bigger /btw that leaves it undisturbed' });
   const shareBtn = h('button', { class: 'pbtn', type: 'button', text: 'Shared', title: "What this project's agents are doing, and their shared notes" });
   const queueBtn = h('button', { class: 'pbtn pq-hbtn', type: 'button', text: 'Queue', title: 'Canonical project queue (sb queue): deterministic queue agents write and fleet managers claim', onclick: () => openProjectQueue(pid) });
+  const leagueBtn = h('a', { class: 'pbtn', href: '#/league/' + enc(pid), text: 'League', title: 'First-class League: divisions, champions, Belnap states, advisories, rollbacks' });
+  const gymBtn = h('a', { class: 'pbtn', href: '#/gym/' + enc(pid), text: 'Gym', title: 'First-class Cantorians & Monkey Gym primitives' });
   const teamBtn = h('button', { class: 'pbtn', type: 'button', text: 'Team', title: 'Messages, notes and decisions between this project\'s agents and you, on a timeline', onclick: () => openTeam(pid) });
   const memFilesBtn = h('button', { class: 'pbtn', type: 'button', text: 'Memory', title: 'This project\'s running memory, its conversation outlines and transcripts, and every memory file its agents wrote: read and edit them', onclick: () => openMemFiles(pid, null) });
   const insBtn = h('a', { class: 'pbtn', href: '#/insights/' + enc(pid), text: 'Insights', title: 'Token use, cost, tools and activity for this project' });
@@ -2663,7 +2667,7 @@ function projectView(pid, initialAgent) {
   const side = h('aside', { class: 'side' }, shareSec, limSec, srcSec);
   const el = h('div', { class: 'pv' },
     h('div', { class: 'pv-head' }, h('a', { class: 'back', href: '#/', text: '← Projects', title: 'Back to all projects' }), pinBtn, name, goal,
-      h('span', { class: 'spacer' }), seg, addBtn, summonBtn, shellBtn, outRead, outWrite, queueBtn, teamBtn, insBtn, memFilesBtn, shareBtn, limBtn, srcBtn, killBtn),
+      h('span', { class: 'spacer' }), seg, addBtn, summonBtn, shellBtn, outRead, outWrite, queueBtn, leagueBtn, gymBtn, teamBtn, insBtn, memFilesBtn, shareBtn, limBtn, srcBtn, killBtn),
     form.el, summonForm,
     h('div', { class: 'pv-bar' }, tabsBox, h('span', { class: 'spacer' }), ctl.el),
     h('div', { class: 'pv-body' }, h('div', { class: 'stage-wrap' }, stage), side));
@@ -2886,30 +2890,41 @@ function projectView(pid, initialAgent) {
   return v;
 }
 
-/* ---------- restart the hub (owner only: agents never restart it on their own) ---------- */
-let restarting = false, pageStartedAt = null, pageOutdated = false;
+/* ---------- restart the hub (owner only; inline 2-click confirm, zero page reload/flash!) ---------- */
+let restarting = false, pageStartedAt = null, pageOutdated = false, restartArmTimer = null, restartArmed = false;
 async function restartHub() {
   if (restarting) return;
-  if (!confirm('Restart the Switchboard hub now? Agent terminals keep running; this page reloads when it is back.')) return;
+  const btn = $('#tb-restart');
+  if (!restartArmed) {
+    restartArmed = true; setText(btn, 'Confirm restart'); btn.classList.add('has');
+    clearTimeout(restartArmTimer);
+    restartArmTimer = setTimeout(() => { restartArmed = false; setText(btn, 'Restart'); btn.classList.toggle('has', Boolean(S.code && S.code.stale)); }, 4500);
+    return;
+  }
+  clearTimeout(restartArmTimer); restartArmed = false; setText(btn, 'Restarting…');
   const before = S.code && S.code.started_at;
   restarting = true;
   $('#stale-banner').hidden = true;
-  try {
-    await api('POST', '/restart', {});
-  } catch (err) { restarting = false; toast(err.message, 'err'); return; }
-  toast('Restarting Switchboard…');
+  try { await api('POST', '/restart', {}); }
+  catch (err) { restarting = false; setText(btn, 'Restart'); toast(err.message, 'err'); return; }
+  toast('Restarting Switchboard hub (terminals stay live)…');
   for (let i = 0; i < 120; i++) {
     await new Promise((r) => setTimeout(r, 500));
     try {
       const ov = await (await fetch('/api/overview', { cache: 'no-store' })).json();
-      if (ov.code && ov.code.started_at !== before) { location.reload(); return; }
+      if (ov.code && ov.code.started_at !== before) {
+        pageStartedAt = ov.code.started_at; pageOutdated = false; restarting = false;
+        setText(btn, 'Restart'); btn.classList.remove('has');
+        toast('Switchboard hub restarted — zero terminal interruption');
+        tick(); return;
+      }
     } catch (e) { /* down while it restarts */ }
   }
-  restarting = false;
-  toast('Switchboard did not come back within a minute; it may need a look (journalctl --user -u switchboard)', 'err');
+  restarting = false; setText(btn, 'Restart');
+  toast('Switchboard did not come back within a minute; check journalctl --user -u switchboard', 'err');
 }
 $('#tb-restart').addEventListener('click', restartHub);
-$('#stale-restart').addEventListener('click', () => pageOutdated ? location.reload() : restartHub());
+$('#stale-restart').addEventListener('click', () => restartHub());
 
 /* ---------- phone: pair exactly one phone through the gate (only from this computer; the gate refuses /api/phone) ---------- */
 function phoneDialog() {
@@ -3423,6 +3438,10 @@ $('#tb-phone').addEventListener('click', phoneDialog);
 function parseRoute() {
   const ins = location.hash.match(/^#\/insights(?:\/([^/]+))?/);
   if (ins) return { pid: null, insights: ins[1] ? decodeURIComponent(ins[1]) : '' };
+  const lg = location.hash.match(/^#\/league(?:\/([^/]+))?/);
+  if (lg) return { pid: null, league: lg[1] ? decodeURIComponent(lg[1]) : '' };
+  const gm = location.hash.match(/^#\/gym(?:\/([^/]+))?(?:\/([^/]+))?/);
+  if (gm) return { pid: null, gym: gm[1] ? decodeURIComponent(gm[1]) : '', gymRec: gm[2] ? decodeURIComponent(gm[2]) : '' };
   const m = location.hash.match(/^#\/p\/([^/]+)(?:\/([^/]+))?/);
   return m ? { pid: decodeURIComponent(m[1]), aid: m[2] ? decodeURIComponent(m[2]) : null } : { pid: null };
 }
@@ -3433,7 +3452,19 @@ function route() {
   const own = r.aid && S.agents.get(r.aid);
   if (own && own.project !== r.pid) { location.hash = agentHref(own); return; }  // an agent opens on its own project only
   if (r.pid && S.view && S.view.pid === r.pid) { S.view.select(r.aid); return; }
+  if (r.league !== undefined && S.view && S.view._kind === 'league') { S.view.select(r.league); return; }
+  if (r.gym !== undefined && S.view && S.view._kind === 'gym') { S.view.select(r.gym, r.gymRec); return; }
   if (S.view) S.view.destroy();
+  if (r.league !== undefined && window.SwitchboardLeagueGym) {
+    S.view = window.SwitchboardLeagueGym.leagueView(r.league);
+    app.className = 'app'; app.replaceChildren(S.view.el); INBOX.scope(r.league || null);
+    S.view.start(); document.title = (r.league ? r.league + ' · ' : '') + 'League · Switchboard'; return;
+  }
+  if (r.gym !== undefined && window.SwitchboardLeagueGym) {
+    S.view = window.SwitchboardLeagueGym.gymView(r.gym, r.gymRec);
+    app.className = 'app'; app.replaceChildren(S.view.el); INBOX.scope(r.gym || null);
+    S.view.start(); document.title = (r.gym ? r.gym + ' · ' : '') + 'Gym · Switchboard'; return;
+  }
   if (r.insights !== undefined) {
     S.view = insightsView(r.insights);
     app.className = 'app';
@@ -3574,18 +3605,20 @@ async function tick() {
     S.desk = (ov.agents || []).find(isDesk) || null;
     S.agents = new Map((ov.agents || []).filter((a) => !isDesk(a)).map((a) => [a.id, a]));
     S.projects = new Map((ov.projects || []).map((p) => [p.id, p]));
+    window.__sbProjectsMap = S.projects; window.__sbToast = toast;
     S.accounts = ov.accounts || [];
     syncModelLists();
     if (ov.setup_needed && firstLoad && location.hash !== '#/setup') location.hash = '#/setup';
     setOnline(true);
     const banner = $('#stale-banner');
+    if (banner) banner.hidden = true;
     if (!pageStartedAt && ov.code) pageStartedAt = ov.code.started_at;
     pageOutdated = !!(ov.code && pageStartedAt !== ov.code.started_at);
-    setText($('#stale-restart'), pageOutdated ? 'Refresh page' : 'Restart now');
-    const stale = pageOutdated ? 'Switchboard updated. Refresh this page to load the latest controls.' : !ov.code ? 'Switchboard is running older code than this page. Restart to update.'
-      : ov.code.stale ? `New Switchboard code is ready (${ov.code.disk}; running ${ov.code.running}). Restart when it suits you; terminals keep running.` : '';
-    banner.hidden = !stale || restarting;
-    setText($('#stale-text'), stale);
+    const rstBtn = $('#tb-restart');
+    if (rstBtn && !restarting && !restartArmed) {
+      const hasUpdate = Boolean(ov.code && ov.code.stale) || pageOutdated;
+      rstBtn.classList.toggle('has', hasUpdate);
+    }
     S.code = ov.code;
     HALT.update(ov.fleet && ov.fleet.halt);
     INBOX.update(ov);

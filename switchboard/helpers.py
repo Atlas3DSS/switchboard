@@ -34,8 +34,8 @@ def rank(model):
 # known is listed; a model with no word here is refused rather than guessed.
 SIZES = {"claude": RANK,
          "codex": {"terra": 1, "astra": 3},
-         "antigravity": {"flash": 1, "argon": 3, "carbon": 3, "neon": 3, "hydrogen": 3, "orchestrator": 3}}
-SMALL = {"codex": "gpt-6.1-terra", "antigravity": "gemini-3.8-flash-medium"}  # the helper model of each other CLI
+         "antigravity": {"helium": 1, "argon": 3, "carbon": 3, "neon": 3, "hydrogen": 3, "orchestrator": 3}}
+SMALL = {"codex": "gpt-6.1-terra", "antigravity": "gemini-helium-medium"}  # the helper model of each other CLI
 
 
 def size(provider, model):
@@ -82,6 +82,7 @@ def start(hub, b):
         raise ValueError("task is required: one narrow, independent piece of work")
     minutes = max(1, min(int(b.get("minutes") or DEFAULT_MINUTES), MAX_MINUTES))
     model = smaller_model(parent, b.get("model"))
+    provider_ban.check_provider(parent["provider"], hub, model=model, action="sb helper")
     hid = f"{parent['id'][:30]}-helper-{uuid.uuid4().hex[:6]}"  # unique: concurrent starts never clash
     deadline = time.time() + minutes * 60
     with s.tx():  # limit + reservation in one step; the row already names the helper, so a crash can be recovered

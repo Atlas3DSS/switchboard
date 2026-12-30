@@ -24,7 +24,7 @@ from switchboard.hub import Hub
 from switchboard.store import Store, iso_from_epoch, now
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PRETOOL_GUARD_BIN = os.path.join(REPO_ROOT, "bin", "sb-pretool-guard")
+BOX_GUARD_BIN = os.path.join(REPO_ROOT, "bin", "sb-pretool-guard")
 
 
 class TestProviderBan(unittest.TestCase):
@@ -37,7 +37,7 @@ class TestProviderBan(unittest.TestCase):
         self.store = Store(os.path.join(self.tmp.name, "hub.db"))
         self.addCleanup(self.store.db.close)
         self.hub = Hub(self.store)
-        self.store.upsert_project({"id": "alpha", "name": "alpha"})
+        self.store.upsert_project({"id": "chemistry", "name": "chemistry"})
         self.store.upsert_project({"id": "alpha", "name": "alpha"})
         self.gov = quota.QuotaGovernor()
         self.now_s = 1_765_500_000.0
@@ -78,8 +78,8 @@ class TestProviderBan(unittest.TestCase):
         # Agents (including switchboard maintainers) cannot mutate provider-ban policy
         with self.assertRaises(PermissionError):
             provider_ban.set_policy(self.store, {"unban": ["claude"]}, actor="sb-lead")
-        self.assertTrue(barrier.agent_may("GET", "/api/provider-ban", project="alpha"))
-        self.assertFalse(barrier.agent_may("POST", "/api/provider-ban", project="alpha"))
+        self.assertTrue(barrier.agent_may("GET", "/api/provider-ban", project="chemistry"))
+        self.assertFalse(barrier.agent_may("POST", "/api/provider-ban", project="chemistry"))
         self.assertFalse(barrier.agent_may("POST", "/api/provider-ban", project="switchboard"))
 
         # Owner CAN update policy explicitly (reversible by owner only)
@@ -115,11 +115,11 @@ class TestProviderBan(unittest.TestCase):
         # sb spawn refuses explicit claude, mixed pool with claude, claude model, or claude in models map
         out_p = os.path.join(self.tmp.name, "out.txt")
         for bad_req in (
-            {"project": "alpha", "provider": "claude", "task": "hi", "out": out_p},
-            {"project": "alpha", "providers": "antigravity,claude", "task": "hi", "out": out_p},
-            {"project": "alpha", "providers": "anthropic", "task": "hi", "out": out_p},
-            {"project": "alpha", "provider": "antigravity", "model": "claude-opus-5-5", "task": "hi", "out": out_p},
-            {"project": "alpha", "provider": "antigravity", "models": {"claude": "sonnet"}, "task": "hi", "out": out_p},
+            {"project": "chemistry", "provider": "claude", "task": "hi", "out": out_p},
+            {"project": "chemistry", "providers": "antigravity,claude", "task": "hi", "out": out_p},
+            {"project": "chemistry", "providers": "anthropic", "task": "hi", "out": out_p},
+            {"project": "chemistry", "provider": "antigravity", "model": "claude-opus-5-5", "task": "hi", "out": out_p},
+            {"project": "chemistry", "provider": "antigravity", "models": {"claude": "sonnet"}, "task": "hi", "out": out_p},
         ):
             with self.assertRaises(PermissionError) as ctx:
                 spawner.spawn_agent(
@@ -134,14 +134,14 @@ class TestProviderBan(unittest.TestCase):
         with self.assertRaises(PermissionError):
             mgr.start(
                 self.hub,
-                {"project": "alpha", "provider": "claude", "tasks": [{"id": "t1", "prompt": "hi"}]},
+                {"project": "chemistry", "provider": "claude", "tasks": [{"id": "t1", "prompt": "hi"}]},
                 usage_override=self.use, accounts_override=self.accts,
             )
         with self.assertRaises(PermissionError):
             mgr.start(
                 self.hub,
                 {
-                    "project": "alpha",
+                    "project": "chemistry",
                     "provider": "antigravity",
                     "tasks": [
                         {"id": "t1", "prompt": "ok task"},
@@ -154,7 +154,7 @@ class TestProviderBan(unittest.TestCase):
             mgr.start(
                 self.hub,
                 {
-                    "project": "alpha",
+                    "project": "chemistry",
                     "provider": "antigravity",
                     "tasks": [{"id": "t1", "prompt": "sneaky model", "model": "sonnet"}],
                 },
@@ -165,7 +165,7 @@ class TestProviderBan(unittest.TestCase):
         seen = []
         res = spawner.spawn_agent(
             self.hub,
-            {"project": "alpha", "providers": "any", "task": "clean check", "out": out_p},
+            {"project": "chemistry", "providers": "any", "task": "clean check", "out": out_p},
             governor=self.gov,
             runner_fn=lambda prov, acct, prompt, **kw: (seen.append((prov, acct)) or 0, "clean output\n", ""),
             usage_override=self.use, accounts_override=self.accts,
@@ -176,16 +176,16 @@ class TestProviderBan(unittest.TestCase):
     def test_hub_create_send_relaunch_dispatch_terminals_runner_memory_and_collapse(self):
         # create_agent refuses claude
         with self.assertRaises(PermissionError):
-            self.hub.create_agent({"provider": "claude", "project": "alpha", "title": "bad"})
+            self.hub.create_agent({"provider": "claude", "project": "chemistry", "title": "bad"})
         # dispatch refuses explicit claude or claude model
         with self.assertRaises(PermissionError):
-            self.hub.dispatch({"project": "alpha", "task": "fix it", "provider": "claude"})
+            self.hub.dispatch({"project": "chemistry", "task": "fix it", "provider": "claude"})
         with self.assertRaises(PermissionError):
-            self.hub.dispatch({"project": "alpha", "task": "fix it", "model": "claude-opus-5-5"})
+            self.hub.dispatch({"project": "chemistry", "task": "fix it", "model": "claude-opus-5-5"})
 
         # Pre-existing legacy claude agent in DB: send, start/launch_block, relaunch-on-claude, runner, helpers all blocked!
         self.store.add_agent({
-            "id": "legacy-claude", "project": "alpha", "title": "Legacy",
+            "id": "legacy-claude", "project": "chemistry", "title": "Legacy",
             "provider": "claude", "account": "atlas", "model": "claude-fable-5-2",
             "mode": "terminal", "session_id": "11111111-2222-3333-4444-555555555555",
             "cwd": self.tmp.name, "state": "idle",
@@ -227,17 +227,17 @@ class TestProviderBan(unittest.TestCase):
         self.assertEqual(out, "ok")
         self.assertEqual(called, ["antigravity"])
 
-        # nodes.pick_account skips claude; set_default_provider rejects claude
+        # nodes.pick_account skips claude and falls back to antigravity (first in 3-floor FALLBACK); set_default_provider rejects claude
         with mock.patch.object(nodes.discovery, "accounts", return_value=self.accts):
             self.assertIsNone(nodes.pick_account(self.hub, "claude", "claude-opus-5-5", self.use))
-            self.assertEqual(nodes.place(self.hub, "lead", "claude", "claude-opus-5-5", self.use)[0], "codex")
+            self.assertEqual(nodes.place(self.hub, "lead", "claude", "claude-opus-5-5", self.use)[0], "antigravity")
         with self.assertRaises(PermissionError):
             nodes.set_default_provider(self.hub, "claude")
 
         # collapse.wake_project_lead refuses explicit claude and spills archived claude snapshot to antigravity
         with self.assertRaises(PermissionError):
             collapse.wake_project_lead(
-                self.hub, "alpha", providers="claude", governor=self.gov,
+                self.hub, "chemistry", providers="claude", governor=self.gov,
                 usage_override=self.use, accounts_override=self.accts,
             )
 
@@ -247,7 +247,7 @@ class TestProviderBan(unittest.TestCase):
         self.assertEqual(r_nlp["decision"], "BLOCK_BANNED_PROVIDER")
         with self.assertRaises(PermissionError):
             subagent_guard.gate_hub_spawn(
-                self.hub, "alpha", "design clean experiment",
+                self.hub, "chemistry", "design clean experiment",
                 actor="owner", is_owner=True, provider="claude", kind="spawn",
             )
 
@@ -264,7 +264,7 @@ class TestProviderBan(unittest.TestCase):
         ]
         for cmd in blocked:
             reason = provider_ban.check_tool(
-                "run_command", {"CommandLine": cmd}, agent_id="alpha-lead", state_dir=self.tmp.name,
+                "run_command", {"CommandLine": cmd}, agent_id="demo-agent", state_dir=self.tmp.name,
             )
             self.assertIsNotNone(reason, f"expected hard-block for: {cmd}")
             self.assertIn("PROVIDER_BANNED", reason)
@@ -279,7 +279,7 @@ class TestProviderBan(unittest.TestCase):
         ]
         for cmd in allowed:
             reason = provider_ban.check_tool(
-                "run_command", {"CommandLine": cmd}, agent_id="alpha-lead", state_dir=self.tmp.name,
+                "run_command", {"CommandLine": cmd}, agent_id="demo-agent", state_dir=self.tmp.name,
             )
             self.assertIsNone(reason, f"expected safe command allowed: {cmd}")
 
@@ -289,12 +289,63 @@ class TestProviderBan(unittest.TestCase):
             "toolCall": {"name": "run_command", "args": {"CommandLine": "claude -p 'read repo'"}},
             "cwd": self.tmp.name,
         })
-        env = {**os.environ, "SB_STATE": self.tmp.name, "SB_AGENT": "alpha-lead"}
-        proc = subprocess.run([PRETOOL_GUARD_BIN], input=payload, text=True, capture_output=True, env=env, timeout=10)
+        env = {**os.environ, "SB_STATE": self.tmp.name, "SB_AGENT": "demo-agent"}
+        proc = subprocess.run([BOX_GUARD_BIN], input=payload, text=True, capture_output=True, env=env, timeout=10)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         out = json.loads(proc.stdout)
         self.assertEqual(out["decision"], "deny")
         self.assertIn("PROVIDER_BANNED", out["reason"])
+
+    def test_gemini_38_hard_banned_and_helium_cheap_default_supported(self):
+        # Fail-closed default bans gemini-3.8* everywhere (helpers, create_agent, dispatch, spawner, shell hook)
+        self.assertTrue(provider_ban.is_banned_model("gemini-3.8-flash-medium", self.store))
+        self.assertTrue(provider_ban.is_banned_model("gemini-3.8-pro", self.store))
+        self.assertFalse(provider_ban.is_banned_model("gemini-helium-medium", self.store))
+        self.assertFalse(provider_ban.is_banned_model("gemini-helium-high", self.store))
+        self.assertFalse(provider_ban.is_banned_model("gemini-4-neon-xhigh", self.store))
+
+        with self.assertRaises(PermissionError) as ctx:
+            self.hub.create_agent({
+                "provider": "antigravity", "project": "chemistry", "title": "bad-38",
+                "model": "gemini-3.8-flash-medium",
+            })
+        self.assertIn("MODEL_BANNED", str(ctx.exception))
+
+        with self.assertRaises(PermissionError) as ctx2:
+            self.hub.dispatch({"project": "chemistry", "task": "check", "model": "gemini-3.8-flash-medium"})
+        self.assertIn("MODEL_BANNED", str(ctx2.exception))
+
+        # Helpers under a Neon-XHigh parent default to gemini-helium-medium, accept all Helium tiers, reject 3.8
+        self.store.add_agent({
+            "id": "neon-lead", "project": "chemistry", "title": "Neon Lead",
+            "provider": "antigravity", "account": "agy-a", "model": "gemini-4-neon-xhigh",
+            "mode": "terminal", "cwd": self.tmp.name, "state": "idle",
+        })
+        parent = self.store.agent("neon-lead")
+        self.assertEqual(helpers.smaller_model(parent), "gemini-helium-medium")
+        for slug in ("gemini-helium-low", "gemini-helium-medium", "gemini-helium-high", "gemini-helium-xhigh"):
+            self.assertEqual(helpers.smaller_model(parent, slug), slug)
+        with self.assertRaises(PermissionError) as ctx3:
+            helpers.start(self.hub, {"from": "neon-lead", "task": "audit", "model": "gemini-3.8-flash-medium"})
+        self.assertIn("MODEL_BANNED", str(ctx3.exception))
+
+        # Nodes 3-floor antigravity models & memory antigravity writer never use 3.8; memory writer stays Helium
+        self.assertEqual(nodes.PROVIDERS["antigravity"]["models"]["lead"], "gemini-4-neon-xhigh")
+        self.assertEqual(nodes.PROVIDERS["antigravity"]["models"]["middle"], "gemini-4-carbon-high")
+        self.assertEqual(nodes._model_word("gemini-helium-high"), "Helium")
+        self.assertEqual(memory.DEFAULTS["writer_models"]["antigravity"], "gemini-helium-medium")
+
+        # PreToolUse hook blocks direct shell agy --model gemini-3.8* while allowing Helium & safe commands
+        deny = provider_ban.check_tool(
+            "run_command", {"CommandLine": "agy --model gemini-3.8-flash-medium -p hi"},
+            agent_id="demo-agent", state_dir=self.tmp.name,
+        )
+        self.assertIsNotNone(deny)
+        self.assertIn("MODEL_BANNED", deny)
+        self.assertIsNone(provider_ban.check_tool(
+            "run_command", {"CommandLine": "agy --model gemini-helium-high -p hi"},
+            agent_id="demo-agent", state_dir=self.tmp.name,
+        ))
 
 
 if __name__ == "__main__":

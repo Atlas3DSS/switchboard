@@ -16,7 +16,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import accounts, airlock, autoclear, autopilot, barrier, boardwatch, branches, chains, claims, collapse, collar, config, credits, discovery, exhausted, fieldnotes, fleet, ghost, handoff, helpers, hosts, inbox, ingine, insights, jobs, kill, leasedecay, ledger, memory, nlp_router, nodes, omni, oodpfa, oofda, orphans, provider_ban, queues, quota, rewind, seal, spawner, subagent_guard, team, terminals, tokenrate, trace, vast, phone, retention, sessions, shared, sources, transcript, ws
+from . import accounts, airlock, autoclear, autopilot, barrier, boardwatch, branches, chains, claims, collapse, collar, config, coprocessor_axiom, credits, discovery, exhausted, fieldnotes, fleet, ghost, gym, handoff, helpers, hosts, inbox, ingine, insights, jobs, kill, launch_profiles, league, leasedecay, ledger, memory, nlp_router, nodes, omni, oodpfa, oofda, orphans, provider_ban, queues, quota, rewind, schedules, seal, spawner, subagent_guard, team, terminals, tokenrate, trace, vast, phone, retention, sessions, shared, sources, transcript, ws
 from .runner import Runner
 from .terminals import PROVIDERS, NeedsConfirm, Terminals, is_fable
 from .store import STATE, Store, epoch, iso_from_epoch, new_id, now, save_upload, upload_meta, upload_meta_checked, upload_path
@@ -1640,8 +1640,9 @@ class Hub:
                   "agents": [a["id"] for a in agents if a["account"] == x["name"]],
                   **use.get(x["name"], {})} for x in discovery.accounts()]
         disk = code_fingerprint()
-        code = {"running": CODE_AT_START, "disk": disk, "stale": disk != CODE_AT_START,
-                "started_at": iso_from_epoch(STARTED_AT)}
+        imm = bool(os.environ.get("SB_IMMUTABLE_RELEASE"))
+        code = {"running": CODE_AT_START, "disk": disk, "stale": (False if imm else (disk != CODE_AT_START)),
+                "immutable_release": imm, "started_at": iso_from_epoch(STARTED_AT)}
         work = fleet.work_list(self, status="all", viewer=viewer, viewer_verified=viewer_verified)["items"]
         last_fn = fieldnotes.last_capture(self.s)
         if last_fn and last_fn.get("agent") and collar.is_redacted(self, last_fn["agent"], viewer, verified=viewer_verified):
@@ -3621,6 +3622,97 @@ def make_handler(hub):
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/queue/(\d+)", path)
                 if m:
                     return 200, queues.show(hub.s, m.group(1), int(m.group(2)))
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/league", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    return 200, league.chart(hub.s, pid, division=qs.get("division") or None,
+                                             include_all=qs.get("all") in ("1", "true"))
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/league/nogoods", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    return 200, {"project": pid, "nogoods": league.list_nogoods(
+                        hub.s, pid, division=qs.get("division") or None, include_all=qs.get("all") in ("1", "true"))}
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/league/birds", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    return 200, league.list_birds(hub.s, pid, division=qs.get("division") or None,
+                                                  include_all=qs.get("all") in ("1", "true"))
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/league/pending", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    return 200, league.pending_jobs(hub.s, pid, hours=float(qs.get("hours") or 48), limit=int(qs.get("limit") or 25))
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/league/loop", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    return 200, league.get_loop(hub.s, pid)
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/league/corridor", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    return 200, league.get_corridor(hub.s, pid)
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/league/pockets", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    return 200, league.list_pockets(hub.s, pid, division=qs.get("division") or None,
+                                                    include_closed=qs.get("all") in ("1", "true"))
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/league/advisories", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    lim = int(qs["limit"]) if qs.get("limit") else league.ADVISORY_MAX_SURFACED
+                    return 200, league.list_advisories(hub.s, pid, division=qs.get("division") or None,
+                                                       status=qs.get("status") or "OPEN",
+                                                       include_all=qs.get("all") in ("1", "true"), limit=lim)
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/league/advisories/([\w.-]+)", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    return 200, league.get_advisory(hub.s, pid, m.group(2))
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/league/tattles", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    return 200, league.list_tattles(hub.s, pid, include_all=qs.get("all") in ("1", "true"),
+                                                    limit=int(qs.get("limit") or 20))
+                if path == "/api/league/index":
+                    return 200, league.build_index(hub.s, hub=hub, project=qs.get("project") or None)
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/league/index", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    return 200, league.build_index(hub.s, hub=hub, project=pid)
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/gym/records", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    return 200, gym.list_records(hub.s, pid, kind=qs.get("kind") or None,
+                                                 status=qs.get("status") or None, limit=int(qs.get("limit") or 200))
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/gym/records/([\w.-]+)", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    return 200, gym.get_record(hub.s, pid, m.group(2))
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/gym/links", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    return 200, {"project": pid, "links": gym.list_links(hub.s, pid, target_id=qs.get("target") or None)}
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/gym/events", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    return 200, gym.list_events(hub.s, pid, since_cursor=int(qs.get("since") or 0),
+                                                limit=int(qs.get("limit") or 200))
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/profiles", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    return 200, launch_profiles.list_profiles(hub.s, pid, include_retired=qs.get("all") in ("1", "true"))
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/profiles/([\w.-]+)", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    return 200, launch_profiles.get_profile(hub.s, pid, m.group(2))
+                if path == "/api/axiom/status":
+                    return 200, coprocessor_axiom.status(hub.s, project=qs.get("project") or None)
+                if path == "/api/axiom/schema":
+                    return 200, coprocessor_axiom.schema()
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/axiom/status", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    return 200, coprocessor_axiom.status(hub.s, project=pid)
+                if path == "/api/schedules":
+                    return 200, schedules.list_schedules(hub.s, project=qs.get("project") or None,
+                                                         include_all=qs.get("all") in ("1", "true"))
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/memory", path)  # project memory (switchboard/memory.py)
                 if m or path == "/api/memory":
                     return 200, memory.view(hub, m.group(1) if m else None, qs.get("from"), qs.get("n", 8),
@@ -4636,9 +4728,12 @@ def make_handler(hub):
                     return 200, claims.set_required(hub.s, a, bool(b.get("on")))
                 if path == "/api/nodes/default":  # owner: the account type every seat starts on
                     return 200, nodes.set_default_provider(hub, b.get("provider"))
-                m = re.fullmatch(r"/api/projects/([\w.-]+)/nodes/standardize", path)  # owner: names, pins, a Lead Opus
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/nodes/standardize", path)  # owner: align 3-floor template
                 if m:
                     return 200, nodes.standardize(hub, m.group(1), self.viewer or "owner")
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/nodes/provision", path)  # owner: provision 3-floor defaults
+                if m:
+                    return 200, nodes.provision_defaults(hub, m.group(1), self.viewer or "owner")
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/nodes/fold", path)  # owner: retire the agents outside the seats
                 if m:
                     return 200, nodes.fold(hub, m.group(1), self.viewer or "owner")
@@ -4878,6 +4973,92 @@ def make_handler(hub):
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/memory", path)  # owner only: correct it or take a rewrite back
                 if m:
                     return 200, memory.set_text(hub, m.group(1), b.get("text"), b.get("restore"))
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/league/divisions", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(self.viewer, m.group(1), read=False)
+                    return 200, league.upsert_division(hub.s, pid, b, actor=actor)
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/league/entries", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(self.viewer, m.group(1), read=False)
+                    return 200, league.upsert_entry(hub.s, pid, b, actor=actor)
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/league/entries/([\w.-]+)/(observe|promote|reject|shadow)", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(self.viewer, m.group(1), read=False)
+                    return 200, league.act_entry(hub.s, pid, m.group(2), m.group(3), b, actor=actor)
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/league/nogoods", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(self.viewer, m.group(1), read=False)
+                    return 200, league.add_nogood(hub.s, pid, b, actor=actor)
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/league/advisories", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(self.viewer, m.group(1), read=False)
+                    return 200, league.push_advisories(hub.s, pid, b, actor=actor)
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/league/advisories/([\w.-]+)/(accept-for-review|defer)", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(self.viewer, m.group(1), read=False)
+                    return 200, league.decide_advisory(hub.s, pid, m.group(2), m.group(3), b, actor=actor)
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/league/tattles/dry-run", path)
+                if m:
+                    pid = hub.context_scope(self.viewer, m.group(1), read=True)
+                    return 200, league.evaluate_owner_tattles(hub, pid, dry_run=True, ignore_opt_in=bool(b.get("ignore_opt_in")))
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/league/tattles/([\w.-]+)/decide", path)
+                if m:
+                    if self.viewer:
+                        raise PermissionError("owner-only league tattle alert can only be resolved by the owner")
+                    return 200, league.decide_tattle(hub, m.group(1), m.group(2), b, by="owner")
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/gym/records", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(self.viewer, m.group(1), read=False)
+                    return 200, gym.create_record(
+                        hub.s, pid, kind=b.get("kind", ""), title=b.get("title", ""),
+                        payload=b.get("payload") if isinstance(b.get("payload"), dict) else {},
+                        actor=actor, cmd_id=b.get("cmd_id") or None, record_id=b.get("id") or None,
+                    )
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/gym/records/([\w.-]+)/op", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(self.viewer, m.group(1), read=False)
+                    if b.get("expected_rev") is None:
+                        raise ValueError("expected_rev is required on gym record operations")
+                    return 200, gym.apply_op(
+                        hub.s, pid, m.group(2), op=b.get("op", ""), expected_rev=int(b["expected_rev"]),
+                        patch=b.get("patch") if isinstance(b.get("patch"), dict) else {},
+                        actor=actor, cmd_id=b.get("cmd_id") or None,
+                    )
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/gym/links", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(self.viewer, m.group(1), read=False)
+                    return 200, gym.add_link(
+                        hub.s, pid, src_id=b.get("src_id", ""), src_kind=b.get("src_kind", "ref"),
+                        rel=b.get("rel", ""), dst_id=b.get("dst_id", ""), dst_kind=b.get("dst_kind", "ref"),
+                        meta=b.get("meta") if isinstance(b.get("meta"), dict) else {}, actor=actor,
+                    )
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/gym/witnesses/independence", path)
+                if m:
+                    pid = hub.context_scope(self.viewer, m.group(1), read=True)
+                    return 200, gym.count_independent_witnesses(hub.s, pid, list(b.get("witness_ids") or []))
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/profiles", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(self.viewer, m.group(1), read=False)
+                    return 200, launch_profiles.create_profile(hub.s, pid, b, actor=actor)
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/profiles/([\w.-]+)/preflight", path)
+                if m:
+                    pid = hub.context_scope(self.viewer, m.group(1), read=True)
+                    return 200, launch_profiles.preflight_profile(hub.s, pid, m.group(2), b)
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/axiom/verify", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(self.viewer, m.group(1), read=False)
+                    return 200, coprocessor_axiom.verify_and_issue(hub.s, pid, b, actor=actor)
                 if path == "/api/helpers":
                     actor = self.viewer or b.get("from") or "owner"
                     collar.check_egress(hub, actor, "helpers",
@@ -4949,8 +5130,13 @@ def make_handler(hub):
                     new = not hub.s.project(b["id"])
                     kill.revive(hub, b["id"])
                     p = hub.s.upsert_project(b)
-                    if new:  # a new project gets its own folder under the workspace
+                    if new:  # a new project gets its own folder + 3-floor default template (PM Neon / Fat Middle Carbon / Basement Astra)
                         hub.ensure_project_dir(p["id"])
+                        if b.get("provision_defaults", True):
+                            try:
+                                nodes.provision_defaults(hub, p["id"], by=self.actor or "owner")
+                            except Exception:
+                                pass
                         p = hub.s.project(p["id"])
                     return 200, p
                 if path == "/api/decisions":

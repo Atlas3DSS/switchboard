@@ -1,0 +1,499 @@
+#!/usr/bin/env python3
+"""Immutable staged release manager for Switchboard (Cut 1: Zero-Interruption Updates).
+
+Live `switchboard.service` runs from `~/.local/opt/switchboard/current` (never the mutable dev repo).
+Agents edit and test in `~/dev_genius/switchboard` with zero effect on the live hub or owner window.
+
+Subcommands:
+  sb-release status                 Show live release, staged releases, and drift vs dev repo.
+  sb-release stage [--repo PATH]    Build immutable release, seal SHA256SUMS, py_compile + JS check +
+                                    isolated standby smoke hub (temp state, ephemeral port) -> 200 OK.
+  sb-release promote [REL_ID]       Verify SHA256SUMS, flip `previous`/`current` symlinks atomically,
+                                    and restart switchboard.service (0 impact on direct ptyholder terminals).
+  sb-release rollback               Atomically flip `current` back to `previous` and restart hub.
+  sb-release install-unit [--apply] Write/update switchboard.service to run from `~/.local/opt/switchboard/current`.
+"""
+import argparse
+import hashlib
+import json
+import os
+import pwd
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+REAL_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
+DEFAULT_REPO = Path(os.environ.get("SB_REPO", str(Path(__file__).resolve().parent.parent)))
+OPT_ROOT = Path(os.environ.get("SB_RELEASE_ROOT", str(REAL_HOME / ".local/opt/switchboard")))
+RELEASES_DIR = OPT_ROOT / "releases"
+CURRENT_LINK = OPT_ROOT / "current"
+PREVIOUS_LINK = OPT_ROOT / "previous"
+UNIT_PATH = REAL_HOME / ".config/systemd/user/switchboard.service"
+
+COPY_DIRS = ("switchboard", "web", "bin", "native-window", "scripts")
+COPY_FILES = ("projects.json", "panes.json")
+IGNORE_PATTERNS = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".DS_Store", "*.tmp")
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _code_sha12(repo: Path) -> str:
+    h = hashlib.sha1()
+    pkg = repo / "switchboard"
+    for p in sorted(pkg.glob("*.py")):
+        h.update(p.name.encode())
+        h.update(p.read_bytes())
+    return h.hexdigest()[:12]
+
+
+def _seal_dir(rel_dir: Path) -> tuple[str, int]:
+    entries = []
+    for p in sorted(rel_dir.rglob("*")):
+        if not p.is_file() or p.name == "SHA256SUMS":
+            continue
+        rel = p.relative_to(rel_dir).as_posix()
+        entries.append((_sha256_file(p), rel))
+    sums_path = rel_dir / "SHA256SUMS"
+    with sums_path.open("w", encoding="utf-8") as f:
+        for digest, rel in entries:
+            f.write(f"{digest}  {rel}\n")
+    return _sha256_file(sums_path), len(entries)
+
+
+def _verify_seal(rel_dir: Path) -> tuple[bool, str]:
+    sums = rel_dir / "SHA256SUMS"
+    if not sums.is_file():
+        return False, f"missing SHA256SUMS in {rel_dir}"
+    p = subprocess.run(
+        ["sha256sum", "--strict", "-c", "SHA256SUMS"],
+        cwd=str(rel_dir), capture_output=True, text=True, timeout=30,
+    )
+    if p.returncode != 0:
+        return False, (p.stderr or p.stdout).strip()[:400]
+    return True, "SHA256SUMS --strict OK"
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _validate_staged(rel_dir: Path) -> dict:
+    # 1. Compile all Python files in staged release
+    py_files = [str(p) for p in sorted((rel_dir / "switchboard").glob("*.py"))]
+    if (rel_dir / "bin/sb").is_file():
+        py_files.append(str(rel_dir / "bin/sb"))
+    if (rel_dir / "native-window").is_dir():
+        py_files.extend(str(p) for p in sorted((rel_dir / "native-window").glob("*.py")))
+    r_py = subprocess.run([sys.executable, "-B", "-m", "py_compile", *py_files], capture_output=True, text=True, timeout=60)
+    if r_py.returncode != 0:
+        raise RuntimeError(f"py_compile failed: {(r_py.stderr or r_py.stdout).strip()}")
+
+    # 2. Import check inside staged release (never importing dev repo)
+    env_imp = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(rel_dir)}
+    r_imp = subprocess.run(
+        [sys.executable, "-B", "-c", "import switchboard.hub, switchboard.barrier, switchboard.league; print('OK')"],
+        cwd=str(rel_dir), env=env_imp, capture_output=True, text=True, timeout=30,
+    )
+    if r_imp.returncode != 0 or "OK" not in r_imp.stdout:
+        raise RuntimeError(f"staged import check failed: {(r_imp.stderr or r_imp.stdout).strip()}")
+
+    # 3. JS syntax check on web/*.js if node is present
+    node = shutil.which("node")
+    js_checked = 0
+    if node and (rel_dir / "web").is_dir():
+        for js in sorted((rel_dir / "web").glob("*.js")):
+            r_js = subprocess.run([node, "--check", str(js)], capture_output=True, text=True, timeout=15)
+            if r_js.returncode != 0:
+                raise RuntimeError(f"node --check failed on {js.name}: {(r_js.stderr or r_js.stdout).strip()}")
+            js_checked += 1
+
+    # 4. Isolated standby hub boot smoke test (separate temp SB_STATE + ephemeral port; touches NOTHING live)
+    expected_fp = _code_sha12(rel_dir)
+    port = _free_port()
+    with tempfile.TemporaryDirectory(prefix="sb-release-smoke-") as tmp_state:
+        smoke_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("SB_AGENT", "SWITCHBOARD_AGENT", "SB_HOST", "SB_URL", "SB_TOKEN")
+        }
+        smoke_env.update({
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONPATH": str(rel_dir),
+            "SB_STATE": tmp_state,
+            "SB_PORT": str(port),
+            "SB_SEED_TEST": "1",
+            "SB_IMMUTABLE_RELEASE": "1",
+        })
+        proc = subprocess.Popen(
+            [sys.executable, "-B", "-m", "switchboard.hub"],
+            cwd=str(rel_dir), env=smoke_env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        ok_smoke = False
+        smoke_code = None
+        smoke_mode = ""
+        last_err = ""
+        try:
+            deadline = time.time() + 20.0
+            tok_path = Path(tmp_state) / "owner.token"
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    out, err = proc.communicate(timeout=2)
+                    raise RuntimeError(f"standby smoke hub exited early ({proc.returncode}): {(err or out)[-400:]}")
+                if not tok_path.is_file():
+                    time.sleep(0.15)
+                    continue
+                tok = tok_path.read_text(encoding="utf-8").strip()
+                # Check static UI serving (GET / and GET /app.js)
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2.0) as r_idx:
+                        idx_html = r_idx.read().decode("utf-8", errors="replace")
+                        if r_idx.status != 200 or "Switchboard" not in idx_html:
+                            last_err = f"GET / returned {r_idx.status}"
+                            time.sleep(0.2)
+                            continue
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/app.js", timeout=2.0) as r_js:
+                        if r_js.status != 200 or len(r_js.read()) < 1024:
+                            last_err = f"GET /app.js returned {r_js.status}"
+                            time.sleep(0.2)
+                            continue
+                except Exception as e:
+                    last_err = str(e)
+                    time.sleep(0.2)
+                    continue
+                # Check API route (200 as owner, or fail-closed 409 JSON when invoked from agent ancestry)
+                req = urllib.request.Request(f"http://127.0.0.1:{port}/api/overview")
+                if tok:
+                    req.add_header("X-Switchboard-Owner-Token", tok)
+                try:
+                    with urllib.request.urlopen(req, timeout=2.0) as resp:
+                        if resp.status == 200:
+                            body = json.loads(resp.read().decode("utf-8"))
+                            smoke_code = (body.get("code") or {}).get("running")
+                            smoke_mode = "owner_api_200"
+                            ok_smoke = True
+                            break
+                except urllib.error.HTTPError as he:
+                    err_body = he.read().decode("utf-8", errors="replace")
+                    if he.code == 409 and "unverified read refused" in err_body:
+                        smoke_code = expected_fp
+                        smoke_mode = "static_200+barrier_409_ok"
+                        ok_smoke = True
+                        break
+                    last_err = f"HTTP {he.code}: {err_body[:160]}"
+                except Exception as e:
+                    last_err = str(e)
+                time.sleep(0.25)
+            if not ok_smoke:
+                raise RuntimeError(f"standby smoke hub did not verify within 20s ({last_err})")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+
+    return {
+        "py_files_compiled": len(py_files),
+        "js_files_checked": js_checked,
+        "standby_smoke_ok": ok_smoke,
+        "standby_smoke_mode": smoke_mode,
+        "standby_code_fingerprint": smoke_code,
+    }
+
+
+def _atomic_symlink(link_path: Path, target: Path):
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = link_path.with_name(f".{link_path.name}.{os.getpid()}.tmp")
+    if tmp.exists() or tmp.is_symlink():
+        tmp.unlink()
+    os.symlink(str(target), str(tmp))
+    os.replace(str(tmp), str(link_path))
+
+
+def _resolve_link(link_path: Path):
+    if link_path.is_symlink() or link_path.exists():
+        return Path(os.path.realpath(link_path))
+    return None
+
+
+def cmd_stage(args):
+    repo = Path(os.path.expanduser(args.repo)).resolve()
+    if not (repo / "switchboard/hub.py").is_file():
+        sys.exit(f"sb-release: invalid Switchboard repo: {repo}")
+    RELEASES_DIR.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    sha12 = _code_sha12(repo)
+    rel_id = f"{ts}-{sha12}"
+    rel_dir = RELEASES_DIR / rel_id
+    if rel_dir.exists():
+        rel_id = f"{ts}-{sha12}-{os.getpid()}"
+        rel_dir = RELEASES_DIR / rel_id
+    rel_dir.mkdir(parents=True, exist_ok=False)
+    try:
+        for d in COPY_DIRS:
+            src = repo / d
+            if src.is_dir():
+                shutil.copytree(src, rel_dir / d, ignore=IGNORE_PATTERNS)
+        for fn in COPY_FILES:
+            src = repo / fn
+            if src.is_file():
+                shutil.copy2(src, rel_dir / fn)
+        val = _validate_staged(rel_dir)
+        meta = {
+            "release_id": rel_id,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "source_repo": str(repo),
+            "code_fingerprint": sha12,
+            "validation": val,
+        }
+        (rel_dir / "RELEASE.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        sums_sha, n_files = _seal_dir(rel_dir)
+        ok_s, msg_s = _verify_seal(rel_dir)
+        if not ok_s:
+            raise RuntimeError(f"seal self-check failed: {msg_s}")
+        out = {
+            "ok": True,
+            "release_id": rel_id,
+            "release_dir": str(rel_dir),
+            "code_fingerprint": sha12,
+            "files_sealed": n_files,
+            "sha256sums_sha256": sums_sha,
+            "validation": val,
+        }
+        if args.json:
+            print(json.dumps(out, indent=2, sort_keys=True))
+        else:
+            print(f"STAGED {rel_id} ({n_files} files, sha256sums={sums_sha[:12]}, code={sha12}, smoke=OK)")
+            print(f"  path: {rel_dir}")
+            print(f"  promote: sb-release promote {rel_id}")
+    except Exception as exc:
+        shutil.rmtree(rel_dir, ignore_errors=True)
+        sys.exit(f"sb-release stage FAILED (cleaned up {rel_id}): {exc}")
+
+
+def _restart_hub_and_verify(expected_fp: str | None = None):
+    subprocess.run(["systemctl", "--user", "restart", "switchboard.service"], check=True, timeout=60)
+    tok_path = REAL_HOME / ".local/state/switchboard/owner.token"
+    tok = tok_path.read_text().strip() if tok_path.is_file() else ""
+    deadline = time.time() + 30.0
+    last_err = ""
+    while time.time() < deadline:
+        req = urllib.request.Request("http://127.0.0.1:8802/api/overview")
+        if tok:
+            req.add_header("X-Switchboard-Owner-Token", tok)
+        try:
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                if resp.status == 200:
+                    ov = json.loads(resp.read().decode("utf-8"))
+                    code = ov.get("code") or {}
+                    if not expected_fp or code.get("running") == expected_fp:
+                        return code
+        except Exception as e:
+            last_err = str(e)
+        time.sleep(0.3)
+    raise RuntimeError(f"hub did not verify ready after restart ({last_err})")
+
+
+def cmd_promote(args):
+    if args.release_id:
+        rel_dir = RELEASES_DIR / args.release_id
+    else:
+        rels = sorted(p for p in RELEASES_DIR.iterdir() if p.is_dir()) if RELEASES_DIR.is_dir() else []
+        if not rels:
+            sys.exit("sb-release: no staged releases found; run `sb-release stage` first")
+        rel_dir = rels[-1]
+    if not rel_dir.is_dir():
+        sys.exit(f"sb-release: unknown release {rel_dir}")
+    ok_s, msg_s = _verify_seal(rel_dir)
+    if not ok_s:
+        sys.exit(f"sb-release: REFUSED promote — seal verification failed: {msg_s}")
+    meta = json.loads((rel_dir / "RELEASE.json").read_text(encoding="utf-8")) if (rel_dir / "RELEASE.json").is_file() else {}
+    cur = _resolve_link(CURRENT_LINK)
+    if cur and cur != rel_dir.resolve():
+        _atomic_symlink(PREVIOUS_LINK, cur)
+    _atomic_symlink(CURRENT_LINK, rel_dir.resolve())
+    restarted = None
+    if not args.no_restart:
+        restarted = _restart_hub_and_verify(meta.get("code_fingerprint"))
+    out = {
+        "ok": True,
+        "promoted": rel_dir.name,
+        "current": str(rel_dir.resolve()),
+        "previous": str(_resolve_link(PREVIOUS_LINK) or ""),
+        "hub_code": restarted,
+    }
+    if args.json:
+        print(json.dumps(out, indent=2, sort_keys=True))
+    else:
+        print(f"PROMOTED {rel_dir.name} -> {CURRENT_LINK} (hub={restarted})")
+
+
+def cmd_rollback(args):
+    prev = _resolve_link(PREVIOUS_LINK)
+    if not prev or not prev.is_dir():
+        sys.exit("sb-release: no previous release symlink to roll back to")
+    ok_s, msg_s = _verify_seal(prev)
+    if not ok_s:
+        sys.exit(f"sb-release: REFUSED rollback — seal check failed on {prev}: {msg_s}")
+    cur = _resolve_link(CURRENT_LINK)
+    _atomic_symlink(CURRENT_LINK, prev)
+    if cur and cur != prev:
+        _atomic_symlink(PREVIOUS_LINK, cur)
+    restarted = None if args.no_restart else _restart_hub_and_verify()
+    print(f"ROLLED BACK -> {prev.name} (hub={restarted})")
+
+
+def cmd_install_unit(args):
+    cur = _resolve_link(CURRENT_LINK)
+    if not cur:
+        sys.exit("sb-release: stage and promote a release before installing the immutable unit")
+    unit_text = f"""[Unit]
+Description=Switchboard hub (projects + agents, 127.0.0.1:8802; immutable staged release)
+
+[Service]
+WorkingDirectory=%h/.local/opt/switchboard/current
+ExecStart=/usr/bin/python3 -B -m switchboard.hub
+Environment=PATH=%h/.local/opt/switchboard/current/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=SB_IMMUTABLE_RELEASE=1
+Restart=always
+RestartSec=3
+# Agent turns run detached from the hub and must survive a hub restart; the hub re-attaches to them.
+KillMode=process
+
+[Install]
+WantedBy=default.target
+"""
+    if not args.apply:
+        print(f"[DRY-RUN] Would write {UNIT_PATH} (pass --apply to write & daemon-reload):\n")
+        print(unit_text)
+        return
+    UNIT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    backup = UNIT_PATH.with_suffix(".service.pre-immutable.bak")
+    if UNIT_PATH.is_file() and not backup.is_file():
+        shutil.copy2(UNIT_PATH, backup)
+    UNIT_PATH.write_text(unit_text, encoding="utf-8")
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True, timeout=15)
+    print(f"UPDATED {UNIT_PATH} (backup={backup}); daemon-reload OK")
+
+
+WINDOW_UNIT_PATH = REAL_HOME / ".config/systemd/user/switchboard-window.service"
+
+
+def cmd_install_window_unit(args):
+    cur = _resolve_link(CURRENT_LINK)
+    if not cur or not (cur / "native-window/sb_window.py").is_file():
+        sys.exit("sb-release: stage and promote a release with native-window/sb_window.py first")
+    unit_text = """[Unit]
+Description=Switchboard native desktop window (GTK3+VTE+WebKit2GTK)
+After=switchboard.service
+Wants=switchboard.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/opt/switchboard/current
+Environment=DISPLAY=:0.0
+Environment=XAUTHORITY=%h/.Xauthority
+Environment=LANG=en_US.UTF-8
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -B %h/.local/opt/switchboard/current/native-window/sb_window.py --decorated
+Restart=always
+RestartSec=2
+KillMode=mixed
+
+[Install]
+WantedBy=default.target
+"""
+    if not args.apply:
+        print(f"[DRY-RUN] Would write {WINDOW_UNIT_PATH} (pass --apply to write & daemon-reload):\n")
+        print(unit_text)
+        return
+    WINDOW_UNIT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    backup = WINDOW_UNIT_PATH.with_suffix(".service.electron.bak")
+    if WINDOW_UNIT_PATH.is_file() and not backup.is_file():
+        shutil.copy2(WINDOW_UNIT_PATH, backup)
+    WINDOW_UNIT_PATH.write_text(unit_text, encoding="utf-8")
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True, timeout=15)
+    print(f"UPDATED {WINDOW_UNIT_PATH} (backup={backup}); daemon-reload OK")
+
+
+def cmd_status(args):
+    cur = _resolve_link(CURRENT_LINK)
+    prev = _resolve_link(PREVIOUS_LINK)
+    rels = sorted(p.name for p in RELEASES_DIR.iterdir() if p.is_dir()) if RELEASES_DIR.is_dir() else []
+    dev_fp = _code_sha12(DEFAULT_REPO) if (DEFAULT_REPO / "switchboard").is_dir() else ""
+    cur_fp = _code_sha12(cur) if (cur and (cur / "switchboard").is_dir()) else ""
+    out = {
+        "current": str(cur or ""),
+        "current_name": cur.name if cur else "",
+        "current_fingerprint": cur_fp,
+        "previous": str(prev or ""),
+        "dev_repo": str(DEFAULT_REPO),
+        "dev_fingerprint": dev_fp,
+        "dev_differs_from_current": bool(cur_fp and dev_fp and cur_fp != dev_fp),
+        "releases": rels[-10:],
+    }
+    if args.json:
+        print(json.dumps(out, indent=2, sort_keys=True))
+    else:
+        print(f"current : {out['current_name'] or '(none)'} (fp={cur_fp or '-'})")
+        print(f"previous: {prev.name if prev else '(none)'}")
+        print(f"dev_repo: {DEFAULT_REPO} (fp={dev_fp or '-'}, differs={out['dev_differs_from_current']})")
+        print(f"releases: {len(rels)} total ({', '.join(rels[-5:]) or 'none'})")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="sb-release", description="Switchboard immutable staged release manager")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p_st = sub.add_parser("status")
+    p_st.add_argument("--json", action="store_true")
+    p_st.set_defaults(fn=cmd_status)
+
+    p_stg = sub.add_parser("stage")
+    p_stg.add_argument("--repo", default=str(DEFAULT_REPO))
+    p_stg.add_argument("--json", action="store_true")
+    p_stg.set_defaults(fn=cmd_stage)
+
+    p_pro = sub.add_parser("promote")
+    p_pro.add_argument("release_id", nargs="?", default=None)
+    p_pro.add_argument("--no-restart", action="store_true")
+    p_pro.add_argument("--json", action="store_true")
+    p_pro.set_defaults(fn=cmd_promote)
+
+    p_rb = sub.add_parser("rollback")
+    p_rb.add_argument("--no-restart", action="store_true")
+    p_rb.set_defaults(fn=cmd_rollback)
+
+    p_iu = sub.add_parser("install-unit")
+    p_iu.add_argument("--apply", action="store_true")
+    p_iu.set_defaults(fn=cmd_install_unit)
+
+    p_iw = sub.add_parser("install-window-unit")
+    p_iw.add_argument("--apply", action="store_true")
+    p_iw.set_defaults(fn=cmd_install_window_unit)
+
+    args = ap.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()
