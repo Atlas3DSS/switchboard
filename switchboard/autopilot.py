@@ -736,6 +736,22 @@ def _log_progress(hub, job):
     return latest_ts, "|".join(sig_parts)
 
 
+def _unit_is_frozen(hub, job):
+    """True iff `job['unit']` is currently cgroup-frozen (e.g. intentionally paused by fleet-priority)."""
+    if not job.get("host") or not job.get("unit"):
+        return False
+    try:
+        h = hosts.host(hosts.load_config(), job["host"])
+        rc, out, _ = hosts.run_on(
+            h,
+            f"systemctl --user show -p FreezerState --value -- {shlex.quote(job['unit'])} 2>/dev/null || true\n",
+            timeout=8,
+        )
+        return rc == 0 and (out or "").strip() == "frozen"
+    except Exception:
+        return False
+
+
 def _active_remote_children(hub, job):
     """Return sorted unique names of live non-zombie remote-driver processes (ssh/rsync/vastai/...) inside job's cgroup."""
     if not job.get("host") or not job.get("unit"):
@@ -925,6 +941,11 @@ def check_runaways(hub, *, use_local_fallback=False, local_call_fn=None):
             continue
         if log_sig:
             tr["log_sig"] = log_sig
+
+        if _unit_is_frozen(hub, j):
+            # Intentionally cgroup-frozen by fleet-priority; never stall-kill while paused.
+            tr["last_active_ts"] = now_s
+            continue
 
         remote_procs = _active_remote_children(hub, j)
         if remote_procs:

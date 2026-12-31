@@ -99,10 +99,20 @@ def iso_from_epoch(t):
 def epoch(iso):
     if not iso:
         return 0.0
+    s = str(iso).strip()
     try:
-        return datetime.strptime(iso[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+        t = s[:-1] + "+00:00" if s.endswith("Z") else s
+        if len(t) >= 5 and t[-5] in "+-" and t[-4:].isdigit():
+            t = t[:-2] + ":" + t[-2:]
+        dt = datetime.fromisoformat(t)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
     except ValueError:
-        return 0.0
+        try:
+            return datetime.strptime(s[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            return 0.0
 
 
 def new_id(prefix):
