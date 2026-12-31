@@ -151,7 +151,7 @@ class Store:
                           ("pid_start", "INTEGER"), ("brief_meta", "TEXT"), ("airlock_meta", "TEXT")):
             if col not in cols:
                 self.db.execute(f"ALTER TABLE messages ADD COLUMN {col} {decl}")
-        from . import airlock as _airlock, blind_review as _br, claims as _claims, coprocessor_axiom as _cax, gym as _gym, launch_profiles as _lp, league as _league, shape_radio as _sr, sop_metrics as _sop
+        from . import airlock as _airlock, blind_review as _br, claims as _claims, coprocessor_axiom as _cax, gym as _gym, launch_profiles as _lp, league as _league, obs_indist as _oi, shape_radio as _sr, sop_metrics as _sop
         self.db.execute(_claims.ATTESTS)
         self.db.execute(_claims.SCHEMA)
         self.db.execute(_airlock.BREAKS_SCHEMA)
@@ -160,6 +160,7 @@ class Store:
         _br.ensure_schema(self)
         _sr.ensure_schema(self)
         _sop.ensure_schema(self)
+        _oi.ensure_schema(self)
         _gym.ensure_schema(self)
         _lp.ensure_schema(self)
         _cax.ensure_schema(self)

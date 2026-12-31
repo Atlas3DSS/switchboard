@@ -2013,6 +2013,24 @@ def main():
     sop.add_argument("--observed-at", default=None)
     sop.add_argument("--reason", default=None)
     sop.add_argument("--json", action="store_true")
+    oip = sub.add_parser("obs-indist", help="opt-in Observational Indistinguishability paired alert (exact identical obs + distinct implied actions/outcomes)")
+    oip.add_argument("action", nargs="?", default="status", choices=("status", "wake-brief", "dry-run", "submit", "config", "resolve", "withdraw"))
+    oip.add_argument("target", nargs="?", default=None, help="alert id (oia-...) for resolve/withdraw")
+    oip.add_argument("--project", default=None)
+    oip.add_argument("--limit", type=int, default=20)
+    oip.add_argument("--all", action="store_true")
+    oip.add_argument("--file", default=None, help="path to JSON witness file")
+    oip.add_argument("--witness", default=None, help="inline JSON witness object")
+    oip.add_argument("--ignore-opt-in", action="store_true")
+    oip.add_argument("--enable", action="store_true")
+    oip.add_argument("--disable", action="store_true")
+    oip.add_argument("--seat", default=None, help="investigating seat (lead|middle|basement)")
+    oip.add_argument("--agent", default=None, help="explicit investigating agent id (empty clears)")
+    oip.add_argument("--quiet-window", default=None, help="quiet hours window HH:MM-HH:MM (default 23:45-07:00)")
+    oip.add_argument("--tz", default=None, help="IANA timezone (default America/Los_Angeles)")
+    oip.add_argument("--separating-ref", default=None, help="new separating evidence reference (required for resolve)")
+    oip.add_argument("--reason", default=None)
+    oip.add_argument("--json", action="store_true")
     mm = sub.add_parser("memory")
     mm.add_argument("entry", nargs="?", type=int)
     mm.add_argument("--project")
@@ -3930,6 +3948,46 @@ def main():
                 "division": args.division or "", "kind": "retract", "content_id": args.target or "",
                 "payload": {"target_event_id": args.target or "", "reason": args.reason or "retracted"}, "from": me(),
             }), indent=1))
+    elif args.cmd == "obs-indist":
+        pid = args.project or (call("GET", f"/api/context?{frm}&notes=0").get("project"))
+        act = args.action or "status"
+        if act == "status":
+            q = {"limit": str(int(args.limit or 20))}
+            if args.all:
+                q["all"] = "1"
+            print(json.dumps(call("GET", f"/api/projects/{pid}/obs-indist?" + urllib.parse.urlencode(q)), indent=1))
+        elif act == "wake-brief":
+            print(json.dumps(call("GET", f"/api/projects/{pid}/obs-indist/wake-brief"), indent=1))
+        elif act in ("dry-run", "submit"):
+            if args.file:
+                with open(args.file, "r", encoding="utf-8") as f:
+                    w = json.load(f)
+            elif args.witness:
+                w = json.loads(args.witness)
+            else:
+                sys.exit(f"sb obs-indist {act} (--file PATH | --witness JSON)")
+            b = {"witness": w, "from": me()}
+            if act == "dry-run" and args.ignore_opt_in:
+                b["ignore_opt_in"] = True
+            print(json.dumps(call("POST", f"/api/projects/{pid}/obs-indist/{act}", b), indent=1))
+        elif act == "config":
+            b = {"from": me()}
+            if args.enable:
+                b["enabled"] = True
+            elif args.disable:
+                b["enabled"] = False
+            if args.seat is not None:
+                b["investigating_seat"] = args.seat
+            if args.agent is not None:
+                b["investigating_agent"] = args.agent
+            if args.quiet_window is not None:
+                b["quiet_hours_window"] = args.quiet_window
+            if args.tz is not None:
+                b["quiet_hours_tz"] = args.tz
+            print(json.dumps(call("POST", f"/api/projects/{pid}/obs-indist/config", b), indent=1))
+        elif act in ("resolve", "withdraw"):
+            b = {"from": me(), "separating_evidence_ref": args.separating_ref or "", "reason": args.reason or ""}
+            print(json.dumps(call("POST", f"/api/projects/{pid}/obs-indist/{urllib.parse.quote(args.target or '')}/{act}", b), indent=1))
     elif args.cmd == "status":
         print(json.dumps(call("GET", f"/api/messages/{args.id}"), indent=1))
     return 0

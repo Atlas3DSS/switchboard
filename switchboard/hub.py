@@ -16,7 +16,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import accounts, airlock, autoclear, autopilot, barrier, blind_review, boardwatch, branches, chains, claims, collapse, collar, config, coprocessor_axiom, credits, discovery, exhausted, fieldnotes, fleet, ghost, gym, handoff, helpers, hosts, inbox, ingine, insights, jobs, kill, launch_profiles, league, leasedecay, ledger, memory, nlp_router, nodes, omni, oodpfa, oofda, orphans, provider_ban, queues, quota, rewind, schedules, seal, shape_radio, sop_metrics, spawner, subagent_guard, team, terminals, tokenrate, trace, vast, phone, retention, sessions, shared, sources, transcript, ws
+from . import accounts, airlock, autoclear, autopilot, barrier, blind_review, boardwatch, branches, chains, claims, collapse, collar, config, coprocessor_axiom, credits, discovery, exhausted, fieldnotes, fleet, ghost, gym, handoff, helpers, hosts, inbox, ingine, insights, jobs, kill, launch_profiles, league, leasedecay, ledger, memory, nlp_router, nodes, obs_indist, omni, oodpfa, oofda, orphans, provider_ban, queues, quota, rewind, schedules, seal, shape_radio, sop_metrics, spawner, subagent_guard, team, terminals, tokenrate, trace, vast, phone, retention, sessions, shared, sources, transcript, ws
 from .runner import Runner
 from .terminals import PROVIDERS, NeedsConfirm, Terminals, is_fable
 from .store import STATE, Store, epoch, iso_from_epoch, new_id, now, save_upload, upload_meta, upload_meta_checked, upload_path
@@ -1362,6 +1362,9 @@ class Hub:
         (re.compile(r"/api/projects/[^/]+/queue/[^/]+/resume"), "/api/projects/<id>/queue/<id>/resume"),
         (re.compile(r"/api/projects/[^/]+/queue/[^/]+/release"), "/api/projects/<id>/queue/<id>/release"),
         (re.compile(r"/api/projects/[^/]+/queue/[^/]+/retry"), "/api/projects/<id>/queue/<id>/retry"),
+        (re.compile(r"/api/projects/[^/]+/obs-indist"), "/api/projects/<id>/obs-indist"),
+        (re.compile(r"/api/projects/[^/]+/obs-indist/(?:wake-brief|dry-run|submit|config)"), "/api/projects/<id>/obs-indist/action"),
+        (re.compile(r"/api/projects/[^/]+/obs-indist/[^/]+/(?:resolve|withdraw)"), "/api/projects/<id>/obs-indist/<id>/action"),
         (re.compile(r"/api/projects/[^/]+/nodes/[^/]+"), "/api/projects/<id>/nodes/<id>"),
         (re.compile(r"/api/projects/[^/]+/nodes/pickup"), "/api/projects/<id>/nodes/pickup"),
         (re.compile(r"/api/projects/[^/]+/nodes/standardize"), "/api/projects/<id>/nodes/standardize"),
@@ -3707,6 +3710,17 @@ def make_handler(hub):
                     if not div:
                         raise ValueError("division query parameter is required for sop/replay")
                     return 200, sop_metrics.division_report(hub.s, pid, div)
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/obs-indist", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    return 200, obs_indist.status_view(
+                        hub, pid, include_all=qs.get("all") in ("1", "true"),
+                        limit=int(qs.get("limit") or 20),
+                    )
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/obs-indist/wake-brief", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    return 200, obs_indist.wake_brief_view(hub.s, pid)
                 if path == "/api/league/index":
                     return 200, league.build_index(hub.s, hub=hub, project=qs.get("project") or None)
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/league/index", path)
@@ -5111,6 +5125,36 @@ def make_handler(hub):
                         b.get("payload") if isinstance(b.get("payload"), dict) else b,
                         round_id=str(b.get("round_id") or ""), content_id=str(b.get("content_id") or ""),
                         observed_at=str(b.get("observed_at") or ""), actor=actor,
+                    )
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/obs-indist/dry-run", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(self.viewer, m.group(1), read=True)
+                    return 200, obs_indist.submit_witness(
+                        hub, pid, b.get("witness") if isinstance(b.get("witness"), dict) else b,
+                        dry_run=True, actor=actor, ignore_opt_in=bool(b.get("ignore_opt_in")),
+                    )
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/obs-indist/submit", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(self.viewer, m.group(1), read=False)
+                    return 200, obs_indist.submit_witness(
+                        hub, pid, b.get("witness") if isinstance(b.get("witness"), dict) else b,
+                        dry_run=False, actor=actor,
+                    )
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/obs-indist/config", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(self.viewer, m.group(1), read=False)
+                    return 200, obs_indist.set_config(hub.s, pid, b, actor=actor)
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/obs-indist/([\w.-]+)/(resolve|withdraw)", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(self.viewer, m.group(1), read=False)
+                    return 200, obs_indist.resolve_alert(
+                        hub.s, pid, m.group(2), m.group(3),
+                        separating_evidence_ref=str(b.get("separating_evidence_ref") or ""),
+                        reason=str(b.get("reason") or ""), actor=actor,
                     )
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/gym/records", path)
                 if m:

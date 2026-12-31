@@ -8800,6 +8800,12 @@ def tick(hub, *, project=None, dry_run=False):
         radio_res = _sr.tick(hub, project=project, dry_run=dry_run)
     except Exception:
         radio_res = None
+    oi_res = None
+    try:
+        from . import obs_indist as _oi
+        oi_res = _oi.tick(hub, project=project, dry_run=dry_run)
+    except Exception:
+        oi_res = None
     index_sync = None
     if not dry_run:
         try:
@@ -8811,6 +8817,8 @@ def tick(hub, *, project=None, dry_run=False):
         out["blind_review"] = blind_res
     if radio_res is not None:
         out["shape_radio"] = radio_res
+    if oi_res is not None:
+        out["obs_indist"] = oi_res
     if index_sync is not None:
         out["index_sync"] = index_sync
     return out
