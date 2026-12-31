@@ -85,28 +85,37 @@
     return (ps[0] && ps[0].id) || 'default';
   }
 
-  /* ===================== FIRST-CLASS LEAGUE VIEW (#/league[/:pid]) ===================== */
-  function leagueView(initialPid) {
+  /* ===================== FIRST-CLASS LEAGUE VIEW (#/league[/:pid][/view/:vid]) ===================== */
+  function leagueView(initialPid, initialViewId) {
     let pid = defaultProject(initialPid, 'sb.league.pid');
-    let tab = lsGet('sb.league.tab', 'divisions');
+    let tab = initialViewId ? 'views' : lsGet('sb.league.tab', 'divisions');
     let selectedDiv = lsGet('sb.league.div.' + pid, '');
+    let selectedViewId = initialViewId || lsGet('sb.league.view.' + pid, '');
+    let selectedViewTab = '';
+    let viewHistory = [];
     let filterText = '';
     let alive = true;
-    let state = { board: null, nogoods: [], pockets: [], advisories: [], tattles: [], gymLinks: [] };
+    let state = { board: null, nogoods: [], pockets: [], advisories: [], tattles: [], gymLinks: [], viewsMeta: { views: [], errors: [], default_view: '' }, activeView: null, viewErr: '' };
 
     const projSel = h('select', { class: 'gl-select', 'aria-label': 'Project' });
-    const searchInp = h('input', { class: 'gl-search', type: 'search', placeholder: 'Filter divisions, entries, regimes, witnesses…' });
+    const searchInp = h('input', { class: 'gl-search', type: 'search', placeholder: 'Filter divisions, entries, regimes, views, witnesses…' });
     const refreshBtn = h('button', { class: 'btn', type: 'button', text: 'Refresh' });
     const gymLink = h('a', { class: 'btn', href: '#/gym/' + enc(pid), text: 'Open Gym / Cantorians →' });
     const statusStrip = h('div', { class: 'lg-strip' });
     const attentionBox = h('div', { class: 'lg-attn-row' });
     const tabBtns = {};
-    for (const [k, lbl] of [['divisions', 'Divisions'], ['nogoods', 'Brine Nogoods'], ['pockets', 'Carryover Pockets'], ['birds', 'Birds']]) {
+    for (const [k, lbl] of [['divisions', 'Divisions'], ['views', 'Research Views'], ['nogoods', 'Brine Nogoods'], ['pockets', 'Carryover Pockets'], ['birds', 'Birds']]) {
       tabBtns[k] = h('button', {
         type: 'button',
         class: 'btn' + (tab === k ? ' on' : ''),
         text: lbl,
-        onclick: () => { tab = k; lsSet('sb.league.tab', k); updateTabs(); renderBody(); },
+        onclick: () => {
+          tab = k;
+          lsSet('sb.league.tab', k);
+          updateTabs();
+          if (k === 'views') loadSelectedView();
+          else renderBody();
+        },
       });
     }
     const listEl = h('div', { class: 'gl-list' });
@@ -152,6 +161,9 @@
       pid = projSel.value;
       lsSet('sb.league.pid', pid);
       selectedDiv = lsGet('sb.league.div.' + pid, '');
+      selectedViewId = lsGet('sb.league.view.' + pid, '');
+      selectedViewTab = '';
+      viewHistory = [];
       const target = '#/league/' + enc(pid);
       if (location.hash !== target) history.replaceState(null, '', target);
       syncProjects();
@@ -160,19 +172,64 @@
     searchInp.addEventListener('input', () => { filterText = searchInp.value.trim().toLowerCase(); renderBody(); });
     refreshBtn.addEventListener('click', () => loadAll());
 
+    async function loadSelectedView() {
+      const meta = state.viewsMeta || { views: [], errors: [], default_view: '' };
+      const list = meta.views || [];
+      if (!list.length) {
+        state.activeView = null;
+        state.viewErr = '';
+        renderBody();
+        return;
+      }
+      if (!selectedViewId || !list.some((x) => x.id === selectedViewId)) {
+        selectedViewId = (meta.default_view && list.some((x) => x.id === meta.default_view)) ? meta.default_view : list[0].id;
+      }
+      lsSet('sb.league.view.' + pid, selectedViewId);
+      const target = `#/league/${enc(pid)}/view/${enc(selectedViewId)}`;
+      if (tab === 'views' && location.hash !== target) history.replaceState(null, '', target);
+      try {
+        const res = await apiReq('GET', `/projects/${enc(pid)}/league/views/${enc(selectedViewId)}`);
+        if (!alive) return;
+        state.activeView = (res && res.view) || null;
+        state.viewErr = '';
+      } catch (e) {
+        if (!alive) return;
+        state.activeView = null;
+        state.viewErr = e.message || String(e);
+      }
+      renderBody();
+    }
+
+    function navigateView(nextId, nextTab) {
+      if (!nextId) return;
+      if (selectedViewId && selectedViewId !== nextId) {
+        const curMeta = (state.viewsMeta && state.viewsMeta.views || []).find((x) => x.id === selectedViewId);
+        viewHistory.push({ id: selectedViewId, title: (curMeta && curMeta.title) || selectedViewId });
+        if (viewHistory.length > 20) viewHistory.shift();
+      }
+      selectedViewId = nextId;
+      selectedViewTab = nextTab || '';
+      tab = 'views';
+      lsSet('sb.league.tab', 'views');
+      updateTabs();
+      loadSelectedView();
+    }
+
     async function loadAll() {
       if (!pid) return;
       syncProjects();
       try {
-        const [board, ng, pk, adv, tat, gym] = await Promise.all([
+        const [board, ng, pk, adv, tat, gym, viewsMeta] = await Promise.all([
           apiReq('GET', `/projects/${enc(pid)}/league`).catch(() => null),
           apiReq('GET', `/projects/${enc(pid)}/league/nogoods`).catch(() => ({ nogoods: [] })),
           apiReq('GET', `/projects/${enc(pid)}/league/pockets`).catch(() => ({ pockets: [] })),
           apiReq('GET', `/projects/${enc(pid)}/league/advisories`).catch(() => ({ advisories: [] })),
           apiReq('GET', `/projects/${enc(pid)}/league/tattles`).catch(() => ({ tattles: [] })),
           apiReq('GET', `/projects/${enc(pid)}/gym/records?kind=cantorian`).catch(() => ({ records: [] })),
+          apiReq('GET', `/projects/${enc(pid)}/league/views`).catch(() => ({ views: [], errors: [], default_view: '' })),
         ]);
         if (!alive) return;
+        const vm = viewsMeta || { views: [], errors: [], default_view: '' };
         state = {
           board: board || {},
           nogoods: (ng && (ng.nogoods || ng.items)) || (board && board.nogoods) || [],
@@ -181,10 +238,16 @@
           tattles: (tat && (tat.tattles || tat.items)) || [],
           cantorians: (gym && gym.records) || [],
           cursor: (gym && gym.cursor) || 0,
+          viewsMeta: vm,
+          activeView: state.activeView,
+          viewErr: '',
         };
+        const vCnt = (vm.views || []).length;
+        tabBtns.views.textContent = vCnt ? `Research Views (${vCnt})` : 'Research Views';
         renderStrip();
         renderAttention();
-        renderBody();
+        if (tab === 'views') await loadSelectedView();
+        else renderBody();
       } catch (err) {
         if (!alive) return;
         detailEl.replaceChildren(h('p', { class: 'muted', text: 'Could not load League: ' + (err.message || err) }));
@@ -204,6 +267,7 @@
         ['project', pid],
         ['env', loop.env_mode || 'default'],
         ['divisions', String(divs.length)],
+        ['views', String(((state.viewsMeta && state.viewsMeta.views) || []).length)],
         ['nogoods', String(state.nogoods.length)],
         ['pockets', `${state.pockets.length}${unported.length ? ` (${unported.length} unported)` : ''}`],
         ['advisories', `${openAdv.length}/2`],
@@ -288,6 +352,78 @@
       detailEl.replaceChildren();
       const b = state.board || {};
       const q = filterText;
+
+      if (tab === 'views') {
+        const vm = state.viewsMeta || { views: [], errors: [] };
+        const allViews = vm.views || [];
+        const items = allViews.filter((v) => !q || `${v.id} ${v.title} ${v.subtitle || ''} ${v.section || ''} ${v.division || ''} ${v.status || ''}`.toLowerCase().includes(q));
+        if (!allViews.length) {
+          listEl.append(h('p', { class: 'muted pad', text: 'No project-local Research Views configured.' }));
+          detailEl.append(
+            h('h2', { class: 'gl-dh2', text: 'Research Views (Pure Typed JSON)' }),
+            h('p', { class: 'muted', text: 'Add a project-local manifest at .switchboard/league_views.json (schema sb_league_views_manifest_v1) or register views via `sb league-views register` to display KPIs, comparison tables, multi-series SVG charts, matrices, timelines, drilldowns, and live sb_local_checks_v1 status right inside League.' }),
+          );
+          if ((vm.errors || []).length) {
+            detailEl.append(h('div', { class: 'lv-callout lv-b-warn' },
+              h('div', { class: 'lv-callout-h', text: `Validation notices (${vm.errors.length})` }),
+              h('ul', { class: 'lv-ul' }, ...vm.errors.map((er) => h('li', { text: `${er.id || er.relpath || er.source}: ${er.error}` }))),
+            ));
+          }
+          return;
+        }
+        const groups = new Map();
+        for (const v of items) {
+          const gk = v.pinned ? 'Pinned / Home' : (v.section || 'Views');
+          if (!groups.has(gk)) groups.set(gk, []);
+          groups.get(gk).push(v);
+        }
+        if (!items.length) listEl.append(h('p', { class: 'muted pad', text: 'No views match filter.' }));
+        for (const [gName, gItems] of groups.entries()) {
+          listEl.append(h('div', { class: 'lv-nav-sec', text: `${gName} (${gItems.length})` }));
+          for (const v of gItems) {
+            const on = v.id === selectedViewId;
+            const stCls = v.status === 'fail' ? 'high' : (v.status === 'warn' ? 'med' : 'low');
+            listEl.append(h('button', {
+              type: 'button',
+              class: 'gl-row' + (on ? ' on' : ''),
+              onclick: () => { selectedViewId = v.id; selectedViewTab = ''; viewHistory = []; loadSelectedView(); },
+            },
+              h('div', { class: 'gl-row-top' },
+                v.home ? h('span', { class: 'lv-pin-tag', text: 'HOME' }) : (v.pinned ? h('span', { class: 'lv-pin-tag', text: 'PIN' }) : null),
+                h('span', { class: 'gl-id', text: v.id }),
+                h('span', { class: 'gl-risk ' + stCls, text: (v.status || 'ok').toUpperCase() }),
+              ),
+              h('div', { class: 'gl-row-term', text: v.title }),
+              v.subtitle ? h('div', { class: 'muted small', text: v.subtitle.slice(0, 96) }) : null,
+            ));
+          }
+        }
+        if ((vm.errors || []).length) {
+          listEl.append(h('div', { class: 'lv-nav-err', text: `${vm.errors.length} view file(s) failed validation (isolated)` }));
+        }
+        if (state.viewErr) {
+          detailEl.append(h('div', { class: 'lv-callout lv-b-fail' },
+            h('div', { class: 'lv-callout-h', text: 'Could not load view ' + selectedViewId }),
+            h('p', { class: 'gl-sec-p', text: state.viewErr }),
+          ));
+        } else if (state.activeView && window.SwitchboardLeagueViews) {
+          const prev = viewHistory.length ? viewHistory[viewHistory.length - 1] : null;
+          detailEl.append(window.SwitchboardLeagueViews.renderView(state.activeView, {
+            initialTab: selectedViewTab,
+            onNavigate: navigateView,
+            onBack: prev ? () => {
+              const p = viewHistory.pop();
+              selectedViewId = p.id;
+              selectedViewTab = '';
+              loadSelectedView();
+            } : null,
+            backLabel: prev ? prev.title : '',
+          }));
+        } else {
+          detailEl.append(h('p', { class: 'muted', text: 'Loading view…' }));
+        }
+        return;
+      }
 
       if (tab === 'nogoods') {
         const items = state.nogoods.filter((n) => !q || JSON.stringify(n).toLowerCase().includes(q));
@@ -487,13 +623,25 @@
       el,
       _kind: 'league',
       title: 'League',
-      select(newPid) {
+      select(newPid, newViewId) {
+        let changed = false;
         if (newPid && newPid !== pid) {
           pid = newPid;
           lsSet('sb.league.pid', pid);
           selectedDiv = lsGet('sb.league.div.' + pid, '');
-          loadAll();
+          selectedViewId = newViewId || lsGet('sb.league.view.' + pid, '');
+          viewHistory = [];
+          changed = true;
         }
+        if (newViewId) {
+          selectedViewId = newViewId;
+          tab = 'views';
+          lsSet('sb.league.tab', 'views');
+          updateTabs();
+          if (changed) loadAll(); else loadSelectedView();
+          return;
+        }
+        if (changed) loadAll();
       },
       update() { syncProjects(); },
       start() { syncProjects(); loadAll(); },

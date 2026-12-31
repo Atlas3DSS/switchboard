@@ -3464,8 +3464,8 @@ $('#tb-phone').addEventListener('click', phoneDialog);
 function parseRoute() {
   const ins = location.hash.match(/^#\/insights(?:\/([^/]+))?/);
   if (ins) return { pid: null, insights: ins[1] ? decodeURIComponent(ins[1]) : '' };
-  const lg = location.hash.match(/^#\/league(?:\/([^/]+))?/);
-  if (lg) return { pid: null, league: lg[1] ? decodeURIComponent(lg[1]) : '' };
+  const lg = location.hash.match(/^#\/league(?:\/([^/]+))?(?:\/view\/([^/]+))?/);
+  if (lg) return { pid: null, league: lg[1] ? decodeURIComponent(lg[1]) : '', leagueView: lg[2] ? decodeURIComponent(lg[2]) : '' };
   const gm = location.hash.match(/^#\/gym(?:\/([^/]+))?(?:\/([^/]+))?/);
   if (gm) return { pid: null, gym: gm[1] ? decodeURIComponent(gm[1]) : '', gymRec: gm[2] ? decodeURIComponent(gm[2]) : '' };
   const m = location.hash.match(/^#\/p\/([^/]+)(?:\/([^/]+))?/);
@@ -3478,11 +3478,11 @@ function route() {
   const own = r.aid && S.agents.get(r.aid);
   if (own && own.project !== r.pid) { location.hash = agentHref(own); return; }  // an agent opens on its own project only
   if (r.pid && S.view && S.view.pid === r.pid) { S.view.select(r.aid); return; }
-  if (r.league !== undefined && S.view && S.view._kind === 'league') { S.view.select(r.league); return; }
+  if (r.league !== undefined && S.view && S.view._kind === 'league') { S.view.select(r.league, r.leagueView || ''); return; }
   if (r.gym !== undefined && S.view && S.view._kind === 'gym') { S.view.select(r.gym, r.gymRec); return; }
   if (S.view) S.view.destroy();
   if (r.league !== undefined && window.SwitchboardLeagueGym) {
-    S.view = window.SwitchboardLeagueGym.leagueView(r.league);
+    S.view = window.SwitchboardLeagueGym.leagueView(r.league, r.leagueView || '');
     app.className = 'app'; app.replaceChildren(S.view.el); INBOX.scope(r.league || null);
     S.view.start(); document.title = (r.league ? r.league + ' · ' : '') + 'League · Switchboard'; return;
   }

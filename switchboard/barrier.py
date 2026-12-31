@@ -36,6 +36,7 @@ _ROUTES = {
         /api/projects/{_ID}/league/corridor /api/projects/{_ID}/league/pockets /api/projects/{_ID}/league/publish /api/projects/{_ID}/league/publish-check
         /api/projects/{_ID}/league/advisories /api/projects/{_ID}/league/advisories/{_ID}
         /api/projects/{_ID}/league/tattles /api/projects/{_ID}/league/index /api/projects/{_ID}/league/index/relate
+        /api/projects/{_ID}/league/views /api/projects/{_ID}/league/views/{_ID}
         /api/projects/{_ID}/blind-review /api/projects/{_ID}/blind-review/{_ID}
         /api/projects/{_ID}/radio /api/projects/{_ID}/radio/(?:wakeup|evidence)
         /api/projects/{_ID}/sop /api/projects/{_ID}/sop/replay
@@ -67,6 +68,7 @@ _ROUTES = {
         /api/projects/{_ID}/league/(?:divisions|entries|nogoods|import|closeout|loop|corridor|pockets|ingest|publish-check|advisories)
         /api/projects/{_ID}/league/advisories/{_ID}/(?:accept-for-review|defer)
         /api/projects/{_ID}/league/tattles/dry-run
+        /api/projects/{_ID}/league/views/(?:validate|register) /api/projects/{_ID}/league/views/{_ID}/remove
         /api/projects/{_ID}/blind-review/(?:dry-run|config) /api/projects/{_ID}/blind-review/{_ID}/cancel
         /api/projects/{_ID}/radio/(?:dry-run|config|sleep|evidence)
         /api/projects/{_ID}/radio/evidence/{_ID}/update
