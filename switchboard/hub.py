@@ -16,7 +16,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import accounts, airlock, autoclear, autopilot, barrier, blind_review, boardwatch, branches, chains, claims, collapse, collar, config, coprocessor_axiom, credits, discovery, exhausted, fieldnotes, fleet, ghost, gym, handoff, helpers, hosts, inbox, ingine, insights, jobs, kill, launch_profiles, league, leasedecay, ledger, memory, nlp_router, nodes, omni, oodpfa, oofda, orphans, provider_ban, queues, quota, rewind, schedules, seal, spawner, subagent_guard, team, terminals, tokenrate, trace, vast, phone, retention, sessions, shared, sources, transcript, ws
+from . import accounts, airlock, autoclear, autopilot, barrier, blind_review, boardwatch, branches, chains, claims, collapse, collar, config, coprocessor_axiom, credits, discovery, exhausted, fieldnotes, fleet, ghost, gym, handoff, helpers, hosts, inbox, ingine, insights, jobs, kill, launch_profiles, league, leasedecay, ledger, memory, nlp_router, nodes, omni, oodpfa, oofda, orphans, provider_ban, queues, quota, rewind, schedules, seal, shape_radio, spawner, subagent_guard, team, terminals, tokenrate, trace, vast, phone, retention, sessions, shared, sources, transcript, ws
 from .runner import Runner
 from .terminals import PROVIDERS, NeedsConfirm, Terminals, is_fable
 from .store import STATE, Store, epoch, iso_from_epoch, new_id, now, save_upload, upload_meta, upload_meta_checked, upload_path
@@ -3680,6 +3680,22 @@ def make_handler(hub):
                 if m:
                     pid = hub.context_scope(viewer, m.group(1), read=True)
                     return 200, blind_review.get_trio(hub.s, pid, m.group(2), include_packets=qs.get("packets") in ("1", "true"))
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/radio", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    return 200, shape_radio.status_view(hub, pid, include_all=qs.get("all") in ("1", "true"), limit=int(qs.get("limit") or 20))
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/radio/wakeup", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    cfg = shape_radio.get_config(hub.s, pid)
+                    return 200, shape_radio.build_wakeup_brief(hub.s, pid, max_items=int(qs.get("limit") or cfg["max_wakeup_brief_items"]))
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/radio/evidence", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    return 200, {"schema": shape_radio.SCHEMA_VERSION, "project": pid,
+                                 "evidence": shape_radio.list_evidence_records(hub.s, pid, division=qs.get("division") or None,
+                                                                               include_retracted=qs.get("all") in ("1", "true"),
+                                                                               limit=int(qs.get("limit") or 50))}
                 if path == "/api/league/index":
                     return 200, league.build_index(hub.s, hub=hub, project=qs.get("project") or None)
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/league/index", path)
@@ -5036,6 +5052,40 @@ def make_handler(hub):
                     actor = self.viewer or b.get("from") or "owner"
                     pid = hub.context_scope(self.viewer, m.group(1), read=False)
                     return 200, blind_review.cancel_trio(hub.s, pid, m.group(2), reason=str(b.get("reason") or "cancelled"), actor=actor)
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/radio/dry-run", path)
+                if m:
+                    pid = hub.context_scope(self.viewer, m.group(1), read=True)
+                    return 200, shape_radio.tick(hub, project=pid, dry_run=True, ignore_opt_in=bool(b.get("ignore_opt_in")))
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/radio/config", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(self.viewer, m.group(1), read=False)
+                    return 200, shape_radio.set_config(hub.s, pid, b, actor=actor)
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/radio/sleep", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(self.viewer, m.group(1), read=False)
+                    return 200, shape_radio.set_sleep_mode(hub, pid, b.get("action", ""), hours=b.get("hours"),
+                                                           window=b.get("window"), tz=b.get("tz"), nightly=b.get("nightly"), actor=actor)
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/radio/evidence", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(self.viewer, m.group(1), read=False)
+                    return 200, shape_radio.add_evidence_record(hub.s, pid, b, actor=actor)
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/radio/evidence/([\w.-]+)/update", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(self.viewer, m.group(1), read=False)
+                    return 200, shape_radio.update_evidence_record(hub.s, pid, m.group(2), b, actor=actor)
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/radio/nudges/([\w.-]+)/(ack|defer|resolve|retract)", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(self.viewer, m.group(1), read=False)
+                    return 200, shape_radio.decide_nudge(
+                        hub.s, pid, m.group(2), m.group(3), note=str(b.get("note") or ""),
+                        later_outcome_ref=str(b.get("later_outcome_ref") or ""),
+                        later_outcome=b.get("later_outcome") if isinstance(b.get("later_outcome"), dict) else None, actor=actor,
+                    )
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/gym/records", path)
                 if m:
                     actor = self.viewer or b.get("from") or "owner"

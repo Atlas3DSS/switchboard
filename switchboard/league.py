@@ -8794,6 +8794,12 @@ def tick(hub, *, project=None, dry_run=False):
         blind_res = _br.tick(hub, project=project, dry_run=dry_run)
     except Exception:
         blind_res = None
+    radio_res = None
+    try:
+        from . import shape_radio as _sr
+        radio_res = _sr.tick(hub, project=project, dry_run=dry_run)
+    except Exception:
+        radio_res = None
     index_sync = None
     if not dry_run:
         try:
@@ -8803,6 +8809,8 @@ def tick(hub, *, project=None, dry_run=False):
     out = {"created": created, "delivered": delivered, "native_advisories": native_produced, "tattles": tattle_results, "dry_run": bool(dry_run)}
     if blind_res is not None:
         out["blind_review"] = blind_res
+    if radio_res is not None:
+        out["shape_radio"] = radio_res
     if index_sync is not None:
         out["index_sync"] = index_sync
     return out

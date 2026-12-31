@@ -1936,6 +1936,52 @@ def main():
     brp.add_argument("--divisions", default=None)
     brp.add_argument("--reason", default=None)
     brp.add_argument("--json", action="store_true")
+    rdp = sub.add_parser("radio", help="opt-in per-seat shape radio meters/nudges & DST-aware nightly sleep mode (review-only)")
+    rdp.add_argument("action", nargs="?", default="status", choices=("status", "dry-run", "wakeup", "config", "sleep", "evidence", "ack", "defer", "resolve", "retract"))
+    rdp.add_argument("target", nargs="?", default=None)
+    rdp.add_argument("arg2", nargs="?", default=None)
+    rdp.add_argument("--project", default=None)
+    rdp.add_argument("--division", default=None)
+    rdp.add_argument("--limit", type=int, default=20)
+    rdp.add_argument("--all", action="store_true")
+    rdp.add_argument("--ignore-opt-in", action="store_true")
+    rdp.add_argument("--enable", action="store_true")
+    rdp.add_argument("--disable", action="store_true")
+    rdp.add_argument("--active-seats", default=None)
+    rdp.add_argument("--material-floor", type=float, default=None)
+    rdp.add_argument("--material-floors", default=None)
+    rdp.add_argument("--cooldown", type=float, default=None)
+    rdp.add_argument("--max-open", type=int, default=None)
+    rdp.add_argument("--max-overnight-nudges", type=int, default=None)
+    rdp.add_argument("--max-overnight-tokens", type=int, default=None)
+    rdp.add_argument("--max-overnight-jobs", type=int, default=None)
+    rdp.add_argument("--window", default=None)
+    rdp.add_argument("--tz", default=None)
+    rdp.add_argument("--nightly", action="store_true")
+    rdp.add_argument("--hours", type=float, default=None)
+    rdp.add_argument("--divisions", default=None)
+    rdp.add_argument("--units", default=None)
+    rdp.add_argument("--direction", choices=("min", "max"), default=None)
+    rdp.add_argument("--obs-status", choices=("measured", "measured_zero", "pending", "unknown", "invalid"), default=None)
+    rdp.add_argument("--series-id", default=None)
+    rdp.add_argument("--entry-id", default=None)
+    rdp.add_argument("--window-id", default=None)
+    rdp.add_argument("--phase-id", default=None)
+    rdp.add_argument("--source-id", default=None)
+    rdp.add_argument("--observed-at", default=None)
+    rdp.add_argument("--value", type=float, default=None)
+    rdp.add_argument("--cost-or-size", type=float, default=None)
+    rdp.add_argument("--error-value", type=float, default=None)
+    rdp.add_argument("--proxy-delta", type=float, default=None)
+    rdp.add_argument("--outcome-delta", type=float, default=None)
+    rdp.add_argument("--recovery-delta", type=float, default=None)
+    rdp.add_argument("--seam-delta", type=float, default=None)
+    rdp.add_argument("--receipt-sha256", default=None)
+    rdp.add_argument("--hard-fail", action="store_true")
+    rdp.add_argument("--note", default=None)
+    rdp.add_argument("--later-outcome-ref", default=None)
+    rdp.add_argument("--later-outcome", default=None)
+    rdp.add_argument("--json", action="store_true")
     mm = sub.add_parser("memory")
     mm.add_argument("entry", nargs="?", type=int)
     mm.add_argument("--project")
@@ -3712,6 +3758,89 @@ def main():
                 sys.exit("sb blind-review cancel <trio-id>")
             print(json.dumps(call("POST", f"/api/projects/{pid}/blind-review/{urllib.parse.quote(args.target)}/cancel",
                                   {"reason": args.reason or "cancelled", "from": me()}), indent=1))
+    elif args.cmd == "radio":
+        pid = args.project or (call("GET", f"/api/context?{frm}&notes=0").get("project"))
+        act = args.action or "status"
+        if act == "status":
+            q = {"limit": str(int(args.limit or 20))}
+            if args.all:
+                q["all"] = "1"
+            print(json.dumps(call("GET", f"/api/projects/{pid}/radio?" + urllib.parse.urlencode(q)), indent=1))
+        elif act == "dry-run":
+            print(json.dumps(call("POST", f"/api/projects/{pid}/radio/dry-run", {"ignore_opt_in": bool(args.ignore_opt_in), "from": me()}), indent=1))
+        elif act == "wakeup":
+            print(json.dumps(call("GET", f"/api/projects/{pid}/radio/wakeup?limit={int(args.limit or 5)}"), indent=1))
+        elif act == "config":
+            b = {"from": me()}
+            if args.enable:
+                b["enabled"] = True
+            elif args.disable:
+                b["enabled"] = False
+            if args.active_seats is not None:
+                b["active_nudge_seats"] = [x.strip() for x in args.active_seats.split(",") if x.strip()]
+            if args.material_floors is not None:
+                b["material_floors"] = json.loads(args.material_floors)
+            for k, v in (("material_delta_floor", args.material_floor), ("cooldown_minutes", args.cooldown),
+                         ("max_open_nudges_per_seat", args.max_open), ("max_overnight_nudges", args.max_overnight_nudges),
+                         ("max_overnight_review_tokens", args.max_overnight_tokens), ("max_overnight_local_jobs", args.max_overnight_jobs),
+                         ("sleep_window_local", args.window), ("sleep_tz", args.tz)):
+                if v is not None:
+                    b[k] = v
+            if args.nightly:
+                b["sleep_nightly"] = True
+            if args.divisions is not None:
+                b["divisions"] = [d.strip() for d in args.divisions.split(",") if d.strip()]
+            print(json.dumps(call("POST", f"/api/projects/{pid}/radio/config", b), indent=1))
+        elif act == "sleep":
+            b = {"action": (args.target or "").strip().lower(), "from": me()}
+            for k, v in (("hours", args.hours), ("window", args.window), ("tz", args.tz)):
+                if v is not None:
+                    b[k] = v
+            if args.nightly:
+                b["nightly"] = True
+            print(json.dumps(call("POST", f"/api/projects/{pid}/radio/sleep", b), indent=1))
+        elif act == "evidence":
+            sub_act = (args.target or "list").strip().lower()
+            if sub_act == "list":
+                q = {"limit": str(int(args.limit or 50))}
+                if args.division:
+                    q["division"] = args.division
+                if args.all:
+                    q["all"] = "1"
+                print(json.dumps(call("GET", f"/api/projects/{pid}/radio/evidence?" + urllib.parse.urlencode(q)), indent=1))
+            elif sub_act == "add":
+                b = {"from": me(), "division": args.division or "", "units": args.units or "",
+                     "observation_status": args.obs_status or "unknown", "window_id": args.window_id or "",
+                     "phase_id": args.phase_id or "", "source_id": args.source_id or "", "series_id": args.series_id or "",
+                     "entry_id": args.entry_id or "", "observed_at": args.observed_at or "",
+                     "metric_direction": args.direction or "", "receipt_sha256": args.receipt_sha256 or "",
+                     "later_outcome_ref": args.later_outcome_ref or "", "hard_fail": bool(args.hard_fail)}
+                for k, v in (("primary_value", args.value), ("cost_or_size", args.cost_or_size), ("error_value", args.error_value),
+                             ("proxy_delta", args.proxy_delta), ("outcome_delta", args.outcome_delta),
+                             ("recovery_delta", args.recovery_delta), ("seam_delta", args.seam_delta)):
+                    if v is not None:
+                        b[k] = v
+                print(json.dumps(call("POST", f"/api/projects/{pid}/radio/evidence", b), indent=1))
+            elif sub_act in ("resolve", "retract", "link-outcome"):
+                b = {"from": me()}
+                if sub_act == "resolve":
+                    b["resolution_status"] = "RESOLVED"
+                elif sub_act == "retract":
+                    b["resolution_status"] = "RETRACTED"
+                if args.note is not None:
+                    b["resolution_note"] = args.note
+                if args.later_outcome_ref is not None:
+                    b["later_outcome_ref"] = args.later_outcome_ref
+                if args.later_outcome is not None:
+                    b["later_outcome"] = json.loads(args.later_outcome)
+                print(json.dumps(call("POST", f"/api/projects/{pid}/radio/evidence/{urllib.parse.quote(args.arg2 or '')}/update", b), indent=1))
+        elif act in ("ack", "defer", "resolve", "retract"):
+            b = {"note": args.note or "", "from": me()}
+            if args.later_outcome_ref:
+                b["later_outcome_ref"] = args.later_outcome_ref
+            if args.later_outcome:
+                b["later_outcome"] = json.loads(args.later_outcome)
+            print(json.dumps(call("POST", f"/api/projects/{pid}/radio/nudges/{urllib.parse.quote(args.target or '')}/{act}", b), indent=1))
     elif args.cmd == "status":
         print(json.dumps(call("GET", f"/api/messages/{args.id}"), indent=1))
     return 0
