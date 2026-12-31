@@ -706,6 +706,7 @@ def dry_run_check(hub, project, name, *, now_s=None):
         raise LookupError(f"local check {name!r} not found in project {project!r}")
     spec = _spec_view(row)
     halted = _is_halted(hub)
+    devbox_ok, devbox_err, _ = _devbox_available(hub)
     in_flight = _has_in_flight(hub.s, row)
     _, pin_err = verify_pinned_script(spec["project_root"], spec["script_relpath"], spec["entry_sha256"])
 
@@ -724,6 +725,8 @@ def dry_run_check(hub, project, name, *, now_s=None):
 
     if halted:
         decision = "would_skip_halt"
+    elif not devbox_ok:
+        decision = "would_defer_host_unavailable"
     elif in_flight:
         decision = "would_skip_in_flight"
     elif pin_err:
@@ -743,6 +746,8 @@ def dry_run_check(hub, project, name, *, now_s=None):
         "enabled": spec["enabled"],
         "paused": spec["paused"],
         "decision": decision,
+        "devbox_ok": devbox_ok,
+        "devbox_error": devbox_err,
         "halted": halted,
         "in_flight": bool(in_flight),
         "pin_ok": not bool(pin_err),
@@ -930,8 +935,24 @@ def _reconcile_running(hub, project=None, *, now_ep=None):
     return reconciled
 
 
+def _devbox_available(hub):
+    """True iff local host `devbox` is configured and reachable (zero remote fallback allowed)."""
+    try:
+        cfg = hosts.load_config()
+    except Exception:
+        cfg = {"hosts": [{"name": "devbox"}]}
+    hnames = [h.get("name") for h in (cfg.get("hosts") or []) if h.get("name")]
+    if "devbox" not in hnames:
+        return False, "devbox_not_in_hosts_config", []
+    other_hosts = sorted(n for n in hnames if n != "devbox")
+    hrow = hub.s.one("SELECT ok, error FROM hosts WHERE name='devbox'")
+    if hrow is not None and not int(hrow.get("ok") or 0):
+        return False, f"devbox_unavailable({hrow.get('error') or 'unreachable'})", other_hosts
+    return True, "", other_hosts
+
+
 def _record_skip_or_error(store, spec_row, slot, status, *, now_ep, next_run_at, input_hash="", composite_hash="",
-                          file_count=0, total_input_bytes=0, error=""):
+                          file_count=0, total_input_bytes=0, error="", preserve_schedule=False):
     ts = iso_from_epoch(now_ep)
     rid = new_id("lcr")
     with store.tx():
@@ -946,54 +967,72 @@ def _record_skip_or_error(store, spec_row, slot, status, *, now_ep, next_run_at,
              int(file_count), int(total_input_bytes), str(error or "")[:400], ts, ts, ts),
         )
         # Never overwrite last_completed_* on skip or error!
-        store.x(
-            "UPDATE local_check_specs SET last_run_at=?, last_status=?, next_run_at=?, updated_at=? WHERE id=?",
-            (ts, status, next_run_at, ts, spec_row["id"]),
-        )
+        if preserve_schedule:
+            store.x(
+                "UPDATE local_check_specs SET last_run_at=?, last_status=?, updated_at=? WHERE id=?",
+                (ts, status, ts, spec_row["id"]),
+            )
+        else:
+            store.x(
+                "UPDATE local_check_specs SET last_run_at=?, last_status=?, next_run_at=?, updated_at=? WHERE id=?",
+                (ts, status, next_run_at, ts, spec_row["id"]),
+            )
         if cur.rowcount == 1:
             _prune_old_runs(store, spec_row["id"])
     return {"run_id": rid, "check_name": spec_row["name"], "status": status, "error": error}
 
 
-def _dispatch_one(hub, spec_row, slot, *, now_ep, dry_run=False, submit_fn=None):
+def _dispatch_one(hub, spec_row, slot, *, now_ep, dry_run=False, submit_fn=None, preserve_schedule=False):
     store = hub.s
     spec = _spec_view(spec_row)
     ts = iso_from_epoch(now_ep)
-    slot_ep = epoch(slot) if slot else now_ep
-    nxt = schedules.next_run_after(spec["spec"], spec["tz"], after_ts=max(now_ep, slot_ep), is_owner=True)
+    slot_ep = epoch(slot) if (slot and not str(slot).startswith("manual:")) else now_ep
+    nxt = spec_row["next_run_at"] if preserve_schedule else schedules.next_run_after(
+        spec["spec"], spec["tz"], after_ts=max(now_ep, slot_ep), is_owner=True,
+    )
 
     # 1. Strict HALT check
     if _is_halted(hub):
         if dry_run:
             return {"check_name": spec["name"], "status": "would_skip_halt"}
         return _record_skip_or_error(store, spec_row, slot, "skipped_halt", now_ep=now_ep, next_run_at=nxt,
-                                     error="HALT active")
+                                     error="HALT active", preserve_schedule=preserve_schedule)
 
-    # 2. Single-flight check (never enqueue duplicate in-flight!)
+    # 2. Hard local devbox availability check (ZERO remote fallback!)
+    devbox_ok, devbox_err, other_hosts = _devbox_available(hub)
+    if not devbox_ok:
+        if dry_run:
+            return {"check_name": spec["name"], "status": "would_defer_host_unavailable", "error": devbox_err}
+        return _record_skip_or_error(store, spec_row, slot, "deferred_host_unavailable", now_ep=now_ep, next_run_at=nxt,
+                                     error=devbox_err, preserve_schedule=preserve_schedule)
+
+    # 3. Single-flight check (never enqueue duplicate in-flight!)
     if _has_in_flight(store, spec_row):
         if dry_run:
             return {"check_name": spec["name"], "status": "would_skip_in_flight"}
         return _record_skip_or_error(store, spec_row, slot, "skipped_in_flight", now_ep=now_ep, next_run_at=nxt,
-                                     error="previous run still in flight")
+                                     error="previous run still in flight", preserve_schedule=preserve_schedule)
 
-    # 3. Fail-closed entry_sha256 + regular file + no-symlink re-verification
+    # 4. Fail-closed entry_sha256 + regular file + no-symlink re-verification
     _, pin_err = verify_pinned_script(spec["project_root"], spec["script_relpath"], spec["entry_sha256"])
     if pin_err:
         if dry_run:
             return {"check_name": spec["name"], "status": "would_block_pin_mismatch", "error": pin_err}
-        return _record_skip_or_error(store, spec_row, slot, "pin_mismatch", now_ep=now_ep, next_run_at=nxt, error=pin_err)
+        return _record_skip_or_error(store, spec_row, slot, "pin_mismatch", now_ep=now_ep, next_run_at=nxt,
+                                     error=pin_err, preserve_schedule=preserve_schedule)
 
-    # 4. Bounded input allowlist scan & composite hash
+    # 5. Bounded input allowlist scan & composite hash
     try:
         scan = scan_inputs(spec["project_root"], spec["input_allowlist"], spec["exclude_globs"])
     except (InputBoundsError, ValueError) as e:
         if dry_run:
             return {"check_name": spec["name"], "status": "would_block_input_bounds", "error": str(e)}
-        return _record_skip_or_error(store, spec_row, slot, "input_bounds_exceeded", now_ep=now_ep, next_run_at=nxt, error=str(e))
+        return _record_skip_or_error(store, spec_row, slot, "input_bounds_exceeded", now_ep=now_ep, next_run_at=nxt,
+                                     error=str(e), preserve_schedule=preserve_schedule)
 
     comp_hash = compute_composite_hash(spec["check_version"], spec["entry_sha256"], scan["input_hash"])
 
-    # 5. Compare ONLY against LAST completed run (so A->B->A re-runs!)
+    # 6. Compare ONLY against LAST completed run (so A->B->A re-runs!)
     if spec["last_completed_composite_hash"] and comp_hash == spec["last_completed_composite_hash"]:
         if dry_run:
             return {"check_name": spec["name"], "status": "would_skip_unchanged", "composite_hash": comp_hash}
@@ -1001,13 +1040,14 @@ def _dispatch_one(hub, spec_row, slot, *, now_ep, dry_run=False, submit_fn=None)
             store, spec_row, slot, "skipped_unchanged", now_ep=now_ep, next_run_at=nxt,
             input_hash=scan["input_hash"], composite_hash=comp_hash,
             file_count=scan["file_count"], total_input_bytes=scan["total_input_bytes"],
+            preserve_schedule=preserve_schedule,
         )
 
     if dry_run:
         return {"check_name": spec["name"], "status": "would_dispatch", "composite_hash": comp_hash,
                 "queue_key": f"lchk:{spec['name']}:{comp_hash[:12]}"}
 
-    # 6. Atomic SQLite CAS on (check_id, slot) so concurrent ticks/restarts never double-dispatch!
+    # 7. Atomic SQLite CAS on (check_id, slot) so concurrent ticks/restarts never double-dispatch!
     rid = new_id("lcr")
     with store.tx():
         cur = store.x(
@@ -1022,10 +1062,16 @@ def _dispatch_one(hub, spec_row, slot, *, now_ep, dry_run=False, submit_fn=None)
         )
         if cur.rowcount == 0:
             return {"check_name": spec["name"], "status": "duplicate_slot_skipped"}
-        store.x(
-            "UPDATE local_check_specs SET last_run_at=?, last_status='queued', next_run_at=?, updated_at=? WHERE id=?",
-            (ts, nxt, ts, spec["id"]),
-        )
+        if preserve_schedule:
+            store.x(
+                "UPDATE local_check_specs SET last_run_at=?, last_status='queued', updated_at=? WHERE id=?",
+                (ts, ts, spec["id"]),
+            )
+        else:
+            store.x(
+                "UPDATE local_check_specs SET last_run_at=?, last_status='queued', next_run_at=?, updated_at=? WHERE id=?",
+                (ts, nxt, ts, spec["id"]),
+            )
 
     # 7. Enqueue into canonical project_queue strictly on devbox_cpu (low priority >=80), hub-claim, and launch!
     qkey = f"lchk:{spec['name']}:{comp_hash[:12]}"
@@ -1105,7 +1151,8 @@ def _dispatch_one(hub, spec_row, slot, *, now_ep, dry_run=False, submit_fn=None)
             "project": spec["project"],
             "agent": "sb-local-checks",
             "from": "system",
-            "host_pref": "devbox",
+            "host": "devbox",
+            "exclude_hosts": other_hosts,
             "cwd": spec["project_root"],
             "argv": wrapper_argv,
             "threads": spec["threads"],
@@ -1116,6 +1163,13 @@ def _dispatch_one(hub, spec_row, slot, *, now_ep, dry_run=False, submit_fn=None)
             "no_stall_kill": True,
         })
         jid = jview["id"]
+        placed_host = jview.get("host")
+        if placed_host and placed_host != "devbox":
+            try:
+                jobs.stop(hub, jid, "system", reason=f"local-check hard devbox pin violation (placed on {placed_host})")
+            except Exception:
+                pass
+            raise RuntimeError(f"hard_devbox_pin_violation(host={placed_host!r})")
         queues.transition(store, spec["project"], qid, "start", {"job_id": jid}, actor="system")
         with store.tx():
             store.x(
@@ -1144,6 +1198,30 @@ def _dispatch_one(hub, spec_row, slot, *, now_ep, dry_run=False, submit_fn=None)
             except Exception:
                 pass
         return {"run_id": rid, "check_name": spec["name"], "status": "failed", "error": err_s}
+
+
+def run_once_check(hub, project, name, *, actor="owner", now_s=None, submit_fn=None):
+    """Lead/owner-only bounded one-shot verify dispatch on devbox_cpu without unpausing or altering cadence.
+
+    Enforces ALL contract guards: HALT, devbox-only (zero remote fallback), single-flight, entry_sha256 pin,
+    bounded allowlist scan, A->B->A dedup against last_completed_composite_hash, and quiet=true.
+    """
+    ensure_schema(hub.s)
+    _require_lead_or_owner(hub, project, actor)
+    row = hub.s.one("SELECT * FROM local_check_specs WHERE project=? AND name=?", (project, name))
+    if not row:
+        raise LookupError(f"local check {name!r} not found in project {project!r}")
+    now_ep = time.time() if now_s is None else float(now_s)
+    slot = f"manual:{iso_from_epoch(now_ep)}:{new_id('m')[-6:]}"
+    res = _dispatch_one(hub, row, slot, now_ep=now_ep, dry_run=False, submit_fn=submit_fn, preserve_schedule=True)
+    return {
+        "schema": SCHEMA_VERSION,
+        "project": project,
+        "check_name": name,
+        "one_shot": True,
+        "result": res,
+        "boundaries": dict(BOUNDARIES),
+    }
 
 
 def tick(hub, project=None, *, dry_run=False, now_s=None, submit_fn=None):

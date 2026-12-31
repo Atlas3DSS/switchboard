@@ -3694,6 +3694,7 @@ def pending_closeouts(store, project, *, hours=48, limit=25):
     rows = store.q(
         "SELECT id, name, state, exit_code, host, finished_at, reason FROM jobs "
         "WHERE project=? AND state IN ('done','finished','failed','timeout') "
+        "AND COALESCE(agent, '') != 'sb-local-checks' "
         "AND COALESCE(finished_at, created_at) >= ? ORDER BY COALESCE(finished_at, created_at) DESC LIMIT ?",
         (project, since, max(1, min(int(limit) * 4, 400))),
     )
@@ -8571,6 +8572,7 @@ def tick(hub, *, project=None, dry_run=False):
         fin_jobs = hub.s.q(
             "SELECT j.id, j.name, j.state, j.exit_code, j.host, j.finished_at, j.reason "
             "FROM jobs j WHERE j.project=? AND j.state IN ('done','finished','failed','timeout') "
+            "AND COALESCE(j.agent, '') != 'sb-local-checks' "
             "AND COALESCE(j.finished_at, j.created_at) >= ? "
             "AND NOT EXISTS (SELECT 1 FROM chain_tasks c WHERE c.job_id = j.id) "
             "AND NOT EXISTS (SELECT 1 FROM league_poker_watches w WHERE w.project = j.project AND w.job_id = j.id) "
@@ -8611,6 +8613,7 @@ def tick(hub, *, project=None, dry_run=False):
             recent_j = [] if has_unacked_job_sutton else hub.s.q(
                 "SELECT id, name, state, exit_code, host, finished_at FROM jobs "
                 "WHERE project=? AND state IN ('done','finished','failed','timeout') "
+                "AND COALESCE(agent, '') != 'sb-local-checks' "
                 "AND COALESCE(finished_at, created_at) >= ? "
                 "ORDER BY COALESCE(finished_at, created_at) DESC LIMIT ?",
                 (proj, since_cfg, sutton_n),

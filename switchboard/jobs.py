@@ -148,7 +148,7 @@ def submit(hub, b):
     cfg = hosts.load_config()
     if lane is None:  # a priority project's GPU job takes the board's interactive lane, which can checkpoint batch work
         lane = "interactive" if project in (cfg["jobs"].get("priority_projects") or []) else "batch"
-    host_pref = b.get("host") or None
+    host_pref = b.get("host") or b.get("host_pref") or None
     if host_pref:
         hosts.host(cfg, host_pref)  # raises LookupError
         if host_pref in exclude_hosts:
@@ -760,7 +760,7 @@ def _launch_one(hub, cfg, job, rows, avail, hostmap, launched):
     job["cpus"], job["placer"], job["board_only"], job["ram_warn"] = None, None, None, None
     if not job["gpu_mib"] and avail["cpu_run"]:
         advice, note = placers.cpu_advise(cfg, job, hostmap)
-        if advice:
+        if advice and (not job.get("host_pref") or advice["host"] == job["host_pref"]):
             pinned = dict(job, host_pref=advice["host"])
             h, gpu, why = place(hub, cfg, pinned, rows)
             if h:

@@ -1368,7 +1368,7 @@ class Hub:
         (re.compile(r"/api/projects/[^/]+/obs-indist/[^/]+/(?:resolve|withdraw)"), "/api/projects/<id>/obs-indist/<id>/action"),
         (re.compile(r"/api/projects/[^/]+/local-checks"), "/api/projects/<id>/local-checks"),
         (re.compile(r"/api/projects/[^/]+/local-checks/register"), "/api/projects/<id>/local-checks/register"),
-        (re.compile(r"/api/projects/[^/]+/local-checks/[^/]+/(?:latest|runs|dry-run|enable|disable|pause|resume|delete)"), "/api/projects/<id>/local-checks/<id>/action"),
+        (re.compile(r"/api/projects/[^/]+/local-checks/[^/]+/(?:latest|runs|dry-run|run-once|enable|disable|pause|resume|delete)"), "/api/projects/<id>/local-checks/<id>/action"),
         (re.compile(r"/api/projects/[^/]+/nodes/[^/]+"), "/api/projects/<id>/nodes/<id>"),
         (re.compile(r"/api/projects/[^/]+/nodes/pickup"), "/api/projects/<id>/nodes/pickup"),
         (re.compile(r"/api/projects/[^/]+/nodes/standardize"), "/api/projects/<id>/nodes/standardize"),
@@ -5186,6 +5186,11 @@ def make_handler(hub):
                     actor = self.viewer or b.get("from") or "owner"
                     pid = hub.context_scope(self.viewer, m.group(1), read=True)
                     return 200, local_checks.dry_run_check(hub, pid, m.group(2))
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/local-checks/([\w.-]+)/run-once", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(self.viewer, m.group(1), read=False)
+                    return 200, local_checks.run_once_check(hub, pid, m.group(2), actor=actor)
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/local-checks/([\w.-]+)/(enable|disable|pause|resume|delete)", path)
                 if m:
                     actor = self.viewer or b.get("from") or "owner"

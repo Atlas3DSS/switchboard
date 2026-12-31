@@ -2032,7 +2032,7 @@ def main():
     oip.add_argument("--reason", default=None)
     oip.add_argument("--json", action="store_true")
     lcp = sub.add_parser("local-checks", help="opt-in zero-LLM recurring local devbox_cpu pinned checks (default OFF)")
-    lcp.add_argument("action", nargs="?", default="status", choices=("status", "latest", "runs", "register", "dry-run", "enable", "disable", "pause", "resume", "delete"))
+    lcp.add_argument("action", nargs="?", default="status", choices=("status", "latest", "runs", "register", "dry-run", "run-once", "enable", "disable", "pause", "resume", "delete"))
     lcp.add_argument("target", nargs="?", default=None, help="check name")
     lcp.add_argument("--project", default=None)
     lcp.add_argument("--project-root", default=None)
@@ -4037,6 +4037,8 @@ def main():
             print(json.dumps(call("POST", f"/api/projects/{pid}/local-checks/register", b), indent=1))
         elif act == "dry-run":
             print(json.dumps(call("POST", f"/api/projects/{pid}/local-checks/{urllib.parse.quote(args.target or '')}/dry-run", {"from": me()}), indent=1))
+        elif act == "run-once":
+            print(json.dumps(call("POST", f"/api/projects/{pid}/local-checks/{urllib.parse.quote(args.target or '')}/run-once", {"from": me()}), indent=1))
         elif act in ("enable", "disable", "pause", "resume", "delete"):
             print(json.dumps(call("POST", f"/api/projects/{pid}/local-checks/{urllib.parse.quote(args.target or '')}/{act}", {"from": me()}), indent=1))
     elif args.cmd == "status":

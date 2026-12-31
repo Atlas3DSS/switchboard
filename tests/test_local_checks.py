@@ -26,8 +26,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
-from switchboard import barrier, blind_review, local_check_exec, local_checks
+from switchboard import autopilot, barrier, blind_review, chains, hosts, jobs, league, local_check_exec, local_checks, placers
 from switchboard.store import Store, iso_from_epoch, now
 
 
@@ -111,7 +112,9 @@ class LocalChecksTests(unittest.TestCase):
         """Synchronously execute the exact wrapper argv via subprocess and record finished jobs row."""
         jid = f"job-test-{len(hub.s.q('SELECT id FROM jobs')) + 1}"
         ts = now()
-        self.assertEqual(job_body["host_pref"], "devbox")
+        self.assertEqual(job_body["host"], "devbox")
+        self.assertIsInstance(job_body.get("exclude_hosts"), list)
+        self.assertNotIn("devbox", job_body["exclude_hosts"])
         self.assertIsNone(job_body["gpu_mib"])
         self.assertEqual(job_body["lane"], "batch")
         env = dict(os.environ)
@@ -126,7 +129,7 @@ class LocalChecksTests(unittest.TestCase):
              job_body["cwd"], json.dumps(job_body["argv"]), job_body["threads"], job_body["mem_mib"], None,
              job_body["hours"], st, proc.returncode, ts, ts, ts),
         )
-        return {"id": jid, "state": st, "exit_code": proc.returncode}
+        return {"id": jid, "state": st, "exit_code": proc.returncode, "host": "devbox", "host_pref": "devbox"}
 
     def test_security_pinning_auth_and_resource_bounds(self):
         base = {
@@ -417,6 +420,7 @@ class LocalChecksTests(unittest.TestCase):
             ("GET", "/api/projects/proj-alpha/local-checks/chk-1/runs"),
             ("POST", "/api/projects/proj-alpha/local-checks/register"),
             ("POST", "/api/projects/proj-alpha/local-checks/chk-1/dry-run"),
+            ("POST", "/api/projects/proj-alpha/local-checks/chk-1/run-once"),
             ("POST", "/api/projects/proj-alpha/local-checks/chk-1/enable"),
             ("POST", "/api/projects/proj-alpha/local-checks/chk-1/disable"),
             ("POST", "/api/projects/proj-alpha/local-checks/chk-1/pause"),
@@ -425,6 +429,144 @@ class LocalChecksTests(unittest.TestCase):
         ):
             self.assertTrue(barrier.agent_may(method, path, project="proj-alpha"), f"blocked: {method} {path}")
             self.assertFalse(barrier.anonymous_may(method, path), f"anon leak: {method} {path}")
+
+    def test_real_jobs_submit_hard_devbox_pin_zero_remote_fallback(self):
+        """Regression test (Bug 1): real jobs.submit body conversion + zero quincy fallback."""
+        local_checks.register_check(self.hub, "demo-proj", {
+            "name": "pin-host-check",
+            "script_relpath": self.script_rel,
+            "entry_sha256": self.script_sha,
+            "input_allowlist": ["data/a.json"],
+            "spec": "every:10m",
+            "enabled": True,
+        }, actor="lead-1")
+
+        real_cfg = hosts.load_config()
+        fake_cfg = {
+            **real_cfg,
+            "hosts": [
+                {"name": "quincy", "ssh": "quincy", "desktop": False, "order": 1, "reserve": {"cores": 1, "ram_gib": 2}, "labels": [], "cpu_run_name": "quincy"},
+                {"name": "devbox", "ssh": None, "desktop": True, "order": 2, "reserve": {"cores": 1, "ram_gib": 2}, "labels": [], "cpu_run_name": "devbox"},
+            ],
+            "jobs": {**(real_cfg.get("jobs") or {}), "priority_projects": [], "cpu_run": "/bin/true"},
+        }
+        doc_dev = json.dumps({
+            "cpu": {"threads": 32, "cores": 16, "load": [2.0, 2.0, 2.0], "siblings": []},
+            "memory": {"total_mib": 64000, "available_mib": 32000},
+            "gpus": [], "units": [], "pins": [],
+        })
+        doc_q = json.dumps({
+            "cpu": {"threads": 88, "cores": 44, "load": [1.0, 1.0, 1.0], "siblings": []},
+            "memory": {"total_mib": 456000, "available_mib": 400000},
+            "gpus": [], "units": [], "pins": [],
+        })
+        ts = now()
+        self.store.x("INSERT OR REPLACE INTO hosts(name,ok,doc,probed_at) VALUES('devbox',1,?,?)", (doc_dev, ts))
+        self.store.x("INSERT OR REPLACE INTO hosts(name,ok,doc,probed_at) VALUES('quincy',1,?,?)", (doc_q, ts))
+
+        launched_on = []
+
+        def _fake_run_on(h, script, timeout=60):
+            launched_on.append(h["name"])
+            # Simulate successful systemd-run launch on the target host
+            return 0, "launched\nActiveState=active\nSubState=running\nMainPID=4242\nInvocationID=inv1\n", ""
+
+        # Even if cpu-run tries to advise quincy, real jobs.submit MUST pin devbox and NEVER route to quincy!
+        t0 = 1798720000.0
+        self.store.x("UPDATE local_check_specs SET next_run_at=? WHERE name='pin-host-check'", (iso_from_epoch(t0 - 1),))
+        with mock.patch.object(hosts, "load_config", return_value=fake_cfg), \
+             mock.patch.object(placers, "available", return_value={"cpu_run": "/bin/true", "gpu_workboard": None}), \
+             mock.patch.object(placers, "cpu_advise", return_value=({"host": "quincy", "cpus": [0]}, None)), \
+             mock.patch.object(hosts, "run_on", side_effect=_fake_run_on):
+            d1 = local_checks.tick(self.hub, project="demo-proj", now_s=t0)
+        self.assertEqual(d1["dispatched"][0]["status"], "running")
+        self.assertEqual(launched_on, ["devbox"])
+        jrow = self.store.one("SELECT host, host_pref, exclude_hosts, state FROM jobs WHERE id=?",
+                              (d1["dispatched"][0]["job_id"],))
+        self.assertEqual(jrow["host"], "devbox")
+        self.assertEqual(jrow["host_pref"], "devbox")
+        self.assertEqual(json.loads(jrow["exclude_hosts"]), ["quincy"])
+
+        # Mark job failed -> reconcile cleanly -> now mark devbox unreachable (ok=0) while quincy is up!
+        self.store.x("UPDATE jobs SET state='failed', exit_code=1 WHERE id=?", (d1["dispatched"][0]["job_id"],))
+        local_checks.tick(self.hub, project="demo-proj", now_s=t0 + 5)
+        self.store.x("UPDATE hosts SET ok=0, error='offline' WHERE name='devbox'")
+        t1 = t0 + 700
+        self.store.x("UPDATE local_check_specs SET next_run_at=? WHERE name='pin-host-check'", (iso_from_epoch(t1 - 1),))
+        with mock.patch.object(hosts, "load_config", return_value=fake_cfg):
+            self.assertEqual(local_checks.dry_run_check(self.hub, "demo-proj", "pin-host-check")["decision"],
+                             "would_defer_host_unavailable")
+            d2 = local_checks.tick(self.hub, project="demo-proj", now_s=t1)
+        self.assertEqual(d2["dispatched"][0]["status"], "deferred_host_unavailable")
+        self.assertEqual(len(self.store.q("SELECT id FROM jobs")), 1)  # zero remote job launched!
+
+    def test_quiet_mode_suppresses_league_job_done_pokes_unlogged_and_autopilot(self):
+        """Regression test (Bug 2): failed/finished sb-local-checks jobs emit 0 league pokes / wakeups."""
+        chains.init(self.store)
+        league.upsert_division(self.store, "demo-proj", {"slug": "div-a", "name": "Div A", "metric_unit": "bytes", "metric_direction": "min"})
+        league.set_loop_config(self.store, "demo-proj", {"enabled": True, "poker_enabled": True, "sutton_n": 1})
+        ts = now()
+        self.store.x(
+            "INSERT INTO jobs(id,name,project,agent,host,unit,cwd,argv,threads,mem_mib,gpu_mib,hours,"
+            "state,exit_code,created_at,started_at,finished_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("job-lchk-fail-1", "lchk-demo", "demo-proj", "sb-local-checks", "devbox",
+             "sb-job-job-lchk-fail-1.service", self.proj_root, '["python3"]', 1, 1024, None, 0.05,
+             "failed", 1, ts, ts, ts),
+        )
+        # 1. league.pending_closeouts MUST ignore sb-local-checks jobs!
+        pend = league.pending_closeouts(self.store, "demo-proj")
+        self.assertEqual(pend["count"], 0)
+        # 2. league.tick MUST emit 0 JOB_DONE pokes and 0 SUTTON_BOUND_ESCALATE pokes and 0 lead messages for local check!
+        league.tick(self.hub, project="demo-proj", dry_run=False)
+        job_pokes = self.store.q(
+            "SELECT kind, summary FROM league_pokes WHERE project='demo-proj' AND kind IN ('JOB_DONE','SUTTON_BOUND_ESCALATE')"
+        )
+        self.assertEqual(job_pokes, [], f"unexpected league pokes for quiet local check: {job_pokes}")
+        job_msgs = self.store.q("SELECT body FROM messages WHERE body LIKE '%JOB_DONE%' OR body LIKE '%lchk-demo%'")
+        self.assertEqual(job_msgs, [])
+        # 3. autopilot MUST never send owner notify or wake lead for sb-local-checks!
+        jdict = dict(self.store.one("SELECT * FROM jobs WHERE id='job-lchk-fail-1'"))
+        if hasattr(autopilot, "evaluate_deadline_grace"):
+            self.assertIsNone(autopilot.evaluate_deadline_grace(self.hub, jdict, 1798720000.0, None, dict(autopilot.DEFAULTS), {}))
+        self.assertEqual(autopilot._notify_job_stopped(self.hub, jdict, "stop_test", "reason"), [])
+        self.assertEqual(len(self.hub.notifies), 0)
+
+    def test_run_once_bounded_verify_preserves_paused_and_schedule(self):
+        local_checks.register_check(self.hub, "demo-proj", {
+            "name": "verify-once-check",
+            "script_relpath": self.script_rel,
+            "entry_sha256": self.script_sha,
+            "input_allowlist": ["data/a.json"],
+            "spec": "every:6h",
+            "enabled": True,
+        }, actor="lead-1")
+        local_checks.mutate_check(self.hub, "demo-proj", "verify-once-check", "pause", actor="lead-1")
+        before_spec = self.store.one("SELECT paused, next_run_at FROM local_check_specs WHERE name='verify-once-check'")
+        self.assertEqual(before_spec["paused"], 1)
+
+        # Non-lead denied
+        with self.assertRaises(PermissionError):
+            local_checks.run_once_check(self.hub, "demo-proj", "verify-once-check", actor="worker-1",
+                                        submit_fn=self._run_local_submit)
+
+        # Lead bounded one-shot runs cleanly while keeping paused=1 and next_run_at intact!
+        t0 = 1798730000.0
+        r1 = local_checks.run_once_check(self.hub, "demo-proj", "verify-once-check", actor="lead-1",
+                                         now_s=t0, submit_fn=self._run_local_submit)
+        self.assertTrue(r1["one_shot"])
+        self.assertEqual(r1["result"]["status"], "running")
+        rec = local_checks.tick(self.hub, project="demo-proj", now_s=t0 + 5, submit_fn=self._run_local_submit)
+        self.assertEqual(rec["reconciled"][0]["status"], "completed")
+
+        after_spec = self.store.one("SELECT paused, next_run_at, last_completed_run_id FROM local_check_specs WHERE name='verify-once-check'")
+        self.assertEqual(after_spec["paused"], 1)
+        self.assertEqual(after_spec["next_run_at"], before_spec["next_run_at"])
+        self.assertIsNotNone(after_spec["last_completed_run_id"])
+
+        # Second one-shot with unchanged inputs obeys A->B->A dedup cleanly!
+        r2 = local_checks.run_once_check(self.hub, "demo-proj", "verify-once-check", actor="lead-1",
+                                         now_s=t0 + 20, submit_fn=self._run_local_submit)
+        self.assertEqual(r2["result"]["status"], "skipped_unchanged")
 
 
 if __name__ == "__main__":

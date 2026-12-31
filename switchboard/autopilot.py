@@ -829,6 +829,8 @@ def _live_vast_warning(hub):
 
 def _notify_job_stopped(hub, job, kind, reason, log_p=None):
     """Mandatory owner inbox alert + direct sb wakeup to BOTH owning agent and project Lead whenever autopilot stops a job."""
+    if (job.get("agent") or "") == "sb-local-checks":
+        return []
     jid = job["id"]
     project = job.get("project") or "switchboard"
     vast_warn = _live_vast_warning(hub)

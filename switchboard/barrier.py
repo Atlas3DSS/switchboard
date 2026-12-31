@@ -75,7 +75,7 @@ _ROUTES = {
         /api/projects/{_ID}/obs-indist/(?:dry-run|submit|config)
         /api/projects/{_ID}/obs-indist/{_ID}/(?:resolve|withdraw)
         /api/projects/{_ID}/local-checks/register
-        /api/projects/{_ID}/local-checks/{_ID}/(?:dry-run|enable|disable|pause|resume|delete)
+        /api/projects/{_ID}/local-checks/{_ID}/(?:dry-run|run-once|enable|disable|pause|resume|delete)
         /api/projects/{_ID}/league/index/sync /api/projects/{_ID}/league/pockets/rebase
         /api/projects/{_ID}/league/pockets/{_ID}/(?:merge|falsify|activate)
         /api/projects/{_ID}/league/poker/(?:watch|unwatch|prune-watches|ack|reset|tick|noah)
