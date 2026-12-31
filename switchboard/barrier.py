@@ -36,6 +36,7 @@ _ROUTES = {
         /api/projects/{_ID}/league/corridor /api/projects/{_ID}/league/pockets /api/projects/{_ID}/league/publish /api/projects/{_ID}/league/publish-check
         /api/projects/{_ID}/league/advisories /api/projects/{_ID}/league/advisories/{_ID}
         /api/projects/{_ID}/league/tattles /api/projects/{_ID}/league/index /api/projects/{_ID}/league/index/relate
+        /api/projects/{_ID}/blind-review /api/projects/{_ID}/blind-review/{_ID}
         /api/projects/{_ID}/gym/records /api/projects/{_ID}/gym/records/{_ID}
         /api/projects/{_ID}/gym/links /api/projects/{_ID}/gym/events
         /api/projects/{_ID}/profiles /api/projects/{_ID}/profiles/{_ID}
@@ -62,6 +63,7 @@ _ROUTES = {
         /api/projects/{_ID}/league/(?:divisions|entries|nogoods|import|closeout|loop|corridor|pockets|ingest|publish-check|advisories)
         /api/projects/{_ID}/league/advisories/{_ID}/(?:accept-for-review|defer)
         /api/projects/{_ID}/league/tattles/dry-run
+        /api/projects/{_ID}/blind-review/(?:dry-run|config) /api/projects/{_ID}/blind-review/{_ID}/cancel
         /api/projects/{_ID}/league/index/sync /api/projects/{_ID}/league/pockets/rebase
         /api/projects/{_ID}/league/pockets/{_ID}/(?:merge|falsify|activate)
         /api/projects/{_ID}/league/poker/(?:watch|unwatch|prune-watches|ack|reset|tick|noah)

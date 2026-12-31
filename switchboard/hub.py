@@ -16,7 +16,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import accounts, airlock, autoclear, autopilot, barrier, boardwatch, branches, chains, claims, collapse, collar, config, coprocessor_axiom, credits, discovery, exhausted, fieldnotes, fleet, ghost, gym, handoff, helpers, hosts, inbox, ingine, insights, jobs, kill, launch_profiles, league, leasedecay, ledger, memory, nlp_router, nodes, omni, oodpfa, oofda, orphans, provider_ban, queues, quota, rewind, schedules, seal, spawner, subagent_guard, team, terminals, tokenrate, trace, vast, phone, retention, sessions, shared, sources, transcript, ws
+from . import accounts, airlock, autoclear, autopilot, barrier, blind_review, boardwatch, branches, chains, claims, collapse, collar, config, coprocessor_axiom, credits, discovery, exhausted, fieldnotes, fleet, ghost, gym, handoff, helpers, hosts, inbox, ingine, insights, jobs, kill, launch_profiles, league, leasedecay, ledger, memory, nlp_router, nodes, omni, oodpfa, oofda, orphans, provider_ban, queues, quota, rewind, schedules, seal, spawner, subagent_guard, team, terminals, tokenrate, trace, vast, phone, retention, sessions, shared, sources, transcript, ws
 from .runner import Runner
 from .terminals import PROVIDERS, NeedsConfirm, Terminals, is_fable
 from .store import STATE, Store, epoch, iso_from_epoch, new_id, now, save_upload, upload_meta, upload_meta_checked, upload_path
@@ -3672,6 +3672,14 @@ def make_handler(hub):
                     pid = hub.context_scope(viewer, m.group(1), read=True)
                     return 200, league.list_tattles(hub.s, pid, include_all=qs.get("all") in ("1", "true"),
                                                     limit=int(qs.get("limit") or 20))
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/blind-review", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    return 200, blind_review.status_view(hub.s, pid, limit=int(qs.get("limit") or 10))
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/blind-review/([\w.-]+)", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    return 200, blind_review.get_trio(hub.s, pid, m.group(2), include_packets=qs.get("packets") in ("1", "true"))
                 if path == "/api/league/index":
                     return 200, league.build_index(hub.s, hub=hub, project=qs.get("project") or None)
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/league/index", path)
@@ -5014,6 +5022,20 @@ def make_handler(hub):
                     if self.viewer:
                         raise PermissionError("owner-only league tattle alert can only be resolved by the owner")
                     return 200, league.decide_tattle(hub, m.group(1), m.group(2), b, by="owner")
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/blind-review/dry-run", path)
+                if m:
+                    pid = hub.context_scope(self.viewer, m.group(1), read=True)
+                    return 200, blind_review.tick(hub, project=pid, dry_run=True, ignore_opt_in=bool(b.get("ignore_opt_in")))
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/blind-review/config", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(self.viewer, m.group(1), read=False)
+                    return 200, blind_review.set_config(hub.s, pid, b, actor=actor)
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/blind-review/([\w.-]+)/cancel", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(self.viewer, m.group(1), read=False)
+                    return 200, blind_review.cancel_trio(hub.s, pid, m.group(2), reason=str(b.get("reason") or "cancelled"), actor=actor)
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/gym/records", path)
                 if m:
                     actor = self.viewer or b.get("from") or "owner"

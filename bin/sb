@@ -1910,6 +1910,32 @@ def main():
     lgp.add_argument("--division", default=None)
     lgp.add_argument("--all", action="store_true")
     lgp.add_argument("--json", action="store_true")
+    brp = sub.add_parser("blind-review", help="opt-in 3-role blind review trio (Neutral Author + Tenth Man >=600s + Independent Auditor, review-only)")
+    brp.add_argument("action", nargs="?", default="status", choices=("status", "show", "dry-run", "config", "cancel"))
+    brp.add_argument("target", nargs="?", default=None)
+    brp.add_argument("--project", default=None)
+    brp.add_argument("--limit", type=int, default=10)
+    brp.add_argument("--packets", action="store_true")
+    brp.add_argument("--ignore-opt-in", action="store_true")
+    brp.add_argument("--enable", action="store_true")
+    brp.add_argument("--disable", action="store_true")
+    brp.add_argument("--min-hours", type=float, default=None)
+    brp.add_argument("--base-hours", type=float, default=None)
+    brp.add_argument("--max-hours", type=float, default=None)
+    brp.add_argument("--fast-threshold", type=int, default=None)
+    brp.add_argument("--material-floor", type=float, default=None)
+    brp.add_argument("--leg-b-delay", type=int, default=None)
+    brp.add_argument("--leg-expiry", type=int, default=None)
+    brp.add_argument("--max-runs-24h", type=int, default=None)
+    brp.add_argument("--max-reviews-24h", type=int, default=None)
+    brp.add_argument("--reserve-reversal", type=int, default=None)
+    brp.add_argument("--overlap", choices=("on", "off"), default=None)
+    brp.add_argument("--provisional-u", choices=("on", "off"), default=None)
+    brp.add_argument("--provisional-grace", type=int, default=None)
+    brp.add_argument("--providers", default=None)
+    brp.add_argument("--divisions", default=None)
+    brp.add_argument("--reason", default=None)
+    brp.add_argument("--json", action="store_true")
     mm = sub.add_parser("memory")
     mm.add_argument("entry", nargs="?", type=int)
     mm.add_argument("--project")
@@ -3643,6 +3669,49 @@ def main():
             q["all"] = "1"
         res = call("GET", ep + (("?" + urllib.parse.urlencode(q)) if q else ""))
         print(json.dumps(res, indent=1))
+    elif args.cmd == "blind-review":
+        pid = args.project or (call("GET", f"/api/context?{frm}&notes=0").get("project"))
+        act = args.action or "status"
+        if act == "status":
+            print(json.dumps(call("GET", f"/api/projects/{pid}/blind-review?limit={int(args.limit or 10)}"), indent=1))
+        elif act == "show":
+            if not args.target:
+                sys.exit("sb blind-review show <trio-id>")
+            qs = "?packets=1" if args.packets else ""
+            print(json.dumps(call("GET", f"/api/projects/{pid}/blind-review/{urllib.parse.quote(args.target)}{qs}"), indent=1))
+        elif act == "dry-run":
+            print(json.dumps(call("POST", f"/api/projects/{pid}/blind-review/dry-run", {"ignore_opt_in": bool(args.ignore_opt_in), "from": me()}), indent=1))
+        elif act == "config":
+            b = {"from": me()}
+            if args.enable:
+                b["enabled"] = True
+            elif args.disable:
+                b["enabled"] = False
+            for k, v in (
+                ("min_interval_hours", args.min_hours), ("base_interval_hours", args.base_hours),
+                ("max_interval_hours", args.max_hours), ("events_fast_threshold", args.fast_threshold),
+                ("material_delta_floor", args.material_floor), ("leg_b_delay_seconds", args.leg_b_delay),
+                ("leg_expiry_seconds", args.leg_expiry), ("max_runs_per_24h", args.max_runs_24h),
+                ("reserve_reversal_reviews", args.reserve_reversal), ("provisional_grace_seconds", args.provisional_grace),
+            ):
+                if v is not None:
+                    b[k] = v
+            if args.max_reviews_24h is not None:
+                b["max_reviews_per_24h"] = None if args.max_reviews_24h < 0 else args.max_reviews_24h
+            if args.overlap is not None:
+                b["overlap_window_enabled"] = (args.overlap == "on")
+            if args.provisional_u is not None:
+                b["provisional_u_trigger_enabled"] = (args.provisional_u == "on")
+            if args.providers is not None:
+                b["providers"] = [p.strip() for p in args.providers.split(",") if p.strip()]
+            if args.divisions is not None:
+                b["divisions"] = [d.strip() for d in args.divisions.split(",") if d.strip()]
+            print(json.dumps(call("POST", f"/api/projects/{pid}/blind-review/config", b), indent=1))
+        elif act == "cancel":
+            if not args.target:
+                sys.exit("sb blind-review cancel <trio-id>")
+            print(json.dumps(call("POST", f"/api/projects/{pid}/blind-review/{urllib.parse.quote(args.target)}/cancel",
+                                  {"reason": args.reason or "cancelled", "from": me()}), indent=1))
     elif args.cmd == "status":
         print(json.dumps(call("GET", f"/api/messages/{args.id}"), indent=1))
     return 0
