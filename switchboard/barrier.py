@@ -38,6 +38,7 @@ _ROUTES = {
         /api/projects/{_ID}/league/tattles /api/projects/{_ID}/league/index /api/projects/{_ID}/league/index/relate
         /api/projects/{_ID}/blind-review /api/projects/{_ID}/blind-review/{_ID}
         /api/projects/{_ID}/radio /api/projects/{_ID}/radio/(?:wakeup|evidence)
+        /api/projects/{_ID}/sop /api/projects/{_ID}/sop/replay
         /api/projects/{_ID}/gym/records /api/projects/{_ID}/gym/records/{_ID}
         /api/projects/{_ID}/gym/links /api/projects/{_ID}/gym/events
         /api/projects/{_ID}/profiles /api/projects/{_ID}/profiles/{_ID}
@@ -68,6 +69,7 @@ _ROUTES = {
         /api/projects/{_ID}/radio/(?:dry-run|config|sleep|evidence)
         /api/projects/{_ID}/radio/evidence/{_ID}/update
         /api/projects/{_ID}/radio/nudges/{_ID}/(?:ack|defer|resolve|retract)
+        /api/projects/{_ID}/sop/(?:scope|events)
         /api/projects/{_ID}/league/index/sync /api/projects/{_ID}/league/pockets/rebase
         /api/projects/{_ID}/league/pockets/{_ID}/(?:merge|falsify|activate)
         /api/projects/{_ID}/league/poker/(?:watch|unwatch|prune-watches|ack|reset|tick|noah)

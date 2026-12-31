@@ -1982,6 +1982,37 @@ def main():
     rdp.add_argument("--later-outcome-ref", default=None)
     rdp.add_argument("--later-outcome", default=None)
     rdp.add_argument("--json", action="store_true")
+    sop = sub.add_parser("sop", help="deterministic append-only SOP metrics (candidate paths/round, cheap falsifications, experiments before first 1% win)")
+    sop.add_argument("action", nargs="?", default="status", choices=("status", "replay", "scope", "round-freeze", "path", "falsify", "experiment", "retract"))
+    sop.add_argument("target", nargs="?", default=None)
+    sop.add_argument("--project", default=None)
+    sop.add_argument("--division", default=None)
+    sop.add_argument("--round", dest="round_id", default=None)
+    sop.add_argument("--threshold", type=float, default=None)
+    sop.add_argument("--baseline", type=float, default=None)
+    sop.add_argument("--baseline-ref", default=None)
+    sop.add_argument("--unit", default=None)
+    sop.add_argument("--direction", choices=("min", "max"), default=None)
+    sop.add_argument("--content-id", default=None)
+    sop.add_argument("--exp-id", default=None)
+    sop.add_argument("--spec", default=None)
+    sop.add_argument("--path-status", choices=("complete", "partial", "unknown"), default=None)
+    sop.add_argument("--is-correction", action="store_true")
+    sop.add_argument("--correction-ref", default=None)
+    sop.add_argument("--adjudicated-at", default=None)
+    sop.add_argument("--outcome", choices=("falsified", "survived", "inconclusive", "unknown"), default=None)
+    sop.add_argument("--cheap", action="store_true")
+    sop.add_argument("--not-cheap", action="store_true")
+    sop.add_argument("--attempt-id", default=None)
+    sop.add_argument("--attempt-kind", choices=("completed", "failed", "retry", "aborted", "unknown"), default=None)
+    sop.add_argument("--value", default=None)
+    sop.add_argument("--producer-id", default=None)
+    sop.add_argument("--verified", action="store_true")
+    sop.add_argument("--verifier-id", default=None)
+    sop.add_argument("--verification-ref", default=None)
+    sop.add_argument("--observed-at", default=None)
+    sop.add_argument("--reason", default=None)
+    sop.add_argument("--json", action="store_true")
     mm = sub.add_parser("memory")
     mm.add_argument("entry", nargs="?", type=int)
     mm.add_argument("--project")
@@ -3841,6 +3872,64 @@ def main():
             if args.later_outcome:
                 b["later_outcome"] = json.loads(args.later_outcome)
             print(json.dumps(call("POST", f"/api/projects/{pid}/radio/nudges/{urllib.parse.quote(args.target or '')}/{act}", b), indent=1))
+    elif args.cmd == "sop":
+        pid = args.project or (call("GET", f"/api/context?{frm}&notes=0").get("project"))
+        act = args.action or "status"
+        if act == "status":
+            qs = ("?" + urllib.parse.urlencode({"division": args.division})) if args.division else ""
+            print(json.dumps(call("GET", f"/api/projects/{pid}/sop{qs}"), indent=1))
+        elif act == "replay":
+            print(json.dumps(call("GET", f"/api/projects/{pid}/sop/replay?division={urllib.parse.quote(args.division or '')}"), indent=1))
+        elif act == "scope":
+            b = {"division": args.division or "", "from": me()}
+            for k, v in (("win_threshold_pct", args.threshold), ("baseline_value", args.baseline),
+                         ("baseline_ref", args.baseline_ref), ("metric_unit", args.unit), ("metric_direction", args.direction)):
+                if v is not None:
+                    b[k] = v
+            print(json.dumps(call("POST", f"/api/projects/{pid}/sop/scope", b), indent=1))
+        elif act == "round-freeze":
+            print(json.dumps(call("POST", f"/api/projects/{pid}/sop/events", {
+                "division": args.division or "", "kind": "round_freeze", "round_id": args.round_id or "",
+                "observed_at": args.observed_at or "", "payload": {"adjudicated_at": args.adjudicated_at or ""}, "from": me(),
+            }), indent=1))
+        elif act == "path":
+            pl = {"status": args.path_status or "complete", "is_correction": bool(args.is_correction), "correction_ref": args.correction_ref or ""}
+            if args.spec:
+                pl["path_spec"] = json.loads(args.spec)
+            if args.content_id:
+                pl["path_content_id"] = args.content_id
+            print(json.dumps(call("POST", f"/api/projects/{pid}/sop/events", {
+                "division": args.division or "", "kind": "candidate_path", "round_id": args.round_id or "",
+                "content_id": args.content_id or "", "observed_at": args.observed_at or "", "payload": pl, "from": me(),
+            }), indent=1))
+        elif act == "falsify":
+            ic = True if args.cheap else (False if args.not_cheap else None)
+            pl = {"outcome": args.outcome or "unknown", "is_cheap": ic, "attempt_id": args.attempt_id or ""}
+            if args.spec:
+                pl["test_spec"] = json.loads(args.spec)
+            if args.content_id:
+                pl["check_test_id"] = args.content_id
+            print(json.dumps(call("POST", f"/api/projects/{pid}/sop/events", {
+                "division": args.division or "", "kind": "falsification_check", "round_id": args.round_id or "",
+                "content_id": args.content_id or "", "observed_at": args.observed_at or "", "payload": pl, "from": me(),
+            }), indent=1))
+        elif act == "experiment":
+            pl = {"experiment_id": args.exp_id or args.content_id or "", "attempt_kind": args.attempt_kind or "unknown",
+                  "metric_unit": args.unit or "", "baseline_ref": args.baseline_ref or "",
+                  "producer_id": args.producer_id or me() or "", "independently_verified": bool(args.verified),
+                  "verifier_id": args.verifier_id or "", "verification_ref": args.verification_ref or "",
+                  "completed_at": args.observed_at or ""}
+            if args.value is not None:
+                pl["metric_value"] = args.value
+            print(json.dumps(call("POST", f"/api/projects/{pid}/sop/events", {
+                "division": args.division or "", "kind": "experiment", "round_id": args.round_id or "",
+                "content_id": pl["experiment_id"], "observed_at": args.observed_at or "", "payload": pl, "from": me(),
+            }), indent=1))
+        elif act == "retract":
+            print(json.dumps(call("POST", f"/api/projects/{pid}/sop/events", {
+                "division": args.division or "", "kind": "retract", "content_id": args.target or "",
+                "payload": {"target_event_id": args.target or "", "reason": args.reason or "retracted"}, "from": me(),
+            }), indent=1))
     elif args.cmd == "status":
         print(json.dumps(call("GET", f"/api/messages/{args.id}"), indent=1))
     return 0

@@ -16,7 +16,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import accounts, airlock, autoclear, autopilot, barrier, blind_review, boardwatch, branches, chains, claims, collapse, collar, config, coprocessor_axiom, credits, discovery, exhausted, fieldnotes, fleet, ghost, gym, handoff, helpers, hosts, inbox, ingine, insights, jobs, kill, launch_profiles, league, leasedecay, ledger, memory, nlp_router, nodes, omni, oodpfa, oofda, orphans, provider_ban, queues, quota, rewind, schedules, seal, shape_radio, spawner, subagent_guard, team, terminals, tokenrate, trace, vast, phone, retention, sessions, shared, sources, transcript, ws
+from . import accounts, airlock, autoclear, autopilot, barrier, blind_review, boardwatch, branches, chains, claims, collapse, collar, config, coprocessor_axiom, credits, discovery, exhausted, fieldnotes, fleet, ghost, gym, handoff, helpers, hosts, inbox, ingine, insights, jobs, kill, launch_profiles, league, leasedecay, ledger, memory, nlp_router, nodes, omni, oodpfa, oofda, orphans, provider_ban, queues, quota, rewind, schedules, seal, shape_radio, sop_metrics, spawner, subagent_guard, team, terminals, tokenrate, trace, vast, phone, retention, sessions, shared, sources, transcript, ws
 from .runner import Runner
 from .terminals import PROVIDERS, NeedsConfirm, Terminals, is_fable
 from .store import STATE, Store, epoch, iso_from_epoch, new_id, now, save_upload, upload_meta, upload_meta_checked, upload_path
@@ -3696,6 +3696,17 @@ def make_handler(hub):
                                  "evidence": shape_radio.list_evidence_records(hub.s, pid, division=qs.get("division") or None,
                                                                                include_retracted=qs.get("all") in ("1", "true"),
                                                                                limit=int(qs.get("limit") or 50))}
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/sop", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    return 200, sop_metrics.status_view(hub.s, pid, division=qs.get("division") or None)
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/sop/replay", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    div = qs.get("division") or ""
+                    if not div:
+                        raise ValueError("division query parameter is required for sop/replay")
+                    return 200, sop_metrics.division_report(hub.s, pid, div)
                 if path == "/api/league/index":
                     return 200, league.build_index(hub.s, hub=hub, project=qs.get("project") or None)
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/league/index", path)
@@ -5085,6 +5096,21 @@ def make_handler(hub):
                         hub.s, pid, m.group(2), m.group(3), note=str(b.get("note") or ""),
                         later_outcome_ref=str(b.get("later_outcome_ref") or ""),
                         later_outcome=b.get("later_outcome") if isinstance(b.get("later_outcome"), dict) else None, actor=actor,
+                    )
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/sop/scope", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(self.viewer, m.group(1), read=False)
+                    return 200, sop_metrics.set_scope(hub.s, pid, b.get("division", ""), b, actor=actor)
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/sop/events", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(self.viewer, m.group(1), read=False)
+                    return 200, sop_metrics.append_event(
+                        hub.s, pid, b.get("division", ""), b.get("kind", ""),
+                        b.get("payload") if isinstance(b.get("payload"), dict) else b,
+                        round_id=str(b.get("round_id") or ""), content_id=str(b.get("content_id") or ""),
+                        observed_at=str(b.get("observed_at") or ""), actor=actor,
                     )
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/gym/records", path)
                 if m:
