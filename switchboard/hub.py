@@ -16,7 +16,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import accounts, airlock, autoclear, autopilot, barrier, blind_review, boardwatch, branches, chains, claims, collapse, collar, config, coprocessor_axiom, credits, discovery, exhausted, fieldnotes, fleet, ghost, gym, handoff, helpers, hosts, inbox, ingine, insights, jobs, kill, launch_profiles, league, leasedecay, ledger, memory, nlp_router, nodes, obs_indist, omni, oodpfa, oofda, orphans, provider_ban, queues, quota, rewind, schedules, seal, shape_radio, sop_metrics, spawner, subagent_guard, team, terminals, tokenrate, trace, vast, phone, retention, sessions, shared, sources, transcript, ws
+from . import accounts, airlock, autoclear, autopilot, barrier, blind_review, boardwatch, branches, chains, claims, collapse, collar, config, coprocessor_axiom, credits, discovery, exhausted, fieldnotes, fleet, ghost, gym, handoff, helpers, hosts, inbox, ingine, insights, jobs, kill, launch_profiles, league, leasedecay, ledger, local_checks, memory, nlp_router, nodes, obs_indist, omni, oodpfa, oofda, orphans, provider_ban, queues, quota, rewind, schedules, seal, shape_radio, sop_metrics, spawner, subagent_guard, team, terminals, tokenrate, trace, vast, phone, retention, sessions, shared, sources, transcript, ws
 from .runner import Runner
 from .terminals import PROVIDERS, NeedsConfirm, Terminals, is_fable
 from .store import STATE, Store, epoch, iso_from_epoch, new_id, now, save_upload, upload_meta, upload_meta_checked, upload_path
@@ -951,6 +951,7 @@ class Hub:
         jobs.tick(self)
         chains.tick(self)
         autopilot.tick(self)
+        local_checks.tick(self)
         queues.tick(self)
         seal.tick(self)
         collapse.tick(self)
@@ -1365,6 +1366,9 @@ class Hub:
         (re.compile(r"/api/projects/[^/]+/obs-indist"), "/api/projects/<id>/obs-indist"),
         (re.compile(r"/api/projects/[^/]+/obs-indist/(?:wake-brief|dry-run|submit|config)"), "/api/projects/<id>/obs-indist/action"),
         (re.compile(r"/api/projects/[^/]+/obs-indist/[^/]+/(?:resolve|withdraw)"), "/api/projects/<id>/obs-indist/<id>/action"),
+        (re.compile(r"/api/projects/[^/]+/local-checks"), "/api/projects/<id>/local-checks"),
+        (re.compile(r"/api/projects/[^/]+/local-checks/register"), "/api/projects/<id>/local-checks/register"),
+        (re.compile(r"/api/projects/[^/]+/local-checks/[^/]+/(?:latest|runs|dry-run|enable|disable|pause|resume|delete)"), "/api/projects/<id>/local-checks/<id>/action"),
         (re.compile(r"/api/projects/[^/]+/nodes/[^/]+"), "/api/projects/<id>/nodes/<id>"),
         (re.compile(r"/api/projects/[^/]+/nodes/pickup"), "/api/projects/<id>/nodes/pickup"),
         (re.compile(r"/api/projects/[^/]+/nodes/standardize"), "/api/projects/<id>/nodes/standardize"),
@@ -3721,6 +3725,22 @@ def make_handler(hub):
                 if m:
                     pid = hub.context_scope(viewer, m.group(1), read=True)
                     return 200, obs_indist.wake_brief_view(hub.s, pid)
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/local-checks", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    return 200, local_checks.status_view(hub.s, pid)
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/local-checks/([\w.-]+)/latest", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    return 200, local_checks.latest_view(hub.s, pid, m.group(2))
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/local-checks/([\w.-]+)/runs", path)
+                if m:
+                    pid = hub.context_scope(viewer, m.group(1), read=True)
+                    return 200, local_checks.runs_view(
+                        hub.s, pid, m.group(2),
+                        completed_only=qs.get("completed_only") in ("1", "true"),
+                        limit=int(qs.get("limit") or 20),
+                    )
                 if path == "/api/league/index":
                     return 200, league.build_index(hub.s, hub=hub, project=qs.get("project") or None)
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/league/index", path)
@@ -5156,6 +5176,21 @@ def make_handler(hub):
                         separating_evidence_ref=str(b.get("separating_evidence_ref") or ""),
                         reason=str(b.get("reason") or ""), actor=actor,
                     )
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/local-checks/register", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(self.viewer, m.group(1), read=False)
+                    return 200, local_checks.register_check(hub, pid, b, actor=actor)
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/local-checks/([\w.-]+)/dry-run", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(self.viewer, m.group(1), read=True)
+                    return 200, local_checks.dry_run_check(hub, pid, m.group(2))
+                m = re.fullmatch(r"/api/projects/([\w.-]+)/local-checks/([\w.-]+)/(enable|disable|pause|resume|delete)", path)
+                if m:
+                    actor = self.viewer or b.get("from") or "owner"
+                    pid = hub.context_scope(self.viewer, m.group(1), read=False)
+                    return 200, local_checks.mutate_check(hub, pid, m.group(2), m.group(3), actor=actor)
                 m = re.fullmatch(r"/api/projects/([\w.-]+)/gym/records", path)
                 if m:
                     actor = self.viewer or b.get("from") or "owner"

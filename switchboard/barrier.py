@@ -40,6 +40,7 @@ _ROUTES = {
         /api/projects/{_ID}/radio /api/projects/{_ID}/radio/(?:wakeup|evidence)
         /api/projects/{_ID}/sop /api/projects/{_ID}/sop/replay
         /api/projects/{_ID}/obs-indist /api/projects/{_ID}/obs-indist/wake-brief
+        /api/projects/{_ID}/local-checks /api/projects/{_ID}/local-checks/{_ID}/(?:latest|runs)
         /api/projects/{_ID}/gym/records /api/projects/{_ID}/gym/records/{_ID}
         /api/projects/{_ID}/gym/links /api/projects/{_ID}/gym/events
         /api/projects/{_ID}/profiles /api/projects/{_ID}/profiles/{_ID}
@@ -73,6 +74,8 @@ _ROUTES = {
         /api/projects/{_ID}/sop/(?:scope|events)
         /api/projects/{_ID}/obs-indist/(?:dry-run|submit|config)
         /api/projects/{_ID}/obs-indist/{_ID}/(?:resolve|withdraw)
+        /api/projects/{_ID}/local-checks/register
+        /api/projects/{_ID}/local-checks/{_ID}/(?:dry-run|enable|disable|pause|resume|delete)
         /api/projects/{_ID}/league/index/sync /api/projects/{_ID}/league/pockets/rebase
         /api/projects/{_ID}/league/pockets/{_ID}/(?:merge|falsify|activate)
         /api/projects/{_ID}/league/poker/(?:watch|unwatch|prune-watches|ack|reset|tick|noah)
