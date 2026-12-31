@@ -453,14 +453,18 @@ def evaluate_witness(project, body, cfg):
             "details": {"case_a_obs_sha256": ca["obs_sha256"][:16], "case_b_obs_sha256": cb["obs_sha256"][:16]},
         }
 
-    # STRICTLY DISTINCT implied optimal action OR threshold outcome (excludes mere plateau & mere co-failure!)
-    same_action = (ca["implied_action"] == cb["implied_action"])
-    same_outcome = (ca["threshold_outcome"] == cb["threshold_outcome"])
-    if same_action and same_outcome:
+    # STRICTLY DISTINCT implied optimal action OR threshold outcome populated on BOTH sides!
+    # Excludes mere plateau, mere co-failure, and partial/blank asymmetric fields (A has action, B blank).
+    distinct_action = bool(ca["implied_action"] and cb["implied_action"] and ca["implied_action"] != cb["implied_action"])
+    distinct_outcome = bool(ca["threshold_outcome"] and cb["threshold_outcome"] and ca["threshold_outcome"] != cb["threshold_outcome"])
+    if not (distinct_action or distinct_outcome):
         return {
             "ok": False,
-            "excluded_reason": "same_implied_action_and_outcome_plateau_or_cofailure",
-            "details": {"implied_action": ca["implied_action"], "threshold_outcome": ca["threshold_outcome"]},
+            "excluded_reason": "no_both_populated_distinct_implied_action_or_outcome",
+            "details": {
+                "case_a": {"implied_action": ca["implied_action"], "threshold_outcome": ca["threshold_outcome"]},
+                "case_b": {"implied_action": cb["implied_action"], "threshold_outcome": cb["threshold_outcome"]},
+            },
         }
 
     # Separating observation needed MUST be explicit string or explicit "unknown"

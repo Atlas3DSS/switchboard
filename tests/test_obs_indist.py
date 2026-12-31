@@ -189,6 +189,10 @@ class ObsIndistTests(unittest.TestCase):
                                                        w["case_b"]["retained_observations"].update({"pair_xy": "1e400"})))),
             ("case_scope_mismatch", _mut(lambda w: w["case_b"].update({"decision_scope_id": "other-scope"}))),
             ("explicit_plateau_flag", _mut(lambda w: w.update({"is_plateau": True}))),
+            ("equal_outcome_one_blank_action", _mut(lambda w: (w["case_a"].update({"implied_action": "ACT_ALPHA", "threshold_outcome": "PASS"}),
+                                                               w["case_b"].update({"implied_action": "", "threshold_outcome": "PASS"})))),
+            ("action_only_vs_outcome_only", _mut(lambda w: (w["case_a"].update({"implied_action": "ACT_ALPHA", "threshold_outcome": ""}),
+                                                            w["case_b"].update({"implied_action": "", "threshold_outcome": "FAIL"})))),
         ]
         for label, bad_w in cases:
             res = obs_indist.submit_witness(self.hub, "demo-proj", bad_w, now_s=day_ep)
